@@ -167,7 +167,7 @@ pub fn parse(text: &str) -> Result<Parsed, Vec<Diagnostic>> {
             text,
             Code::NotSkeletal,
             root.span().offset(),
-            format!("`{}` isn't a Skeletal root node", root.name().value()),
+            "the first node isn't a Skeletal root node".to_owned(),
             "a Skeletal file starts with vault, agents, skeletal or lock",
         )]);
     };
