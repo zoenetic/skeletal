@@ -95,7 +95,7 @@ impl<'a> Checker<'a> {
                 self.err(
                     Code::UnknownProperty,
                     eoff(e),
-                    format!("unknown property `{key}` on `{}`", node.name().value()),
+                    format!("unknown property on `{}`", node.name().value()),
                     fix,
                 );
                 continue;
@@ -545,7 +545,7 @@ impl<'a> Checker<'a> {
                 self.err(
                     Code::UnknownNode,
                     off(c),
-                    format!("unknown node `{}` inside field `{name}`", c.name().value()),
+                    format!("unknown node inside field `{name}`"),
                     "a field can only hold a `generate` recipe",
                 );
             }
@@ -745,7 +745,7 @@ impl<'a> Checker<'a> {
                 other => self.err(
                     Code::UnknownNode,
                     off(node),
-                    format!("unknown node `{other}`"),
+                    "unknown node".to_owned(),
                     "agents.skel.kdl holds `default` and `repo` nodes",
                 ),
             }
@@ -849,7 +849,7 @@ impl<'a> Checker<'a> {
                 other => self.err(
                     Code::UnknownNode,
                     off(c),
-                    format!("unknown rule `{other}`"),
+                    "unknown rule".to_owned(),
                     "repo rules are `allow` and `allow-home`",
                 ),
             }
@@ -1022,14 +1022,14 @@ impl<'a> Checker<'a> {
                             self.err(
                                 Code::Name,
                                 o,
-                                format!("`{w}` isn't a valid variable name"),
+                                "this isn't a valid variable name".to_owned(),
                                 "use letters, digits and `_`",
                             );
                         } else if cfg.wants.contains(&w) {
                             self.err(
                                 Code::Duplicate,
                                 o,
-                                format!("`{w}` is wanted twice"),
+                                "this variable is wanted twice".to_owned(),
                                 "keep one",
                             );
                         } else {
@@ -1056,7 +1056,7 @@ impl<'a> Checker<'a> {
                             self.err(
                                 Code::UnknownNode,
                                 off(c),
-                                format!("`{}` isn't allowed here", c.name().value()),
+                                "this node isn't allowed here".to_owned(),
                                 "a repo's rules can only deny: deny \"vault/*\"",
                             );
                             continue;
@@ -1077,7 +1077,7 @@ impl<'a> Checker<'a> {
                 other => self.err(
                     Code::UnknownNode,
                     off(node),
-                    format!("unknown node `{other}`"),
+                    "unknown node".to_owned(),
                     "skeletal.kdl holds vault, env, want and agents nodes",
                 ),
             }
@@ -1332,6 +1332,16 @@ mod tests {
             ),
             format!("skeletal format=1\n\nenv {{\n    {pw} (ref)\"v/i#f\"\n}}\n"),
             format!("vault format=1 id=\"v_aaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\nitem \"{pw}\" {{\n}}\n"),
+            format!("skeletal format=1\n\nwant \"{pw}\"\n"),
+            format!("skeletal format=1\n\n{pw} \"x\"\n"),
+            format!("skeletal format=1 {pw}=\"x\"\n"),
+            format!("agents format=1\n\n{pw} \"x\"\n"),
+            format!("vault format=1 id=\"v_aaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\n{pw} \"x\"\n"),
+            format!("skeletal format=1 \"{pw}\n"),
+            format!("{pw}\n"),
+            format!("skeletal format=1 x={pw}\n"),
+            format!("skeletal format=1\nwant {pw} {{\n"),
+            format!("skeletal format=1\nwant \"a\" ({pw})\"b\"\n"),
         ];
         for text in files {
             let diags = match crate::format::parse(&text) {
