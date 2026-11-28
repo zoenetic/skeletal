@@ -1,0 +1,255 @@
+//! Talking to skeletald: connect (starting it if needed), errors and exit
+//! codes (SPEC-004 section 5), hidden prompts.
+
+use std::io::{IsTerminal, Read, Write};
+use std::os::fd::AsFd;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use skel_proto::methods::Method;
+use skel_proto::{Client, Code, RpcError, secret};
+use zeroize::Zeroizing;
+
+use crate::exit;
+
+/// A failed command: what to print and which exit code.
+#[derive(Debug)]
+pub struct Fail {
+    pub id: String,
+    pub message: String,
+    pub fix: Option<String>,
+    pub code: u8,
+}
+
+impl Fail {
+    pub fn new(id: &str, code: u8, message: impl Into<String>) -> Fail {
+        Fail {
+            id: id.to_owned(),
+            message: message.into(),
+            fix: None,
+            code,
+        }
+    }
+
+    pub fn fix(mut self, fix: impl Into<String>) -> Fail {
+        self.fix = Some(fix.into());
+        self
+    }
+
+    pub fn usage(message: impl Into<String>) -> Fail {
+        Fail::new("SKEL-E402", exit::USAGE, message)
+    }
+
+    pub fn print(&self, json: bool) {
+        if json {
+            let v = serde_json::json!({"error": {"id": self.id, "message": self.message, "fix": self.fix}});
+            eprintln!("{v}");
+            return;
+        }
+        eprintln!("error[{}]: {}", self.id, self.message);
+        if let Some(f) = &self.fix {
+            eprintln!("  fix: {f}");
+        }
+    }
+}
+
+impl From<RpcError> for Fail {
+    fn from(e: RpcError) -> Fail {
+        let code = match e.kind() {
+            Some(Code::Locked) => exit::LOCKED,
+            Some(Code::Refused | Code::NeedsApproval | Code::BadSecret) => exit::REFUSED,
+            Some(Code::NotFound) => exit::NOT_FOUND,
+            Some(Code::Conflict) => exit::CONFLICT,
+            Some(Code::Version | Code::NoHello) => exit::SERVICE,
+            _ => exit::CHECK_FAILED,
+        };
+        Fail {
+            id: e.data.skel.clone(),
+            message: e.data.message.clone(),
+            fix: e.data.fix.clone(),
+            code,
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Fail>;
+
+/// Values that came back by fd.
+pub type Values = Vec<Zeroizing<Vec<u8>>>;
+
+fn socket() -> Option<PathBuf> {
+    std::env::var_os("SKELETAL_SOCKET")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(skel_proto::paths::socket)
+}
+
+/// Starts skeletald from next to this binary when nothing is listening
+/// (until systemd socket activation is set up by the packages).
+fn start_service() -> Result<()> {
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("skeletald")));
+    let Some(exe) = exe.filter(|p| p.exists()) else {
+        return Err(Fail::new(
+            "SKEL-E410",
+            exit::SERVICE,
+            "skeletald isn't running and isn't installed next to skel",
+        )
+        .fix("start it with `systemctl --user start skeletald`"));
+    };
+    // Its own process group, so closing this terminal doesn't take it down.
+    std::os::unix::process::CommandExt::process_group(&mut std::process::Command::new(exe), 0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            Fail::new(
+                "SKEL-E410",
+                exit::SERVICE,
+                format!("couldn't start skeletald: {e}"),
+            )
+        })?;
+    Ok(())
+}
+
+pub fn connect() -> Result<Client> {
+    let path = socket().ok_or_else(|| {
+        Fail::new("SKEL-E410", exit::SERVICE, "XDG_RUNTIME_DIR isn't set")
+            .fix("log in to a desktop session, or set XDG_RUNTIME_DIR")
+    })?;
+    let mut client = match Client::connect(&path) {
+        Ok(c) => c,
+        Err(_) => {
+            start_service()?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(c) = Client::connect(&path) {
+                    break c;
+                }
+                if Instant::now() > deadline {
+                    return Err(
+                        Fail::new("SKEL-E410", exit::SERVICE, "skeletald didn't start")
+                            .fix("run `skeletald` in a terminal to see why"),
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    client
+        .hello("skel", env!("CARGO_PKG_VERSION"))
+        .map_err(Fail::from)?;
+    Ok(client)
+}
+
+/// Calls `M` with values passed by sealed memfd.
+pub fn call<M: Method>(
+    c: &mut Client,
+    params: &M::Params,
+    secrets: &[&[u8]],
+) -> Result<(M::Result, Values)> {
+    let fds: Vec<_> = secrets
+        .iter()
+        .map(|s| secret::to_fd(s))
+        .collect::<std::io::Result<_>>()
+        .map_err(|e| {
+            Fail::new(
+                "SKEL-E411",
+                exit::SERVICE,
+                format!("couldn't pass the value: {e}"),
+            )
+        })?;
+    let borrowed: Vec<_> = fds.iter().map(|f| f.as_fd()).collect();
+    let (r, got) = c.call::<M>(params, &borrowed)?;
+    let mut out = Vec::new();
+    for fd in got {
+        out.push(secret::from_fd(&fd).map_err(|e| {
+            Fail::new(
+                "SKEL-E411",
+                exit::SERVICE,
+                format!("couldn't read the value: {e}"),
+            )
+        })?);
+    }
+    Ok((r, out))
+}
+
+/// Reads a line from the terminal without echo.
+pub fn prompt_hidden(label: &str) -> Result<Zeroizing<String>> {
+    use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| Fail::usage("no terminal to ask on").fix("pass the value with --stdin"))?;
+    let old = tcgetattr(&tty)
+        .map_err(|_| Fail::usage("no terminal to ask on").fix("pass the value with --stdin"))?;
+    let mut quiet = old.clone();
+    quiet.local_modes.remove(LocalModes::ECHO);
+    quiet.local_modes.insert(LocalModes::ECHONL);
+    (&tty).write_all(label.as_bytes()).ok();
+    tcsetattr(&tty, OptionalActions::Now, &quiet).ok();
+    let mut line = Zeroizing::new(String::new());
+    let mut buf = [0u8; 1];
+    let mut bytes = Zeroizing::new(Vec::new());
+    let res = loop {
+        match (&tty).read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(_) if buf[0] == b'\n' => break Ok(()),
+            Ok(_) => bytes.push(buf[0]),
+            Err(e) => break Err(e),
+        }
+    };
+    tcsetattr(&tty, OptionalActions::Now, &old).ok();
+    res.map_err(|e| Fail::usage(format!("couldn't read from the terminal: {e}")))?;
+    line.push_str(std::str::from_utf8(&bytes).map_err(|_| Fail::usage("that wasn't UTF-8"))?);
+    Ok(line)
+}
+
+/// Reads all of stdin (for `--stdin`). One trailing newline is dropped.
+pub fn read_stdin() -> Result<Zeroizing<Vec<u8>>> {
+    let mut v = Zeroizing::new(Vec::new());
+    std::io::stdin()
+        .read_to_end(&mut v)
+        .map_err(|e| Fail::usage(format!("couldn't read stdin: {e}")))?;
+    if v.last() == Some(&b'\n') {
+        v.pop();
+        if v.last() == Some(&b'\r') {
+            v.pop();
+        }
+    }
+    Ok(v)
+}
+
+pub fn ask_yes(question: &str, default_yes: bool) -> bool {
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    eprint!(
+        "{question} {} ",
+        if default_yes { "[Y/n]" } else { "[y/N]" }
+    );
+    let mut s = String::new();
+    if std::io::stdin().read_line(&mut s).is_err() {
+        return false;
+    }
+    match s.trim().to_lowercase().as_str() {
+        "" => default_yes,
+        "y" | "yes" => true,
+        _ => false,
+    }
+}
+
+pub fn new_password() -> Result<Zeroizing<String>> {
+    let a = prompt_hidden("New unlock password: ")?;
+    if a.chars().count() < 8 {
+        return Err(Fail::usage("the password needs at least 8 characters"));
+    }
+    let b = prompt_hidden("Again: ")?;
+    if a != b {
+        return Err(Fail::usage("the passwords don't match"));
+    }
+    Ok(a)
+}

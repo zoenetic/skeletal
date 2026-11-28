@@ -16,4 +16,12 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+rustix = { version = "1.1.6", features = ["termios", "std"] }
+serde_json = "1.0.154"
 skel-core = { version = "0.0.1", path = "../skel-core" }
+skel-proto = { version = "0.0.1", path = "../skel-proto" }
+skel-store = { version = "0.0.1", path = "../skel-store" }
+zeroize = "1.9.2"
+
+[dev-dependencies]
+serde_json = "1.0.154"

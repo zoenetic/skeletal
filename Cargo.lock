@@ -1061,7 +1061,12 @@ name = "skel-cli"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "rustix",
+ "serde_json",
  "skel-core",
+ "skel-proto",
+ "skel-store",
+ "zeroize",
 ]
 
 [[package]]
