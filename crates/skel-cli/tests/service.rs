@@ -129,6 +129,7 @@ fn end_to_end() {
             assert_eq!(o.status.code(), Some(4), "{args:?}: {}", text(&o));
         }
         let _ = daemon.kill();
+        let _ = daemon.wait();
         return;
     }
 
@@ -186,4 +187,5 @@ fn end_to_end() {
     let o = e.run(&["purge", "-y", "personal/openai"], b"");
     assert!(o.status.success(), "{}", text(&o));
     let _ = daemon.kill();
+    let _ = daemon.wait();
 }
