@@ -84,7 +84,7 @@ jobs:
       - name: Fuzz each target for 2 minutes
         working-directory: fuzz
         run: |
-          for t in parse open_sealed; do
+          for t in parse open_sealed records; do
             mkdir -p corpus/$t
             cp seeds/$t/* corpus/$t/
             cargo +nightly-2026-11-01 fuzz run $t corpus/$t -- -max_total_time=120

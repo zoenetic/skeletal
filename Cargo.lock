@@ -1059,6 +1059,9 @@ version = "0.0.1"
 [[package]]
 name = "skel-store"
 version = "0.0.1"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "skeletald"
