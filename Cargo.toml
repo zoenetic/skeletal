@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/skel-core",
+    "crates/skel-store",
+    "crates/skel-chip",
+    "crates/skel-proto",
+    "crates/skeletald",
+    "crates/skel-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+repository = "https://github.com/zoenetic/skeletal"
+
+[workspace.dependencies]
+skel-core = { path = "crates/skel-core" }
+skel-store = { path = "crates/skel-store" }
+skel-chip = { path = "crates/skel-chip" }
+skel-proto = { path = "crates/skel-proto" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+print_stdout = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

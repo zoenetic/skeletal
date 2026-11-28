@@ -1,0 +1,11 @@
+[package]
+name = "skel-core"
+description = "Skeletal file format, model, crypto and policy (no I/O)"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
