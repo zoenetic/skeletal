@@ -275,7 +275,7 @@ fn node_limits(n: &KdlNode, sink: &mut Sink<'_>) {
         sink.push(
             Code::Limit,
             at,
-            format!("`{}` has over 64 arguments", n.name().value()),
+            "a node has over 64 arguments".to_owned(),
             "split the values up",
         );
     }
@@ -283,7 +283,7 @@ fn node_limits(n: &KdlNode, sink: &mut Sink<'_>) {
         sink.push(
             Code::Limit,
             at,
-            format!("`{}` has over 32 properties", n.name().value()),
+            "a node has over 32 properties".to_owned(),
             "remove some",
         );
     }
@@ -335,10 +335,7 @@ fn check_comments(doc: &KdlDocument, sink: &mut Sink<'_>) {
             sink.push(
                 Code::CommentPosition,
                 at,
-                format!(
-                    "a comment inside the `{}` line would be lost",
-                    n.name().value()
-                ),
+                "a comment inside this line would be lost".to_owned(),
                 "move it to its own line above, or to the end of the line with //",
             );
         }

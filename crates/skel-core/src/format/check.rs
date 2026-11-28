@@ -54,15 +54,11 @@ impl<'a> Checker<'a> {
     // ----- generic node helpers -----
 
     fn no_type(&mut self, node: &KdlNode) {
-        if let Some(ty) = node.ty() {
+        if node.ty().is_some() {
             self.err(
                 Code::Value,
                 off(node),
-                format!(
-                    "`{}` can't have a type annotation `({})`",
-                    node.name().value(),
-                    ty.value()
-                ),
+                format!("`{}` can't have a type annotation", node.name().value()),
                 "remove the annotation",
             );
         }
@@ -109,14 +105,11 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
-            if let Some(ty) = e.ty() {
+            if e.ty().is_some() {
                 self.err(
                     Code::Value,
                     eoff(e),
-                    format!(
-                        "property `{key}` can't have a type annotation `({})`",
-                        ty.value()
-                    ),
+                    format!("property `{key}` can't have a type annotation"),
                     "remove the annotation",
                 );
             }
@@ -170,11 +163,11 @@ impl<'a> Checker<'a> {
         let name = node.name().value();
         match a.as_slice() {
             [e] => {
-                if let Some(ty) = e.ty() {
+                if e.ty().is_some() {
                     self.err(
                         Code::Value,
                         eoff(e),
-                        format!("the {what} can't have a type annotation `({})`", ty.value()),
+                        format!("the {what} can't have a type annotation"),
                         "remove the annotation",
                     );
                 }
@@ -1342,6 +1335,16 @@ mod tests {
             format!("skeletal format=1 x={pw}\n"),
             format!("skeletal format=1\nwant {pw} {{\n"),
             format!("skeletal format=1\nwant \"a\" ({pw})\"b\"\n"),
+            format!(
+                "vault format=1 id=\"v_aaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\nitem ({pw})\"x\" {{\n}}\n"
+            ),
+            format!("skeletal format=1\n\n({pw})want \"A\"\n"),
+            format!("skeletal format=1\n\n{pw}{}\n", " 1".repeat(65)),
+            format!(
+                "skeletal format=1\n\n{pw}{}\n",
+                (0..33).map(|i| format!(" p{i}=1")).collect::<String>()
+            ),
+            format!("skeletal format=1\n\n{pw} /* note */ \"x\"\n"),
         ];
         for text in files {
             let diags = match crate::format::parse(&text) {
