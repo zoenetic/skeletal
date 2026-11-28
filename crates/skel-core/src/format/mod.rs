@@ -16,7 +16,7 @@ mod names;
 mod types;
 
 pub use check::{is_sealed_text, parse_store};
-pub use edit::{EditError, Editor, NewValue, new_vault};
+pub use edit::{EditError, Editor, NewValue, agents_text, new_vault};
 pub use error::{Code, Diagnostic, Position};
 pub use model::*;
 pub use names::{

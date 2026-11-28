@@ -439,3 +439,101 @@ fn hello_comes_first_and_schema_is_strict() {
         .unwrap_err();
     assert_eq!(code(e), Code::Invalid);
 }
+
+#[test]
+fn run_scope_for_terminal_and_agents() {
+    use skel_core::policy::Class as C;
+    use zeroize::Zeroizing;
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut kh = kh.lock().unwrap();
+    kh.init("personal", b"correct horse").unwrap();
+    let p = ItemPutParams {
+        path: "personal/openai".into(),
+        env: Some("OPENAI_API_KEY".into()),
+        values: Some(0),
+        ..ItemPutParams::default()
+    };
+    kh.put(
+        &p,
+        vec![("value".into(), Zeroizing::new(b"sk-live-123456".to_vec()))],
+    )
+    .unwrap();
+    kh.put(
+        &ItemPutParams {
+            path: "personal/other".into(),
+            values: Some(0),
+            ..ItemPutParams::default()
+        },
+        vec![("value".into(), Zeroizing::new(b"other-secret".to_vec()))],
+    )
+    .unwrap();
+
+    let repo = home.0.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:oz/demo.git\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+    )
+    .unwrap();
+    let cwd = repo.join("src");
+    let values =
+        |r: &crate::keyholder::Prepared| String::from_utf8(r.1.as_ref().unwrap().to_vec()).unwrap();
+
+    // Terminal: the want needs approving first.
+    let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
+    assert_eq!(r.0.needs, ["OPENAI_API_KEY"]);
+    assert_eq!(r.0.repo.as_deref(), Some("github.com/oz/demo"));
+    kh.rules_allow(&cwd, &["OPENAI_API_KEY".into()], None)
+        .unwrap();
+    let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
+    assert!(!r.0.scrub);
+    // Terminal may add -e refs.
+    let r = kh
+        .run_prepare(&cwd, C::Terminal, &[("X".into(), "personal/other".into())])
+        .unwrap();
+    assert!(values(&r).contains("X=other-secret"));
+
+    // Agents: default mode is ask, which refuses for now.
+    assert_eq!(
+        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+    kh.rules_mode(&cwd, "auto").unwrap();
+    let r = kh.run_prepare(&cwd, C::Agent, &[]).unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
+    assert!(r.0.scrub);
+    // No extras, no runs outside a repo.
+    assert_eq!(
+        kh.run_prepare(&cwd, C::Agent, &[("X".into(), "personal/other".into())])
+            .unwrap_err()
+            .kind(),
+        Some(Code::Refused)
+    );
+    assert_eq!(
+        kh.run_prepare(&home.0, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+    // An agent granting itself more by editing home rules gets nothing.
+    let rules = home.0.join("agents.skel.kdl");
+    let text = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(
+        &rules,
+        text.replace(
+            "allow-home",
+            "allow-home \"GH_TOKEN\" vault=\"x\"\n    allow-home",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+}

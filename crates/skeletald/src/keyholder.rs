@@ -19,7 +19,12 @@ use skel_store::backups::Day;
 use zeroize::Zeroizing;
 
 use crate::home::Home;
+use crate::rules;
 use crate::vault::{Me, Vault, rpc, split_path};
+use skel_core::policy::{Class, run};
+use skel_proto::methods::{EnvUseResult, RunPrepareResult};
+use skel_proto::secret;
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -32,6 +37,8 @@ pub struct Config {
 struct Unlocked {
     me: Me,
     vaults: BTreeMap<String, Vault>,
+    /// MACs home rules (see [`crate::rules`]).
+    rules_key: skel_core::crypto::Key,
 }
 
 #[derive(Debug)]
@@ -214,7 +221,12 @@ impl Keyholder {
             let v = Vault::load(&self.cfg.home, &id, &me, &xwing)?;
             vaults.insert(id, v);
         }
-        self.unlocked = Some(Unlocked { me, vaults });
+        let rules_key = secret.local_key(crate::rules::KEY_CONTEXT);
+        self.unlocked = Some(Unlocked {
+            me,
+            vaults,
+            rules_key,
+        });
         Ok(())
     }
 
@@ -751,6 +763,272 @@ impl Keyholder {
             }
             Ok(newest)
         })
+    }
+}
+
+/// What `run.prepare` answers, plus the encoded values if any.
+pub type Prepared = (RunPrepareResult, Option<Zeroizing<Vec<u8>>>);
+
+impl Keyholder {
+    fn repo_of(cwd: &Path) -> Result<Option<rules::Repo>, RpcError> {
+        rules::find_repo(cwd)
+    }
+
+    fn need_repo(cwd: &Path) -> Result<rules::Repo, RpcError> {
+        Self::repo_of(cwd)?.ok_or_else(|| {
+            rpc(Code::NotFound, "not inside a repo with a skeletal.kdl")
+                .fix("cd into the repo first")
+        })
+    }
+
+    /// The env block `skel use` picked for a repo.
+    fn chosen_env(&self, repo: &str) -> Option<String> {
+        let text = self
+            .cfg
+            .home
+            .read(&self.cfg.home.root().join("state").join("use"))
+            .ok()??;
+        String::from_utf8(text).ok()?.lines().find_map(|l| {
+            l.split_once('\t')
+                .filter(|(r, _)| *r == repo)
+                .map(|(_, e)| e.to_owned())
+        })
+    }
+
+    pub fn env_use(&mut self, cwd: &Path, env: Option<String>) -> Result<EnvUseResult, RpcError> {
+        self.me()?;
+        let repo = Self::need_repo(cwd)?;
+        let available: Vec<String> = repo
+            .config
+            .envs
+            .iter()
+            .filter_map(|e| e.name.clone())
+            .collect();
+        if let Some(e) = &env {
+            if !e.is_empty() && !available.contains(e) {
+                return Err(rpc(
+                    Code::NotFound,
+                    format!("this repo has no `env \"{e}\"` block"),
+                ));
+            }
+            let path = self.cfg.home.root().join("state").join("use");
+            let old = self
+                .cfg
+                .home
+                .read(&path)
+                .map_err(io)?
+                .and_then(|b| String::from_utf8(b).ok())
+                .unwrap_or_default();
+            let mut lines: Vec<String> = old
+                .lines()
+                .filter(|l| l.split('\t').next() != Some(&repo.id))
+                .map(str::to_owned)
+                .collect();
+            if !e.is_empty() {
+                lines.push(format!("{}\t{e}", repo.id));
+            }
+            self.cfg
+                .home
+                .write(&path, (lines.join("\n") + "\n").as_bytes())
+                .map_err(io)?;
+        }
+        let env = self.chosen_env(&repo.id);
+        Ok(EnvUseResult {
+            repo: repo.id,
+            env,
+            available,
+        })
+    }
+
+    pub fn rules_mode(&mut self, cwd: &Path, mode: &str) -> Result<(), RpcError> {
+        let m = skel_core::format::Mode::from_name(mode)
+            .ok_or_else(|| rpc(Code::Invalid, "the mode is ask, auto or off"))?;
+        let repo = Self::need_repo(cwd)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut r = rules::load(&home, &u.rules_key)?;
+        rules::rule_mut(&mut r.file, &repo.id).mode = Some(m);
+        rules::save(&home, &u.rules_key, &r.file)
+    }
+
+    /// Approves `want`s for the caller's repo (terminal only).
+    pub fn rules_allow(
+        &mut self,
+        cwd: &Path,
+        names: &[String],
+        vault: Option<&str>,
+    ) -> Result<(), RpcError> {
+        let repo = Self::need_repo(cwd)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut grants = Vec::new();
+        for n in names {
+            if !repo.config.wants.contains(n) {
+                return Err(rpc(
+                    Code::Invalid,
+                    format!("{} doesn't `want` {n}", repo.id),
+                ));
+            }
+            let found: Vec<&Vault> = u
+                .vaults
+                .values()
+                .filter(|v| {
+                    vault.is_none_or(|name| v.name == name)
+                        && v.items().iter().any(|i| i.env.as_deref() == Some(n))
+                })
+                .collect();
+            match found.as_slice() {
+                [v] => grants.push(skel_core::format::HomeGrant {
+                    env: n.clone(),
+                    vault_id: v.id.clone(),
+                }),
+                [] => {
+                    return Err(
+                        rpc(Code::NotFound, format!("no home item is exported as {n}"))
+                            .fix(format!("add one: `skel set personal/<name> --env {n}`")),
+                    );
+                }
+                _ => {
+                    return Err(
+                        rpc(Code::Invalid, format!("more than one vault exports {n}"))
+                            .fix("say which with --vault"),
+                    );
+                }
+            }
+        }
+        let mut r = rules::load(&home, &u.rules_key)?;
+        let rule = rules::rule_mut(&mut r.file, &repo.id);
+        for g in grants {
+            rule.allow_home.retain(|x| x.env != g.env);
+            rule.allow_home.push(g);
+        }
+        rules::save(&home, &u.rules_key, &r.file)
+    }
+
+    /// `skel run`: values for the child, within scope (R2).
+    pub fn run_prepare(
+        &mut self,
+        cwd: &Path,
+        class: Class,
+        refs: &[(String, String)],
+    ) -> Result<Prepared, RpcError> {
+        let repo = Self::repo_of(cwd)?;
+        let home = self.cfg.home.clone();
+        let chosen = repo.as_ref().and_then(|r| self.chosen_env(&r.id));
+        let u = self.me()?;
+        let r = rules::load(&home, &u.rules_key)?;
+        let (wants, grants, mode, id) = match &repo {
+            Some(repo) => (
+                repo.config.wants.clone(),
+                rules::grants(&r.file, &repo.id),
+                rules::mode(&r.file, &repo.id),
+                Some(repo.id.clone()),
+            ),
+            None => (vec![], vec![], r.file.default_mode, None),
+        };
+        if class == Class::Agent && repo.is_none() {
+            return Err(rpc(
+                Code::Refused,
+                "agents can only run things inside a repo with a skeletal.kdl (R2)",
+            ));
+        }
+        let unserved: Vec<String> = repo
+            .as_ref()
+            .and_then(|r| r.config.env(chosen.as_deref()))
+            .map(|e| e.vars.iter().map(|(n, _)| n.clone()).collect())
+            .unwrap_or_default();
+        let facts = run::Facts {
+            class,
+            wants: &wants,
+            grants: &grants,
+            mode,
+            explicit: refs,
+        };
+        let sources = match run::decide(&facts) {
+            run::Decision::NeedsGrant(needs) => {
+                return Ok((
+                    RunPrepareResult {
+                        values: None,
+                        scrub: false,
+                        needs,
+                        repo: id,
+                        unserved,
+                    },
+                    None,
+                ));
+            }
+            run::Decision::Refused(why) => {
+                let mut e = rpc(Code::Refused, why);
+                if r.ignored {
+                    e = e.fix("your home rules were changed outside Skeletal, so they're ignored; approve again from your terminal");
+                }
+                return Err(e);
+            }
+            run::Decision::Serve { sources, scrub } => (sources, scrub),
+        };
+        let (sources, scrub) = sources;
+        let mut pairs: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
+        for s in sources {
+            match s {
+                run::Source::Want { name, vault_id } => {
+                    let v = u.vaults.get_mut(&vault_id).ok_or_else(|| {
+                        rpc(
+                            Code::NotFound,
+                            format!("the vault approved for {name} is gone"),
+                        )
+                    })?;
+                    v.refresh(&home)?;
+                    let it = v
+                        .items()
+                        .iter()
+                        .find(|i| i.env.as_deref() == Some(name.as_str()))
+                        .cloned()
+                        .ok_or_else(|| {
+                            rpc(
+                                Code::NotFound,
+                                format!("no item in {} is exported as {name} any more", v.name),
+                            )
+                        })?;
+                    pairs.push((name, v.open_field(&it.name, it.kind.main_field())?));
+                }
+                run::Source::Explicit { name, path } => {
+                    let (vname, item, field) = split_path(&path)?;
+                    let v = u
+                        .vaults
+                        .values_mut()
+                        .find(|v| v.name == vname)
+                        .ok_or_else(|| rpc(Code::NotFound, format!("no vault named `{vname}`")))?;
+                    v.refresh(&home)?;
+                    let field = match field {
+                        Some(f) => f,
+                        None => v
+                            .item(&item)
+                            .map(|i| i.kind.main_field().to_owned())
+                            .ok_or_else(|| {
+                                rpc(Code::NotFound, format!("no item `{item}` in {vname}"))
+                            })?,
+                    };
+                    pairs.push((name, v.open_field(&item, &field)?));
+                }
+            }
+        }
+        let enc = secret::encode_pairs(pairs.iter().map(|(k, v)| (k.as_str(), &v[..])))
+            .ok_or_else(|| {
+                rpc(
+                    Code::Invalid,
+                    "a value holds a NUL byte, so it can't go in an environment variable",
+                )
+            })?;
+        Ok((
+            RunPrepareResult {
+                values: Some(0),
+                scrub,
+                needs: vec![],
+                repo: id,
+                unserved,
+            },
+            Some(enc),
+        ))
     }
 }
 

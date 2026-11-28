@@ -220,6 +220,55 @@ impl Editor {
     }
 }
 
+/// Always a quoted KDL string (the canonical layout quotes strings).
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Writes home rules (`agents.skel.kdl`) in canonical layout. The file is
+/// managed by Skeletal: skeletald keeps its MAC and ignores it if edited
+/// by hand until you confirm it.
+pub fn agents_text(a: &super::AgentsFile) -> String {
+    let mut out = format!(
+        "agents format={}\n\ndefault mode=\"{}\"\n",
+        super::FORMAT,
+        a.default_mode.as_str()
+    );
+    for r in &a.repos {
+        out.push_str(&format!("\nrepo {}", quote(&r.remote)));
+        if let Some(m) = r.mode {
+            out.push_str(&format!(" mode=\"{}\"", m.as_str()));
+        }
+        if r.allow.is_empty() && r.allow_home.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        out.push_str(" {\n");
+        for p in &r.allow {
+            out.push_str(&format!("    allow {}\n", quote(p.as_str())));
+        }
+        for g in &r.allow_home {
+            out.push_str(&format!(
+                "    allow-home {} vault={}\n",
+                quote(&g.env),
+                quote(&g.vault_id)
+            ));
+        }
+        out.push_str("}\n");
+    }
+    out
+}
+
 /// A new, empty home vault file.
 pub fn new_vault(name: &str, id: &str) -> Result<Parsed, EditError> {
     let text = format!("vault \"{name}\" id=\"{id}\" format={}\n", super::FORMAT);
@@ -228,7 +277,29 @@ pub fn new_vault(name: &str, id: &str) -> Result<Parsed, EditError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::SkelFile;
+    use super::super::{AgentsFile, HomeGrant, Mode, RepoRule, SkelFile};
+
+    #[test]
+    fn agents_round_trip() {
+        let a = AgentsFile {
+            format: 1,
+            default_mode: Mode::Ask,
+            repos: vec![RepoRule {
+                remote: "github.com/oz/skeletal".into(),
+                mode: Some(Mode::Auto),
+                allow: vec![],
+                allow_home: vec![HomeGrant {
+                    env: "OPENAI_API_KEY".into(),
+                    vault_id: ID.into(),
+                }],
+            }],
+        };
+        let text = agents_text(&a);
+        let p = parse(&text).unwrap();
+        assert_eq!(p.file, SkelFile::Agents(a));
+        assert_eq!(p.canonical(), text);
+    }
+
     use super::*;
 
     const ID: &str = "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c";

@@ -166,6 +166,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Ask => "ask",
+            Mode::Auto => "auto",
+            Mode::Off => "off",
+        }
+    }
+
     pub fn from_name(s: &str) -> Option<Mode> {
         Some(match s {
             "ask" => Mode::Ask,

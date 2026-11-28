@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod clipboard;
 mod commands;
 mod files;
+mod run;
 mod service;
 
 /// Exit codes (SPEC-004 section 5).
@@ -121,6 +122,34 @@ enum Command {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Run a command with its values in the environment. In an agent
+    /// session, only the repo's approved values, and output is scrubbed.
+    Run {
+        /// Extra values: NAME=vault/item#field (not from agents).
+        #[arg(short = 'e', value_name = "NAME=PATH")]
+        env: Vec<String>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Pick which env block `skel run` uses in this repo.
+    Use {
+        /// The env name; leave out to see the current one, "-" for the default.
+        env: Option<String>,
+    },
+    /// Approve this repo's `want`s for values from your home vaults.
+    Allow {
+        names: Vec<String>,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Set agent access for this repo: ask, auto or off.
+    AgentMode { mode: String },
+    /// Import a .env file into a vault.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        vault: Option<String>,
+    },
     #[command(name = "__clear-clipboard", hide = true)]
     ClearClipboard { hash: String },
     /// Rewrite Skeletal files in the canonical layout.
@@ -160,6 +189,24 @@ fn main() -> ExitCode {
             return ExitCode::from(files::check(&files::defaults(files), cli.quiet));
         }
         Command::ClearClipboard { hash } => return ExitCode::from(clipboard::clear_later(&hash)),
+        Command::Run { env, command } => {
+            return match run::run(&env, &command) {
+                Ok(code) => ExitCode::from(code),
+                Err(f) => {
+                    f.print(json);
+                    ExitCode::from(f.code)
+                }
+            };
+        }
+        Command::Use { env } => {
+            run::use_env(env.as_deref().map(|e| if e == "-" { "" } else { e }), json)
+        }
+        Command::Allow { names, .. } if names.is_empty() => {
+            Err(service::Fail::usage("name the variables to allow"))
+        }
+        Command::Allow { names, vault } => run::allow(&names, vault),
+        Command::AgentMode { mode } => run::agent_mode(&mode),
+        Command::Import { file, vault } => run::import(&file, vault),
         Command::Init { vault } => commands::init(&vault, json),
         Command::Unlock => commands::unlock(),
         Command::Lock => commands::lock(),
