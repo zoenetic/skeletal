@@ -8,10 +8,31 @@ use skel_chip::Argon2Params;
 use skeletald::home::Home;
 use skeletald::keyholder::{Config, Keyholder};
 use skeletald::server::Server;
+use skeletald::session;
 
 fn fail(msg: &str) -> ! {
     eprintln!("skeletald: {msg}");
     std::process::exit(1)
+}
+
+/// Drops the keys on screen lock and suspend, in the background.
+fn watch_session(keyholder: Arc<Mutex<Keyholder>>) {
+    std::thread::spawn(move || {
+        let drop_keys = |why: session::Reason| {
+            let mut kh = keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            if kh.is_unlocked() {
+                kh.lock();
+                eprintln!("skeletald: locked ({})", why.as_str());
+            }
+        };
+        let res = zbus::blocking::Connection::system()
+            .and_then(|c| session::watch(&c, std::env::var("XDG_SESSION_ID").ok(), drop_keys));
+        if let Err(e) = res {
+            eprintln!(
+                "skeletald: can't reach logind, so keys won't drop on screen lock or suspend: {e}"
+            );
+        }
+    });
 }
 
 fn main() {
@@ -43,11 +64,13 @@ fn main() {
         .and_then(|p| std::fs::canonicalize(p).ok())
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
+    let keyholder = Arc::new(Mutex::new(Keyholder::new(Config {
+        home,
+        argon2: Argon2Params::DEFAULT,
+    })));
+    watch_session(Arc::clone(&keyholder));
     let server = Server {
-        keyholder: Arc::new(Mutex::new(Keyholder::new(Config {
-            home,
-            argon2: Argon2Params::DEFAULT,
-        }))),
+        keyholder,
         skel_exe,
         uid: rustix::process::getuid().as_raw(),
     };
