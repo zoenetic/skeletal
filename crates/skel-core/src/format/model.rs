@@ -211,6 +211,10 @@ pub struct AgentsFile {
 pub struct RepoRule {
     /// The repo's remote, e.g. `github.com/oz/skeletal`.
     pub remote: String,
+    /// The clone's folder this rule was approved for. A rule only applies
+    /// when both the remote and the folder match, so an agent can't borrow
+    /// another repo's approvals by rewriting `.git/config`.
+    pub path: Option<String>,
     pub mode: Option<Mode>,
     pub allow: Vec<Pattern>,
     pub allow_home: Vec<HomeGrant>,

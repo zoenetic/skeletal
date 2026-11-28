@@ -93,16 +93,23 @@ pub fn save(home: &Home, key: &Key, file: &AgentsFile) -> Result<(), RpcError> {
     home.write(&path(home), text.as_bytes()).map_err(io)
 }
 
-pub fn rule_for<'a>(file: &'a AgentsFile, remote: &str) -> Option<&'a RepoRule> {
-    file.repos.iter().find(|r| r.remote == remote)
+/// A rule applies to a repo only when both its remote and its folder
+/// match (Oz, 2026-11-28). A moved or re-cloned repo asks again.
+fn matches(rule: &RepoRule, repo: &Repo) -> bool {
+    rule.remote == repo.id && rule.path.as_deref() == repo.root.to_str()
 }
 
-pub fn rule_mut<'a>(file: &'a mut AgentsFile, remote: &str) -> &'a mut RepoRule {
-    if let Some(i) = file.repos.iter().position(|r| r.remote == remote) {
+pub fn rule_for<'a>(file: &'a AgentsFile, repo: &Repo) -> Option<&'a RepoRule> {
+    file.repos.iter().find(|r| matches(r, repo))
+}
+
+pub fn rule_mut<'a>(file: &'a mut AgentsFile, repo: &Repo) -> &'a mut RepoRule {
+    if let Some(i) = file.repos.iter().position(|r| matches(r, repo)) {
         return &mut file.repos[i];
     }
     file.repos.push(RepoRule {
-        remote: remote.to_owned(),
+        remote: repo.id.clone(),
+        path: repo.root.to_str().map(str::to_owned),
         mode: None,
         allow: vec![],
         allow_home: vec![],
@@ -111,14 +118,14 @@ pub fn rule_mut<'a>(file: &'a mut AgentsFile, remote: &str) -> &'a mut RepoRule 
     &mut file.repos[last]
 }
 
-pub fn grants(file: &AgentsFile, remote: &str) -> Vec<HomeGrant> {
-    rule_for(file, remote)
+pub fn grants(file: &AgentsFile, repo: &Repo) -> Vec<HomeGrant> {
+    rule_for(file, repo)
         .map(|r| r.allow_home.clone())
         .unwrap_or_default()
 }
 
-pub fn mode(file: &AgentsFile, remote: &str) -> Mode {
-    rule_for(file, remote)
+pub fn mode(file: &AgentsFile, repo: &Repo) -> Mode {
+    rule_for(file, repo)
         .and_then(|r| r.mode)
         .unwrap_or(file.default_mode)
 }

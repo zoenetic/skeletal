@@ -774,12 +774,28 @@ impl<'a> Checker<'a> {
         }
         let mut rule = RepoRule {
             remote,
+            path: None,
             mode: None,
             allow: Vec::new(),
             allow_home: Vec::new(),
         };
-        for (key, e) in self.props(node, &["mode"]) {
-            rule.mode = self.mode(e, key);
+        for (key, e) in self.props(node, &["mode", "path"]) {
+            if key == "path" {
+                match self.prop_str(e, key) {
+                    Some(p) if p.starts_with('/') && !p.chars().any(char::is_control) => {
+                        rule.path = Some(p);
+                    }
+                    Some(_) => self.err(
+                        Code::Value,
+                        eoff(e),
+                        "the repo path must be an absolute folder".to_owned(),
+                        "write path=\"/home/you/src/repo\"",
+                    ),
+                    None => {}
+                }
+            } else {
+                rule.mode = self.mode(e, key);
+            }
         }
         for c in self.children(node) {
             self.no_type(c);

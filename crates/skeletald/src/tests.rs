@@ -537,3 +537,61 @@ fn run_scope_for_terminal_and_agents() {
         Some(Code::Refused)
     );
 }
+
+#[test]
+fn approvals_are_tied_to_the_folder() {
+    use skel_core::policy::Class as C;
+    use zeroize::Zeroizing;
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut kh = kh.lock().unwrap();
+    kh.init("personal", b"correct horse").unwrap();
+    let p = ItemPutParams {
+        path: "personal/openai".into(),
+        env: Some("OPENAI_API_KEY".into()),
+        values: Some(0),
+        ..ItemPutParams::default()
+    };
+    kh.put(
+        &p,
+        vec![("value".into(), Zeroizing::new(b"sk-live-123456".to_vec()))],
+    )
+    .unwrap();
+    let clone = |name: &str, remote: &str| {
+        let repo = home.0.join(name);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            format!("[remote \"origin\"]\n\turl = {remote}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("skeletal.kdl"),
+            "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+        )
+        .unwrap();
+        repo
+    };
+    let a = clone("a", "git@github.com:oz/demo.git");
+    kh.rules_allow(&a, &["OPENAI_API_KEY".into()], None)
+        .unwrap();
+    kh.rules_mode(&a, "auto").unwrap();
+    assert!(kh.run_prepare(&a, C::Agent, &[]).unwrap().1.is_some());
+    // An agent in another repo points its origin at the approved remote.
+    let b = clone("b", "git@github.com:oz/demo.git");
+    assert_eq!(
+        kh.run_prepare(&b, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+    // From the terminal, the second clone asks again.
+    assert_eq!(
+        kh.run_prepare(&b, C::Terminal, &[]).unwrap().0.needs,
+        ["OPENAI_API_KEY"]
+    );
+    // The rule names the folder it was approved for.
+    let text = std::fs::read_to_string(home.0.join("agents.skel.kdl")).unwrap();
+    assert!(
+        text.contains(&format!("path=\"{}\"", a.display())),
+        "{text}"
+    );
+}
