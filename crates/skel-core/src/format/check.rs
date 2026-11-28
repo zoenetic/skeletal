@@ -358,11 +358,11 @@ impl<'a> Checker<'a> {
                     None
                 }
             },
-            Some(other) => {
+            Some(_) => {
                 self.err(
                     Code::Value,
                     eoff(e),
-                    format!("unknown type annotation `({other})`"),
+                    "unknown type annotation".to_owned(),
                     "only (sealed) and (ref) are allowed",
                 );
                 None
@@ -383,7 +383,7 @@ impl<'a> Checker<'a> {
             self.err(
                 Code::Name,
                 off(root),
-                format!("vault name `{n}` isn't allowed"),
+                "this vault name isn't allowed".to_owned(),
                 "use a-z, 0-9, `_` and `-`, up to 64 characters",
             );
         }
@@ -430,7 +430,7 @@ impl<'a> Checker<'a> {
                 self.err(
                     Code::UnknownNode,
                     off(node),
-                    format!("unknown item type `{tname}`"),
+                    "unknown item type".to_owned(),
                     "types are login, totp, note, api-key, ssh-key, env, file and card",
                 );
                 continue;
@@ -463,7 +463,7 @@ impl<'a> Checker<'a> {
             self.err(
                 Code::Name,
                 off(node),
-                format!("item name `{}` isn't allowed", name.escape_debug()),
+                "this item name isn't allowed".to_owned(),
                 "use printable ASCII without spaces, `/` or `#`, up to 128 characters",
             );
             return None;
@@ -485,7 +485,7 @@ impl<'a> Checker<'a> {
                 "env" => self.err(
                     Code::Name,
                     eoff(e),
-                    format!("`{s}` isn't a valid variable name"),
+                    "this isn't a valid variable name".to_owned(),
                     "use letters, digits and `_`, not starting with a digit",
                 ),
                 "tags" => item.tags = s.split_whitespace().map(str::to_owned).collect(),
@@ -518,7 +518,7 @@ impl<'a> Checker<'a> {
             self.err(
                 Code::Name,
                 off(node),
-                format!("field name `{}` isn't allowed", name.escape_debug()),
+                "this field name isn't allowed".to_owned(),
                 "start with a-z and use only a-z, 0-9 and `-`",
             );
             return None;
@@ -606,7 +606,7 @@ impl<'a> Checker<'a> {
                                 self.err(
                                     Code::Generate,
                                     eoff(e),
-                                    format!("unknown set `{part}`"),
+                                    "unknown character set".to_owned(),
                                     "sets are letters, lower, upper, digits and symbols",
                                 );
                                 ok = false;
@@ -760,7 +760,7 @@ impl<'a> Checker<'a> {
             self.err(
                 Code::Value,
                 eoff(e),
-                format!("unknown mode `{s}`"),
+                "unknown mode".to_owned(),
                 "modes are ask, auto and off",
             );
         }
@@ -800,7 +800,7 @@ impl<'a> Checker<'a> {
                             None => self.err(
                                 Code::Reference,
                                 o,
-                                format!("bad pattern `{s}`"),
+                                "bad pattern".to_owned(),
                                 "write vault/item#field, using `*` for any part",
                             ),
                         }
@@ -814,7 +814,7 @@ impl<'a> Checker<'a> {
                         self.err(
                             Code::Name,
                             off(c),
-                            format!("`{env}` isn't a valid variable name"),
+                            "this isn't a valid variable name".to_owned(),
                             "use letters, digits and `_`",
                         );
                         continue;
@@ -896,7 +896,7 @@ impl<'a> Checker<'a> {
                         self.err(
                             Code::Name,
                             off(node),
-                            format!("vault name `{name}` isn't allowed"),
+                            "this vault name isn't allowed".to_owned(),
                             "use a-z, 0-9, `_` and `-`, up to 64 characters",
                         );
                         continue;
@@ -906,7 +906,7 @@ impl<'a> Checker<'a> {
                         if let Some(s) = self.prop_str(e, key) {
                             match parse_store(&s) {
                                 Ok(st) => store = Some(st),
-                                Err(why) => self.err(Code::Store, eoff(e), format!("store `{}` isn't allowed: {why}", s.escape_debug()), "use ref:, git: (ssh or https), s3:, webdav: (https), folder: or server: (https)"),
+                                Err(why) => self.err(Code::Store, eoff(e), format!("this store isn't allowed: {why}"), "use ref:, git: (ssh or https), s3:, webdav: (https), folder: or server: (https)"),
                             }
                         }
                     }
@@ -938,11 +938,11 @@ impl<'a> Checker<'a> {
                             let n = self.one_string_arg(node, "environment name");
                             match n {
                                 Some(n) if is_vault_name(&n) => Some(n),
-                                Some(n) => {
+                                Some(_) => {
                                     self.err(
                                         Code::Name,
                                         off(node),
-                                        format!("environment name `{n}` isn't allowed"),
+                                        "this environment name isn't allowed".to_owned(),
                                         "use a-z, 0-9, `_` and `-`",
                                     );
                                     continue;
@@ -978,7 +978,7 @@ impl<'a> Checker<'a> {
                             self.err(
                                 Code::Name,
                                 off(v),
-                                format!("`{}` isn't a valid variable name", var.escape_debug()),
+                                "this isn't a valid variable name".to_owned(),
                                 "use letters, digits and `_`, not starting with a digit",
                             );
                             continue;
@@ -1067,7 +1067,7 @@ impl<'a> Checker<'a> {
                                 None => self.err(
                                     Code::Reference,
                                     o,
-                                    format!("bad pattern `{s}`"),
+                                    "bad pattern".to_owned(),
                                     "write vault/item#field, using `*` for any part",
                                 ),
                             }
@@ -1321,6 +1321,43 @@ mod tests {
             })
         ));
         assert!(parse_store("nope:x").is_err());
+    }
+
+    #[test]
+    fn diagnostics_never_echo_values() {
+        let pw = "hunter2-Sup3rSecret";
+        let files = [
+            format!(
+                "skeletal format=1\n\nvault \"x\" store=\"git:https://oz:{pw}@github.com/a\"\n"
+            ),
+            format!("skeletal format=1\n\nenv {{\n    {pw} (ref)\"v/i#f\"\n}}\n"),
+            format!("vault format=1 id=\"v_aaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\nitem \"{pw}\" {{\n}}\n"),
+        ];
+        for text in files {
+            let diags = match crate::format::parse(&text) {
+                Ok(p) => p.warnings,
+                Err(d) => d,
+            };
+            assert!(
+                !diags.is_empty(),
+                "expected a diagnostic for {} bytes",
+                text.len()
+            );
+            for d in &diags {
+                let all = format!("{} {}", d.message, d.fix);
+                assert!(
+                    !all.contains(pw),
+                    "diagnostic echoed the value: {}",
+                    d.message
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn debug_hides_plain_values() {
+        let v = Value::String("hunter2".into());
+        assert_eq!(format!("{v:?}"), "String(<7 bytes>)");
     }
 
     #[test]
