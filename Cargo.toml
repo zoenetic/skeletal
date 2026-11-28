@@ -36,3 +36,13 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Keep tests fast: Argon2id and the KEM are slow without optimisation.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3
