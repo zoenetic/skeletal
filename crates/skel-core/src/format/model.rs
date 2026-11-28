@@ -54,8 +54,10 @@ pub enum SkelFile {
     },
 }
 
-/// One value in a field.
-#[derive(Debug, Clone, PartialEq)]
+/// One value in a field. `Debug` hides plain strings, because a plain
+/// value in a secret field is accepted (with a warning) and must never end
+/// up in a log through `{:?}`, `unwrap` or `assert_eq!`.
+#[derive(Clone, PartialEq)]
 pub enum Value {
     String(String),
     Integer(i128),
@@ -65,6 +67,19 @@ pub enum Value {
     Sealed(String),
     /// `(ref)"vault/item#field"`.
     Ref(RefPath),
+}
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::String(t) => write!(f, "String(<{} bytes>)", t.len()),
+            Value::Integer(n) => f.debug_tuple("Integer").field(n).finish(),
+            Value::Float(n) => f.debug_tuple("Float").field(n).finish(),
+            Value::Bool(b) => f.debug_tuple("Bool").field(b).finish(),
+            Value::Sealed(t) => write!(f, "Sealed(<{} bytes>)", t.len()),
+            Value::Ref(r) => f.debug_tuple("Ref").field(r).finish(),
+        }
+    }
 }
 
 impl Value {
