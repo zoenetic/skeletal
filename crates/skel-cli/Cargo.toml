@@ -13,3 +13,7 @@ workspace = true
 [[bin]]
 name = "skel"
 path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+skel-core = { version = "0.0.1", path = "../skel-core" }

@@ -1,0 +1,18 @@
+// personal vault
+vault "personal" id="vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c" format=1
+
+login "github" title="GitHub" {
+    password (sealed)"skeletal:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // rotated
+    username "oz"
+    url "https://github.com" "https://gist.github.com"
+}
+
+login "new-bank" {
+    password {
+        generate length=32 sets="letters digits symbols"
+    }
+}
+
+/-note "old" {
+    text "x"
+}

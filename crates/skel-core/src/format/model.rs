@@ -1,0 +1,245 @@
+//! The checked contents of Skeletal files.
+
+use super::names::{Pattern, RefPath};
+use super::types::ItemType;
+
+/// The newest format this build reads and writes.
+pub const FORMAT: u32 = 1;
+
+/// Which kind of Skeletal file, from its root node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    /// `vault` root: a home vault (`<name>.skel.kdl`).
+    Vault,
+    /// `agents` root: home rules for agents (`agents.skel.kdl`).
+    Agents,
+    /// `skeletal` root: a repo's `skeletal.kdl`.
+    Repo,
+    /// `lock` root: a repo's `skeletal.lock.kdl`.
+    Lock,
+}
+
+impl FileKind {
+    pub fn root(self) -> &'static str {
+        match self {
+            FileKind::Vault => "vault",
+            FileKind::Agents => "agents",
+            FileKind::Repo => "skeletal",
+            FileKind::Lock => "lock",
+        }
+    }
+
+    pub fn from_root(s: &str) -> Option<FileKind> {
+        [
+            FileKind::Vault,
+            FileKind::Agents,
+            FileKind::Repo,
+            FileKind::Lock,
+        ]
+        .into_iter()
+        .find(|k| k.root() == s)
+    }
+}
+
+/// A checked file.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SkelFile {
+    Vault(VaultFile),
+    Agents(AgentsFile),
+    Repo(RepoConfig),
+    /// Written by a newer Skeletal: open read-only, sync untouched (F6).
+    Newer {
+        kind: FileKind,
+        format: u32,
+    },
+}
+
+/// One value in a field.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    String(String),
+    Integer(i128),
+    Float(f64),
+    Bool(bool),
+    /// `(sealed)"skeletal:v1:…"`. Holds the whole text, prefix included.
+    Sealed(String),
+    /// `(ref)"vault/item#field"`.
+    Ref(RefPath),
+}
+
+impl Value {
+    pub fn is_plain(&self) -> bool {
+        !matches!(self, Value::Sealed(_) | Value::Ref(_))
+    }
+}
+
+/// A home vault file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VaultFile {
+    pub name: String,
+    pub id: String,
+    pub format: u32,
+    pub items: Vec<Item>,
+}
+
+impl VaultFile {
+    pub fn item(&self, name: &str) -> Option<&Item> {
+        self.items.iter().find(|i| i.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub kind: ItemType,
+    pub name: String,
+    /// `env="VAR"`: the variable it's exported as, where rules allow.
+    pub env: Option<String>,
+    pub tags: Vec<String>,
+    pub title: Option<String>,
+    pub fields: Vec<Field>,
+}
+
+impl Item {
+    pub fn field(&self, name: &str) -> Option<&Field> {
+        self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    pub name: String,
+    /// Usually one value; several for e.g. more than one url.
+    pub values: Vec<Value>,
+    /// The `generate` recipe kept for `skel rotate`.
+    pub generate: Option<Recipe>,
+}
+
+/// Character sets for generated passwords.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CharSet {
+    Letters,
+    Lower,
+    Upper,
+    Digits,
+    Symbols,
+}
+
+impl CharSet {
+    pub fn from_name(s: &str) -> Option<CharSet> {
+        Some(match s {
+            "letters" => CharSet::Letters,
+            "lower" => CharSet::Lower,
+            "upper" => CharSet::Upper,
+            "digits" => CharSet::Digits,
+            "symbols" => CharSet::Symbols,
+            _ => return None,
+        })
+    }
+}
+
+/// A `generate` node (SPEC-001 4.3). Unset properties use the defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Recipe {
+    pub length: Option<u16>,
+    pub sets: Option<Vec<CharSet>>,
+    pub words: Option<u8>,
+    pub separator: Option<String>,
+    pub exclude: Option<String>,
+}
+
+/// Agent modes (D44).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Ask,
+    Auto,
+    Off,
+}
+
+impl Mode {
+    pub fn from_name(s: &str) -> Option<Mode> {
+        Some(match s {
+            "ask" => Mode::Ask,
+            "auto" => Mode::Auto,
+            "off" => Mode::Off,
+            _ => return None,
+        })
+    }
+}
+
+/// `agents.skel.kdl`: home rules for agents (SPEC-001 section 7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentsFile {
+    pub format: u32,
+    pub default_mode: Mode,
+    pub repos: Vec<RepoRule>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoRule {
+    /// The repo's remote, e.g. `github.com/oz/skeletal`.
+    pub remote: String,
+    pub mode: Option<Mode>,
+    pub allow: Vec<Pattern>,
+    pub allow_home: Vec<HomeGrant>,
+}
+
+/// An approved `want`: this repo may receive `env` from the vault with `vault_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeGrant {
+    pub env: String,
+    pub vault_id: String,
+}
+
+/// A repo's `skeletal.kdl` (SPEC-001 6.1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoConfig {
+    pub format: u32,
+    pub vaults: Vec<VaultDecl>,
+    /// The unnamed `env` block first, if any, then named ones.
+    pub envs: Vec<EnvBlock>,
+    /// Variables this repo asks for from home (ADR-002 Q6d).
+    pub wants: Vec<String>,
+    /// Repo rules can only deny.
+    pub deny: Vec<Pattern>,
+}
+
+impl RepoConfig {
+    /// The first declared vault is the default for bare item names.
+    pub fn default_vault(&self) -> Option<&VaultDecl> {
+        self.vaults.first()
+    }
+
+    pub fn env(&self, name: Option<&str>) -> Option<&EnvBlock> {
+        self.envs.iter().find(|e| e.name.as_deref() == name)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaultDecl {
+    pub name: String,
+    pub store: Store,
+}
+
+/// Where a repo vault's store lives (SPEC-001 6.1, P2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Store {
+    /// A hidden ref in this repo, e.g. `refs/skeletal/vault`.
+    Ref(String),
+    /// A git remote (ssh or https only).
+    Git(String),
+    /// `bucket/prefix`.
+    S3(String),
+    /// An https WebDAV url.
+    Webdav(String),
+    /// A folder. `outside_repo` folders need approval in home rules.
+    Folder { path: String, outside_repo: bool },
+    /// An https Skeletal server.
+    Server(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvBlock {
+    /// `None` for the plain `env { }` block; `Some("prod")` for `env "prod" { }`.
+    pub name: Option<String>,
+    pub vars: Vec<(String, RefPath)>,
+}
