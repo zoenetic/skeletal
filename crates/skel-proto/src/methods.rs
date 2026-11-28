@@ -1,0 +1,390 @@
+//! Every method's name, parameters and result (SPEC-003 section 4).
+//!
+//! All parameter structs refuse unknown fields. Fields named `…_fd` or
+//! holding a secret are indexes into the fds the message carries; the
+//! value itself never appears in JSON.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// A method: its wire name and its typed params and result.
+pub trait Method {
+    const NAME: &'static str;
+    type Params: Serialize + DeserializeOwned;
+    type Result: Serialize + DeserializeOwned;
+}
+
+/// Index into the fds a message carries.
+pub type Fd = u8;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+macro_rules! method {
+    ($ty:ident, $name:literal, $params:ty, $result:ty) => {
+        #[derive(Debug)]
+        pub enum $ty {}
+        impl Method for $ty {
+            const NAME: &'static str = $name;
+            type Params = $params;
+            type Result = $result;
+        }
+    };
+}
+
+/// Who is calling, decided by skeletald (ADR-003 Q6), never by the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CallerClass {
+    Terminal,
+    Hook,
+    Lsp,
+    Helper,
+    Agent,
+    Pam,
+    Sync,
+    Other,
+}
+
+impl CallerClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CallerClass::Terminal => "terminal",
+            CallerClass::Hook => "hook",
+            CallerClass::Lsp => "lsp",
+            CallerClass::Helper => "helper",
+            CallerClass::Agent => "agent",
+            CallerClass::Pam => "pam",
+            CallerClass::Sync => "sync",
+            CallerClass::Other => "other",
+        }
+    }
+}
+
+// Session
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloParams {
+    pub client: String,
+    pub version: String,
+    pub api: u32,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HelloResult {
+    pub service_version: String,
+    pub api: u32,
+    pub caller_class: CallerClass,
+    pub session_id: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
+method!(Hello, "hello", HelloParams, HelloResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StatusResult {
+    pub initialised: bool,
+    pub locked: bool,
+    pub device: Option<String>,
+    /// "software" in M1 (shown as a warning, D33).
+    pub chip: Option<String>,
+    pub vaults: Vec<VaultInfo>,
+    pub caller_class: CallerClass,
+}
+
+method!(Status, "status", Empty, StatusResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitParams {
+    /// Name of the first home vault, e.g. "personal".
+    pub vault: String,
+    /// The new unlock password.
+    pub password: Fd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InitResult {
+    pub vault_id: String,
+    pub device_id: String,
+    /// The 12 recovery words, to show once.
+    pub recovery: Fd,
+}
+
+method!(Init, "init", InitParams, InitResult);
+method!(Lock, "lock", Empty, Empty);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlockPasswordParams {
+    pub password: Fd,
+}
+
+method!(
+    UnlockPassword,
+    "unlock.password",
+    UnlockPasswordParams,
+    Empty
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlockRecoveryParams {
+    pub words: Fd,
+    /// New unlock password: recovery re-wraps the device key.
+    pub password: Fd,
+}
+
+method!(
+    UnlockRecovery,
+    "unlock.recovery",
+    UnlockRecoveryParams,
+    Empty
+);
+
+// Vaults and items
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultInfo {
+    pub id: String,
+    pub name: String,
+    /// "home" in M1; "repo" later.
+    pub kind: String,
+    pub format: u32,
+    pub read_only: bool,
+    pub items: u32,
+}
+
+method!(VaultList, "vault.list", Empty, Vec<VaultInfo>);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemListParams {
+    #[serde(default)]
+    pub vault: Option<String>,
+    #[serde(default)]
+    pub query: Option<String>,
+    #[serde(default, rename = "type")]
+    pub item_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldInfo {
+    pub name: String,
+    pub sealed: bool,
+    /// Plain fields only; sealed values are never listed.
+    pub plain: Option<String>,
+    pub version: Option<u32>,
+    pub generate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemInfo {
+    pub vault: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub env: Option<String>,
+    pub tags: Vec<String>,
+    pub fields: Vec<FieldInfo>,
+    /// Its MAC doesn't match: edited outside Skeletal (F3).
+    pub flagged: bool,
+}
+
+method!(ItemList, "item.list", ItemListParams, Vec<ItemInfo>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathParams {
+    /// `vault/item` or `vault/item#field`.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueResult {
+    pub value: Fd,
+}
+
+method!(ItemGet, "item.get", PathParams, ValueResult);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemPutParams {
+    /// `vault/item`.
+    pub path: String,
+    /// Item type when creating; defaults to `env`.
+    #[serde(default, rename = "type")]
+    pub item_type: Option<String>,
+    #[serde(default)]
+    pub env: Option<String>,
+    /// Plain fields to set.
+    #[serde(default)]
+    pub plain: BTreeMap<String, String>,
+    /// `field=value\0…` for fields to seal.
+    #[serde(default)]
+    pub values: Option<Fd>,
+    /// Refuse if the item already exists.
+    #[serde(default)]
+    pub create: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriteResult {
+    /// Newest version written to any field.
+    pub version: u32,
+}
+
+method!(ItemPut, "item.put", ItemPutParams, WriteResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeParams {
+    #[serde(default)]
+    pub length: Option<u32>,
+    /// e.g. "letters digits symbols".
+    #[serde(default)]
+    pub sets: Option<String>,
+    /// Passphrase of this many words instead of characters.
+    #[serde(default)]
+    pub words: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemGenerateParams {
+    /// `vault/item` (main field) or `vault/item#field`.
+    pub path: String,
+    #[serde(default, rename = "type")]
+    pub item_type: Option<String>,
+    /// Overrides the field's `generate` recipe; stored with it.
+    #[serde(default)]
+    pub recipe: Option<RecipeParams>,
+}
+
+method!(
+    ItemGenerate,
+    "item.generate",
+    ItemGenerateParams,
+    WriteResult
+);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryEntry {
+    pub field: String,
+    pub version: u32,
+    pub time: i64,
+    pub device: String,
+    pub current: bool,
+}
+
+method!(ItemHistory, "item.history", PathParams, Vec<HistoryEntry>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemRestoreParams {
+    /// `vault/item#field`.
+    pub path: String,
+    pub version: u32,
+}
+
+method!(ItemRestore, "item.restore", ItemRestoreParams, WriteResult);
+method!(ItemDelete, "item.delete", PathParams, Empty);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PurgeResult {
+    pub versions: u32,
+    pub backups: u32,
+}
+
+method!(ItemPurge, "item.purge", PathParams, PurgeResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRestoreParams {
+    pub vault: String,
+    /// `YYYY-MM-DD`.
+    pub day: String,
+}
+
+method!(
+    BackupRestore,
+    "backup.restore",
+    BackupRestoreParams,
+    WriteResult
+);
+method!(BackupList, "backup.list", PathParams, Vec<String>);
+
+// Running things
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRef {
+    /// Environment variable name.
+    pub name: String,
+    /// `vault/item#field`.
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPrepareParams {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    /// The repo's `skeletal.kdl`, if any: agents are scoped to it (R2).
+    #[serde(default)]
+    pub repo: Option<String>,
+    pub refs: Vec<RunRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPrepareResult {
+    /// `NAME=value\0…`.
+    pub values: Fd,
+    /// Output must be scrubbed of these values (agent callers).
+    pub scrub: bool,
+}
+
+method!(
+    RunPrepare,
+    "run.prepare",
+    RunPrepareParams,
+    RunPrepareResult
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_params() {
+        let ok: ItemPutParams =
+            serde_json::from_str(r#"{"path":"personal/x","values":0}"#).unwrap();
+        assert_eq!(ok.values, Some(0));
+        assert!(
+            serde_json::from_str::<ItemPutParams>(r#"{"path":"p/x","value":"hunter2"}"#).is_err()
+        );
+        assert!(serde_json::from_str::<Empty>(r#"{"a":1}"#).is_err());
+        assert_eq!(
+            serde_json::to_string(&CallerClass::Agent).unwrap(),
+            "\"agent\""
+        );
+        assert_eq!(Hello::NAME, "hello");
+    }
+}

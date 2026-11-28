@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 pub mod crypto;
 pub mod format;
+pub mod generate;
 pub mod ids;
+pub mod policy;
 pub mod recovery;
 pub mod vault;
 pub mod wire;

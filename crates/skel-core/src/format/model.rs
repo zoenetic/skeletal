@@ -125,6 +125,16 @@ pub enum CharSet {
 }
 
 impl CharSet {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CharSet::Letters => "letters",
+            CharSet::Lower => "lower",
+            CharSet::Upper => "upper",
+            CharSet::Digits => "digits",
+            CharSet::Symbols => "symbols",
+        }
+    }
+
     pub fn from_name(s: &str) -> Option<CharSet> {
         Some(match s {
             "letters" => CharSet::Letters,

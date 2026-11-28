@@ -1,0 +1,116 @@
+//! Who is on the other end of a connection (SPEC-003 sections 1 and 3, T7).
+//!
+//! The kernel tells us the peer's uid and pid (SO_PEERCRED). We take a
+//! pidfd at once, read the process and its ancestors from `/proc`, then
+//! check the process's start time again, so a pid that died and was reused
+//! halfway through can't borrow another process's class.
+
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+
+use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use skel_core::policy::{self, AGENT_ENV, Class, Proc};
+
+#[derive(Debug)]
+pub struct Peer {
+    pub uid: u32,
+    pub pid: i32,
+    pub exe: String,
+    pub class: Class,
+    /// Held for the connection's life (T7).
+    _pidfd: Option<OwnedFd>,
+}
+
+const MAX_DEPTH: usize = 64;
+
+/// `(ppid, start time)` from `/proc/<pid>/stat`.
+fn stat(pid: i32) -> Option<(i32, u64)> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name may hold spaces and parentheses; fields resume
+    // after the last ')'.
+    let rest = &s[s.rfind(')')? + 2..];
+    let f: Vec<&str> = rest.split(' ').collect();
+    // rest starts at field 3 (state): ppid is field 4, starttime field 22.
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+fn read_proc(pid: i32) -> Proc {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let args = std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| {
+            b.split(|c| *c == 0)
+                .take(2)
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let agent_env = std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
+        env.split(|c| *c == 0).any(|kv| {
+            let (k, v) = kv.split_at(kv.iter().position(|c| *c == b'=').unwrap_or(kv.len()));
+            v.len() > 1 && AGENT_ENV.iter().any(|a| a.as_bytes() == k)
+        })
+    });
+    Proc {
+        exe,
+        args,
+        agent_env,
+    }
+}
+
+/// Reads the peer of `stream` and decides its class.
+pub fn inspect(stream: &UnixStream, skel_exe: &str) -> std::io::Result<Peer> {
+    let cred = rustix::net::sockopt::socket_peercred(stream)?;
+    let pid = cred.pid.as_raw_nonzero().get();
+    let pidfd = pidfd_open(cred.pid, PidfdFlags::empty()).ok();
+    let (_, start) = stat(pid).ok_or_else(|| std::io::Error::other("the caller went away"))?;
+    let caller = read_proc(pid);
+    let mut ancestors = Vec::new();
+    let mut cur = pid;
+    for _ in 0..MAX_DEPTH {
+        let Some((ppid, _)) = stat(cur) else { break };
+        if ppid <= 1 {
+            break;
+        }
+        ancestors.push(read_proc(ppid));
+        cur = ppid;
+    }
+    // Same process still? (pid reuse check)
+    if stat(pid).map(|s| s.1) != Some(start) {
+        return Err(std::io::Error::other("the caller went away"));
+    }
+    let class = policy::classify(&caller, &ancestors, skel_exe);
+    let _ = Pid::from_raw(pid);
+    Ok(Peer {
+        uid: cred.uid.as_raw(),
+        pid,
+        exe: caller.exe,
+        class,
+        _pidfd: pidfd,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sees_itself() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        let me = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let p = inspect(&a, &me).unwrap();
+        assert_eq!(p.pid as u32, std::process::id());
+        assert_eq!(p.uid, rustix::process::getuid().as_raw());
+        // Run under an agent or not, the class is one of these two.
+        assert!(
+            matches!(p.class, Class::Terminal | Class::Agent),
+            "{:?}",
+            p.class
+        );
+        assert!(stat(p.pid).is_some());
+    }
+}
