@@ -22,6 +22,8 @@ allow = [
     "CC0-1.0",
     "AGPL-3.0-only",
 ]
+# libFuzzer is only built for the fuzz job (fuzz/), never shipped.
+exceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]
 
 [bans]
 multiple-versions = "warn"
