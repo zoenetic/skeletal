@@ -742,7 +742,7 @@ impl<'a> Checker<'a> {
                         file.repos.push(rule);
                     }
                 }
-                other => self.err(
+                _ => self.err(
                     Code::UnknownNode,
                     off(node),
                     "unknown node".to_owned(),
@@ -846,7 +846,7 @@ impl<'a> Checker<'a> {
                         None => {}
                     }
                 }
-                other => self.err(
+                _ => self.err(
                     Code::UnknownNode,
                     off(c),
                     "unknown rule".to_owned(),
@@ -1074,7 +1074,7 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                other => self.err(
+                _ => self.err(
                     Code::UnknownNode,
                     off(node),
                     "unknown node".to_owned(),
