@@ -23,8 +23,13 @@ fuzz_target!(|data: &[u8]| {
     let canon = first.canonical();
     let second = match parse_bytes(canon.as_bytes()) {
         Ok(p) => p,
-        Err(e) => panic!("canonical output failed to parse: {e:?}\n{canon}"),
+        // Lengths and codes only: a corpus may hold real files. libFuzzer
+        // saves the input to fuzz/artifacts.
+        Err(e) => {
+            let codes: Vec<_> = e.iter().map(|d| d.code).collect();
+            panic!("canonical output ({} bytes) failed to parse: {codes:?}", canon.len())
+        }
     };
-    assert_eq!(meaning(&first.file), meaning(&second.file), "model changed:\n{canon}");
-    assert_eq!(second.canonical(), canon, "canonical not stable");
+    assert!(meaning(&first.file) == meaning(&second.file), "model changed ({} bytes)", canon.len());
+    assert!(second.canonical() == canon, "canonical not stable ({} bytes)", canon.len());
 });
