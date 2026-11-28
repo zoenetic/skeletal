@@ -1,0 +1,11 @@
+[package]
+name = "skel-proto"
+description = "Skeletal service API types (JSON-RPC)"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

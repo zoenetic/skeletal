@@ -1,0 +1,11 @@
+[package]
+name = "skel-chip"
+description = "Skeletal device keys: software key now, TPM and FIDO2 later"
+license = "MIT OR Apache-2.0"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

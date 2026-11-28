@@ -1,0 +1,15 @@
+[package]
+name = "skel-cli"
+description = "The skel command"
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "skel"
+path = "src/main.rs"

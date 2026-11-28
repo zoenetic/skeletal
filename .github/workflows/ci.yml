@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# CI holds no secrets (I6). Read-only token for every job.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v31
+      - run: nix flake check --print-build-logs
+
+  reproducible:
+    # Build twice in different directories and compare the binaries.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: a
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: b
+      - name: Build both copies
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}/a=/src --remap-path-prefix=${{ github.workspace }}/b=/src --remap-path-prefix=/home/runner/.cargo=/cargo
+          SOURCE_DATE_EPOCH: "0"
+        run: |
+          (cd a && cargo build --release --locked)
+          (cd b && cargo build --release --locked)
+      - run: |
+          for bin in skel skeletald; do
+            sha256sum a/target/release/$bin b/target/release/$bin
+            cmp a/target/release/$bin b/target/release/$bin
+          done
