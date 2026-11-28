@@ -1,0 +1,6 @@
+vault "personal" id="vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c" format=1
+
+login "github" {
+    k "username" "oz"
+    url "https://github.com"
+}
