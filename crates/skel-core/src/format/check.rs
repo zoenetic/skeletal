@@ -1100,7 +1100,7 @@ impl<'a> Checker<'a> {
 }
 
 /// `skeletal:v1:` followed by unpadded base64url long enough for a body.
-pub(crate) fn is_sealed_text(s: &str) -> bool {
+pub fn is_sealed_text(s: &str) -> bool {
     let Some(body) = s.strip_prefix(SEALED_PREFIX) else {
         return false;
     };

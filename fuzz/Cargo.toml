@@ -20,3 +20,10 @@ doc = false
 bench = false
 
 [workspace]
+
+[[bin]]
+name = "open_sealed"
+path = "fuzz_targets/open_sealed.rs"
+test = false
+doc = false
+bench = false
