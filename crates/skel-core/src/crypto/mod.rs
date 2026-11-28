@@ -133,7 +133,7 @@ pub fn lp(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// XChaCha20-Poly1305 encrypt in place; returns the tag.
-pub(crate) fn aead_seal(
+pub fn aead_seal(
     key: &Key,
     nonce: &[u8; NONCE_LEN],
     ad: &[u8],
@@ -147,7 +147,7 @@ pub(crate) fn aead_seal(
 }
 
 /// XChaCha20-Poly1305 decrypt in place. On failure the buffer is zeroed.
-pub(crate) fn aead_open(
+pub fn aead_open(
     key: &Key,
     nonce: &[u8; NONCE_LEN],
     ad: &[u8],
@@ -155,12 +155,7 @@ pub(crate) fn aead_open(
     tag: &[u8; TAG_LEN],
 ) -> Result<(), CryptoError> {
     let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
-    let r = cipher.decrypt_inout_detached(
-        &XNonce::from(*nonce),
-        ad,
-        buf.into(),
-        &Tag::from(*tag),
-    );
+    let r = cipher.decrypt_inout_detached(&XNonce::from(*nonce), ad, buf.into(), &Tag::from(*tag));
     if r.is_err() {
         buf.zeroize();
         return Err(CryptoError::Rejected);

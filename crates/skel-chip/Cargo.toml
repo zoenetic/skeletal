@@ -9,3 +9,9 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+blake3 = { version = "1.8", default-features = false }
+skel-core = { version = "0.0.1", path = "../skel-core" }
+zeroize = "1"
