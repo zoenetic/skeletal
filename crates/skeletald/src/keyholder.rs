@@ -847,7 +847,7 @@ impl Keyholder {
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut r = rules::load(&home, &u.rules_key)?;
-        rules::rule_mut(&mut r.file, &repo.id).mode = Some(m);
+        rules::rule_mut(&mut r.file, &repo).mode = Some(m);
         rules::save(&home, &u.rules_key, &r.file)
     }
 
@@ -897,7 +897,7 @@ impl Keyholder {
             }
         }
         let mut r = rules::load(&home, &u.rules_key)?;
-        let rule = rules::rule_mut(&mut r.file, &repo.id);
+        let rule = rules::rule_mut(&mut r.file, &repo);
         for g in grants {
             rule.allow_home.retain(|x| x.env != g.env);
             rule.allow_home.push(g);
@@ -920,8 +920,8 @@ impl Keyholder {
         let (wants, grants, mode, id) = match &repo {
             Some(repo) => (
                 repo.config.wants.clone(),
-                rules::grants(&r.file, &repo.id),
-                rules::mode(&r.file, &repo.id),
+                rules::grants(&r.file, repo),
+                rules::mode(&r.file, repo),
                 Some(repo.id.clone()),
             ),
             None => (vec![], vec![], r.file.default_mode, None),

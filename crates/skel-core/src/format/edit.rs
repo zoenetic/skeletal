@@ -246,6 +246,9 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
     );
     for r in &a.repos {
         out.push_str(&format!("\nrepo {}", quote(&r.remote)));
+        if let Some(p) = &r.path {
+            out.push_str(&format!(" path={}", quote(p)));
+        }
         if let Some(m) = r.mode {
             out.push_str(&format!(" mode=\"{}\"", m.as_str()));
         }
@@ -285,6 +288,7 @@ mod tests {
             format: 1,
             default_mode: Mode::Ask,
             repos: vec![RepoRule {
+                path: Some("/home/oz/src/skeletal".into()),
                 remote: "github.com/oz/skeletal".into(),
                 mode: Some(Mode::Auto),
                 allow: vec![],
