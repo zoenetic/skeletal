@@ -32,6 +32,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@v2
+      # The fuzz crate has its own lockfile.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: fuzz/Cargo.toml
 
   nix:
     runs-on: ubuntu-latest
@@ -74,7 +78,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal
+      # A dated nightly, so a new one can't break PRs. Bump it on purpose.
+      - run: rustup toolchain install nightly-2026-11-01 --profile minimal
       - run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: Fuzz each target for 2 minutes
         working-directory: fuzz
@@ -82,7 +87,7 @@ jobs:
           for t in parse open_sealed records; do
             mkdir -p corpus/$t
             cp seeds/$t/* corpus/$t/
-            cargo +nightly fuzz run $t corpus/$t -- -max_total_time=120
+            cargo +nightly-2026-11-01 fuzz run $t corpus/$t -- -max_total_time=120
           done
       - if: failure()
         uses: actions/upload-artifact@v4
