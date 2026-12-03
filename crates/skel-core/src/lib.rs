@@ -6,3 +6,5 @@ pub mod crypto;
 pub mod format;
 pub mod ids;
 pub mod recovery;
+pub mod vault;
+pub mod wire;
