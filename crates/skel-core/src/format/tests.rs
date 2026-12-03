@@ -377,6 +377,26 @@ fn repo_errors() {
         vec![Code::Duplicate]
     );
     assert_eq!(err_codes(&format!("{head}want \"1A\"\n")), vec![Code::Name]);
+    // Loader variables can't be wanted or set from a vault (W6).
+    for bad in [
+        "LD_PRELOAD",
+        "BASH_ENV",
+        "PATH",
+        "node_options",
+        "DYLD_INSERT_LIBRARIES",
+    ] {
+        assert_eq!(
+            err_codes(&format!("{head}want \"{bad}\"\n")),
+            vec![Code::Name],
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        err_codes(&format!(
+            "{head}env {{\n    LD_PRELOAD (ref)\"dev/x#value\"\n}}\n"
+        )),
+        vec![Code::Name]
+    );
     assert_eq!(
         err_codes(&format!("{head}env {{\n}}\nenv {{\n}}\n")),
         vec![Code::Duplicate]

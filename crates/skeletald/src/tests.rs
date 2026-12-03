@@ -754,21 +754,23 @@ fn garbage_collection_keeps_live_candidates() {
 #[test]
 fn who_may_call_what() {
     use crate::server::allowed;
-    let all = [
-        "hello",
-        "status",
-        "init",
-        "unlock.password",
-        "lock",
-        "vault.list",
-        "item.list",
-        "item.get",
-        "item.put",
+    // Every method skel-proto defines, read from its source, so a new
+    // method can't slip past this table.
+    let src = include_str!("../../skel-proto/src/methods.rs");
+    let all: Vec<&str> = src
+        .split("method!(")
+        .skip(1)
+        .filter_map(|m| m.split('"').nth(1))
+        .collect();
+    for m in [
+        "rules.allow",
+        "rules.mode",
+        "env.use",
         "item.purge",
-        "item.delete",
-        "backup.restore",
         "run.prepare",
-    ];
+    ] {
+        assert!(all.contains(&m), "{m} missing from {all:?}");
+    }
     for m in all {
         assert!(allowed(Class::Terminal, false, m), "terminal {m}");
         let agent = matches!(m, "hello" | "status" | "run.prepare");

@@ -20,8 +20,8 @@ pub use edit::{EditError, Editor, NewValue, agents_text, new_vault};
 pub use error::{Code, Diagnostic, Position};
 pub use model::*;
 pub use names::{
-    Pattern, RefError, RefPath, is_env_name, is_field_name, is_item_name, is_vault_id,
-    is_vault_name,
+    Pattern, RefError, RefPath, is_env_name, is_field_name, is_item_name, is_loader_env,
+    is_vault_id, is_vault_name,
 };
 pub use types::ItemType;
 

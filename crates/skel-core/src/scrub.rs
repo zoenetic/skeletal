@@ -69,6 +69,19 @@ fn url_encode(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The base64 text of `v` when it sits `k` bytes into a longer encoded
+/// string (`k` = 1 or 2), keeping only the characters that depend on `v`
+/// alone. `Basic base64("user:" + secret)` puts the secret at such an
+/// offset.
+fn base64_at(v: &[u8], k: usize, table: &[u8; 64]) -> Vec<u8> {
+    let mut padded = vec![0u8; k];
+    padded.extend_from_slice(v);
+    let enc = base64(&padded, table, false);
+    let first = (8 * k).div_ceil(6);
+    let last = (8 * (k + v.len())) / 6;
+    enc.get(first..last).map(<[u8]>::to_vec).unwrap_or_default()
+}
+
 /// Every form of `v` that gets scrubbed.
 pub fn forms(v: &[u8]) -> Vec<Vec<u8>> {
     let mut f = vec![
@@ -79,6 +92,10 @@ pub fn forms(v: &[u8]) -> Vec<Vec<u8>> {
         hex(v, false),
         hex(v, true),
         url_encode(v),
+        base64_at(v, 1, B64),
+        base64_at(v, 2, B64),
+        base64_at(v, 1, B64URL),
+        base64_at(v, 2, B64URL),
     ];
     // A JSON-escaped copy, for values with quotes or backslashes.
     if v.iter().any(|b| *b == b'"' || *b == b'\\') {
@@ -119,14 +136,30 @@ impl Scrubber {
         self.needles.is_empty()
     }
 
-    fn mask(&mut self, buf: &[u8], out: &mut Vec<u8>) -> usize {
+    fn mask(&mut self, buf: &[u8], out: &mut Vec<u8>, at_end: bool) -> usize {
         // Returns how many bytes of `buf` were consumed (everything that
         // can't be the start of a match cut off by the chunk's end).
         let mut i = 0;
-        let keep = self.longest.saturating_sub(1);
+        let keep = if at_end {
+            0
+        } else {
+            self.longest.saturating_sub(1)
+        };
         let safe_end = buf.len().saturating_sub(keep);
         while i < buf.len() {
-            if let Some(n) = self.needles.iter().find(|n| buf[i..].starts_with(n)) {
+            let rest = &buf[i..];
+            // A longer needle may still be arriving: masking the shorter one
+            // now would let the longer one's tail through in the clear.
+            if !at_end
+                && i >= safe_end
+                && self
+                    .needles
+                    .iter()
+                    .any(|n| n.len() > rest.len() && n.starts_with(rest))
+            {
+                break;
+            }
+            if let Some(n) = self.needles.iter().find(|n| rest.starts_with(n)) {
                 out.extend_from_slice(MASK);
                 i += n.len();
                 self.hits += 1;
@@ -149,7 +182,7 @@ impl Scrubber {
         let mut buf = Zeroizing::new(std::mem::take(&mut *self.held));
         buf.extend_from_slice(chunk);
         let mut out = Vec::with_capacity(buf.len());
-        let used = self.mask(&buf, &mut out);
+        let used = self.mask(&buf, &mut out, false);
         self.held = Zeroizing::new(buf[used..].to_vec());
         out
     }
@@ -159,10 +192,8 @@ impl Scrubber {
         let buf = Zeroizing::new(std::mem::take(&mut *self.held));
         let mut out = Vec::new();
         // Nothing more is coming, so hold nothing back.
-        let longest = std::mem::replace(&mut self.longest, 1);
-        let used = self.mask(&buf, &mut out);
+        let used = self.mask(&buf, &mut out, true);
         out.extend_from_slice(&buf[used..]);
-        self.longest = longest;
         out
     }
 }
@@ -208,6 +239,42 @@ mod tests {
             "raw=[skeletal: hidden] b64=[skeletal: hidden] hex=[skeletal: hidden] url=[skeletal: hidden] end"
         );
         assert_eq!(s.hits, 4);
+    }
+
+    #[test]
+    fn a_longer_value_is_not_cut_by_a_shorter_prefix() {
+        let mut s = Scrubber::new([&b"abcdef"[..], &b"abcdefghij"[..]]);
+        // Split right after the short value, while the long one is arriving.
+        for split in 1..16 {
+            let text = b"x abcdefghij y";
+            let (a, b) = text.split_at(split.min(text.len()));
+            assert_eq!(
+                all(&mut s, &[a, b]),
+                b"x [skeletal: hidden] y",
+                "split at {split}"
+            );
+        }
+        // The short one alone is still masked, at the end of the stream too.
+        assert_eq!(all(&mut s, &[b"x abcdef", b""]), b"x [skeletal: hidden]");
+        assert_eq!(all(&mut s, &[b"abcdefgh"]), b"[skeletal: hidden]gh");
+    }
+
+    #[test]
+    fn base64_at_any_offset() {
+        let secret = b"hunter2-secret";
+        for prefix in [&b""[..], b"u", b"us", b"user:", b"ab:"] {
+            let mut whole = prefix.to_vec();
+            whole.extend_from_slice(secret);
+            whole.extend_from_slice(b"!");
+            let text = base64(&whole, B64, true);
+            let mut s = Scrubber::new([&secret[..]]);
+            let out = all(&mut s, &[&text]);
+            assert!(
+                s.hits > 0,
+                "prefix {prefix:?}: {}",
+                String::from_utf8_lossy(&out)
+            );
+        }
     }
 
     #[test]
