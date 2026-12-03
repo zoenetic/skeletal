@@ -365,6 +365,12 @@ fn rollback_is_refused() {
         code(unlock(&mut c, b"correct horse").unwrap_err()),
         Code::Tampered
     );
+    // Cutting the mark short doesn't switch the check off either.
+    std::fs::write(state.join("hwm"), b"short").unwrap();
+    assert_eq!(
+        code(unlock(&mut c, b"correct horse").unwrap_err()),
+        Code::Tampered
+    );
 }
 
 #[test]
