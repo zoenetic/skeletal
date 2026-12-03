@@ -1118,6 +1118,7 @@ dependencies = [
  "skel-core",
  "skel-proto",
  "skel-store",
+ "subtle",
  "zeroize",
 ]
 

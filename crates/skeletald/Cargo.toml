@@ -23,6 +23,7 @@ skel-chip = { version = "0.0.1", path = "../skel-chip" }
 skel-core = { version = "0.0.1", path = "../skel-core" }
 skel-proto = { version = "0.0.1", path = "../skel-proto" }
 skel-store = { version = "0.0.1", path = "../skel-store" }
+subtle = "2.6.1"
 zeroize = "1.9.2"
 
 [lints]

@@ -96,6 +96,12 @@ impl DeviceSecret {
         xwing::SecretKey::from_seed(blake3::derive_key(ctx::XWING, &self.0))
     }
 
+    /// A local key for this device's own state (e.g. the MAC on home
+    /// rules), separate from its X-Wing and signing keys.
+    pub fn local_key(&self, context: &str) -> Key {
+        Key::from_bytes(blake3::derive_key(context, &self.0))
+    }
+
     pub fn signing(&self) -> sign::SigningKey {
         sign::SigningKey::from_seed(blake3::derive_key(ctx::ED25519, &self.0))
     }
