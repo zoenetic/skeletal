@@ -660,10 +660,18 @@ impl Keyholder {
             };
             let file = v.file.clone();
             v.commit(home, me, t, vec![body], file, history)?;
-            v.collect_garbage(home)?;
+            // The purge is recorded; a clean-up that can't finish is
+            // reported rather than failing it, and purging again retries
+            // the clean-up.
+            let (store_left, store_error) = match v.collect_garbage(home) {
+                Ok((_, held)) => (held, None),
+                Err(e) => (0, Some(e.data.message)),
+            };
             Ok(PurgeResult {
                 versions,
                 backups: touched,
+                store_left,
+                store_error,
             })
         })
     }
