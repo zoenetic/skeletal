@@ -834,3 +834,42 @@ fn who_may_call_what() {
         }
     }
 }
+
+/// logind asks for the keys while a request holds them: the drop is
+/// marked, and the server carries it out before the next request runs.
+#[test]
+fn a_drop_during_a_request_happens_before_the_next_one() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (a, b) = UnixStream::pair().unwrap();
+    let server = Server {
+        drop_pending: pending.clone(),
+        keyholder: kh.clone(),
+        skel_exe: String::new(),
+        uid: rustix::process::getuid().as_raw(),
+        force_class: Some(Class::Terminal),
+    };
+    std::thread::spawn(move || server.connection(b));
+    let mut c = Client::from_stream(a);
+    c.hello("test", "0").unwrap();
+    init(&mut c);
+    let (s, _) = c.call::<Status>(&Empty {}, &[]).unwrap();
+    assert!(!s.locked);
+
+    // A request is running (it holds the keyholder) when the drop comes.
+    let busy = kh.lock().unwrap();
+    assert_eq!(
+        crate::session::drop_keys(&kh, &pending, std::time::Duration::from_millis(50)),
+        None
+    );
+    assert!(pending.load(Ordering::SeqCst));
+    // The next request queues behind it.
+    let next = std::thread::spawn(move || c.call::<Status>(&Empty {}, &[]).unwrap().0);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    drop(busy);
+    let s = next.join().unwrap();
+    assert!(s.locked, "keys must be gone before the next request runs");
+    assert!(!pending.load(Ordering::SeqCst));
+    assert!(!kh.lock().unwrap().is_unlocked());
+}

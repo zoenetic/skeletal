@@ -180,6 +180,23 @@ fn take_inhibitor(conn: &Connection, loud: bool) -> Option<OwnedFd> {
 pub fn watch(
     conn: &Connection,
     session_id: Option<String>,
+    drop_keys: impl FnMut(Reason),
+) -> zbus::Result<()> {
+    watch_every(conn, session_id, RETRY, drop_keys)
+}
+
+/// What `watch` couldn't get at first and keeps trying for.
+struct Held {
+    session: Option<OwnedObjectPath>,
+    inhibitor: Option<OwnedFd>,
+    /// Between PrepareForSleep(true) and (false): no new inhibitor then.
+    asleep: bool,
+}
+
+fn watch_every(
+    conn: &Connection,
+    session_id: Option<String>,
+    retry: Duration,
     mut drop_keys: impl FnMut(Reason),
 ) -> zbus::Result<()> {
     let rule = MatchRule::builder()
@@ -188,62 +205,83 @@ pub fn watch(
         .build();
     // Subscribe before taking the inhibitor, so no signal is missed.
     let signals = MessageIterator::for_match_rule(rule, conn, Some(64))?;
-    let mut inhibitor = take_inhibitor(conn, true);
-    let mut session = find_session(conn, session_id.as_deref(), true);
-    let mut asleep = false;
-    let mut next_retry = Instant::now() + RETRY;
-    for msg in signals {
-        let Ok(msg) = msg else { continue };
-        // Whatever arrives, use it as a chance to fill in what's missing.
-        if (session.is_none() || (inhibitor.is_none() && !asleep)) && Instant::now() >= next_retry {
-            next_retry = Instant::now() + RETRY;
-            if session.is_none() {
-                session = find_session(conn, session_id.as_deref(), false);
-            }
-            if inhibitor.is_none() && !asleep {
-                inhibitor = take_inhibitor(conn, false);
-            }
-        }
-        let h = msg.header();
-        let (Some(iface), Some(member), Some(path)) = (h.interface(), h.member(), h.path()) else {
-            continue;
-        };
-        let ours = session
-            .as_ref()
-            .is_some_and(|s| s.as_str() == path.as_str());
-        match (iface.as_str(), member.as_str()) {
-            (MANAGER, "PrepareForSleep") => match msg.body().deserialize::<bool>() {
-                Ok(true) => {
-                    asleep = true;
-                    drop_keys(Reason::Suspend);
-                    // Done: let the machine sleep.
-                    inhibitor = None;
+    let held = Mutex::new(Held {
+        inhibitor: take_inhibitor(conn, true),
+        session: find_session(conn, session_id.as_deref(), true),
+        asleep: false,
+    });
+    let held = &held;
+    let lock = || {
+        held.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // On a timer, not on the next signal: a quiet bus could otherwise
+        // leave the machine sleeping with keys in RAM for hours.
+        let retrier = s.spawn(|| {
+            while !stop.load(Ordering::Acquire) {
+                std::thread::park_timeout(retry);
+                if stop.load(Ordering::Acquire) {
+                    break;
                 }
-                Ok(false) => {
-                    asleep = false;
-                    if inhibitor.is_none() {
-                        inhibitor = take_inhibitor(conn, true);
+                let mut h = lock();
+                if h.session.is_none() {
+                    h.session = find_session(conn, session_id.as_deref(), false);
+                }
+                if h.inhibitor.is_none() && !h.asleep {
+                    h.inhibitor = take_inhibitor(conn, false);
+                }
+            }
+        });
+        for msg in signals {
+            let Ok(msg) = msg else { continue };
+            let h = msg.header();
+            let (Some(iface), Some(member), Some(path)) = (h.interface(), h.member(), h.path())
+            else {
+                continue;
+            };
+            let ours = lock()
+                .session
+                .as_ref()
+                .is_some_and(|s| s.as_str() == path.as_str());
+            match (iface.as_str(), member.as_str()) {
+                (MANAGER, "PrepareForSleep") => match msg.body().deserialize::<bool>() {
+                    Ok(true) => {
+                        lock().asleep = true;
+                        drop_keys(Reason::Suspend);
+                        // Done: let the machine sleep.
+                        lock().inhibitor = None;
+                    }
+                    Ok(false) => {
+                        let mut h = lock();
+                        h.asleep = false;
+                        if h.inhibitor.is_none() {
+                            h.inhibitor = take_inhibitor(conn, true);
+                        }
+                    }
+                    Err(_) => {}
+                },
+                (SESSION, "Lock") if ours => drop_keys(Reason::ScreenLock),
+                (PROPS, "PropertiesChanged") if ours => {
+                    type Changed = (String, HashMap<String, OwnedValue>, Vec<String>);
+                    if let Ok((i, changed, _)) = msg.body().deserialize::<Changed>()
+                        && i == SESSION
+                        && changed
+                            .get("LockedHint")
+                            .and_then(|v| bool::try_from(v).ok())
+                            == Some(true)
+                    {
+                        drop_keys(Reason::ScreenLock);
                     }
                 }
-                Err(_) => {}
-            },
-            (SESSION, "Lock") if ours => drop_keys(Reason::ScreenLock),
-            (PROPS, "PropertiesChanged") if ours => {
-                type Changed = (String, HashMap<String, OwnedValue>, Vec<String>);
-                if let Ok((i, changed, _)) = msg.body().deserialize::<Changed>()
-                    && i == SESSION
-                    && changed
-                        .get("LockedHint")
-                        .and_then(|v| bool::try_from(v).ok())
-                        == Some(true)
-                {
-                    drop_keys(Reason::ScreenLock);
-                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    drop(inhibitor);
+        stop.store(true, Ordering::Release);
+        retrier.thread().unpark();
+    });
+    lock().inhibitor = None;
     Err(zbus::Error::Failure(
         "the system bus connection ended".to_owned(),
     ))
@@ -322,6 +360,17 @@ mod tests {
         fds: mpsc::Sender<std::io::PipeReader>,
         inhibit_ok: bool,
     ) -> Connection {
+        let on = |b| std::sync::Arc::new(AtomicBool::new(b));
+        fake_logind_switched(addr, fds, on(inhibit_ok), on(true))
+    }
+
+    /// `inhibit_ok` and `session_ok` can be flipped while it runs.
+    fn fake_logind_switched(
+        addr: &str,
+        fds: mpsc::Sender<std::io::PipeReader>,
+        inhibit_ok: std::sync::Arc<AtomicBool>,
+        session_ok: std::sync::Arc<AtomicBool>,
+    ) -> Connection {
         let conn = Builder::address(addr).unwrap().build().unwrap();
         conn.request_name(LOGIN1).unwrap();
         let c = conn.clone();
@@ -334,13 +383,16 @@ mod tests {
                 }
                 let member = h.member().map(|m| m.to_string()).unwrap_or_default();
                 let _ = match member.as_str() {
-                    "Inhibit" if !inhibit_ok => {
+                    "Inhibit" if !inhibit_ok.load(Ordering::SeqCst) => {
                         c.reply_error(&h, "org.freedesktop.DBus.Error.AccessDenied", &"not today")
                     }
                     "Inhibit" => {
                         let (r, w) = std::io::pipe().unwrap();
                         fds.send(r).unwrap();
                         c.reply(&h, &zbus::zvariant::Fd::from(w.as_fd()))
+                    }
+                    "Get" | "GetSession" if !session_ok.load(Ordering::SeqCst) => {
+                        c.reply_error(&h, "org.freedesktop.login1.NoSessionForPID", &"not yet")
                     }
                     "Get" => c.reply(&h, &Value::from("c1")),
                     "GetSession" => c.reply(&h, &ObjectPath::try_from(OURS).unwrap()),
@@ -524,5 +576,42 @@ mod tests {
         // The bus going away is an error the caller sees, not a quiet stop.
         drop(bus);
         assert!(done_rx.recv_timeout(wait).unwrap());
+    }
+
+    #[test]
+    fn retries_on_a_timer_without_waiting_for_a_signal() {
+        let Some((_bus, addr)) = bus() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let inhibit_ok = std::sync::Arc::new(AtomicBool::new(false));
+        let session_ok = std::sync::Arc::new(AtomicBool::new(false));
+        let (fd_tx, fd_rx) = mpsc::channel();
+        let logind = fake_logind_switched(&addr, fd_tx, inhibit_ok.clone(), session_ok.clone());
+        let (tx, rx) = mpsc::channel();
+        let me = Builder::address(addr.as_str()).unwrap().build().unwrap();
+        std::thread::spawn(move || {
+            let _ = watch_every(&me, None, Duration::from_millis(100), |r| {
+                tx.send(r).unwrap()
+            });
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // Without a session, a lock isn't ours yet.
+        logind
+            .emit_signal(None::<&str>, OURS, SESSION, "Lock", &())
+            .unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        // logind comes good; with no signal on the bus, both arrive.
+        inhibit_ok.store(true, Ordering::SeqCst);
+        session_ok.store(true, Ordering::SeqCst);
+        let _inhibitor = fd_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        logind
+            .emit_signal(None::<&str>, OURS, SESSION, "Lock", &())
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Reason::ScreenLock
+        );
     }
 }
