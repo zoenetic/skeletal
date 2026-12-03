@@ -47,6 +47,7 @@ fn keyholder(home: &TempHome) -> Arc<Mutex<Keyholder>> {
 fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
+        drop_pending: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -399,6 +400,7 @@ fn hello_comes_first_and_schema_is_strict() {
     let kh = keyholder(&home);
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
+        drop_pending: Default::default(),
         keyholder: kh,
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),

@@ -8,6 +8,9 @@
 //! needs the PAM module (later); until then you run `skel unlock`.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator};
@@ -33,6 +36,67 @@ impl Reason {
             Reason::Suspend => "suspend",
             Reason::ScreenLock => "screen lock",
         }
+    }
+}
+
+/// How long a key drop waits for a running request before leaving the
+/// drop to that request. Under logind's default 5 s inhibitor delay.
+pub const DROP_WAIT: Duration = Duration::from_secs(3);
+
+/// How often a missing inhibitor or session is looked for again.
+const RETRY: Duration = Duration::from_secs(30);
+
+/// Drops the keys. A request may be holding the keyholder (an unlock runs
+/// Argon2), so this marks the drop as pending first, which every request
+/// checks before and after it runs, then waits up to `wait` to do it
+/// itself. Returns whether the keys were held and are now gone; `false`
+/// with the mark still set means the running request will drop them as it
+/// ends.
+pub fn drop_keys<K: Lockable>(
+    keyholder: &Mutex<K>,
+    pending: &AtomicBool,
+    wait: Duration,
+) -> Option<bool> {
+    pending.store(true, Ordering::SeqCst);
+    let until = Instant::now() + wait;
+    loop {
+        match keyholder.try_lock() {
+            Ok(mut kh) => return Some(apply_pending(&mut *kh, pending)),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Some(apply_pending(&mut *e.into_inner(), pending));
+            }
+            Err(std::sync::TryLockError::WouldBlock) if Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        }
+    }
+}
+
+/// Carries out a pending drop; true if keys were held and are now gone.
+/// Requests call this with the keyholder held, before and after they run,
+/// so an unlock that finishes after the drop was asked for doesn't leave
+/// keys in memory.
+pub fn apply_pending<K: Lockable>(kh: &mut K, pending: &AtomicBool) -> bool {
+    if pending.swap(false, Ordering::SeqCst) && kh.is_unlocked() {
+        kh.lock();
+        return true;
+    }
+    false
+}
+
+/// What a key drop needs from the keyholder.
+pub trait Lockable {
+    fn is_unlocked(&self) -> bool;
+    fn lock(&mut self);
+}
+
+impl Lockable for crate::keyholder::Keyholder {
+    fn is_unlocked(&self) -> bool {
+        crate::keyholder::Keyholder::is_unlocked(self)
+    }
+    fn lock(&mut self) {
+        crate::keyholder::Keyholder::lock(self);
     }
 }
 
@@ -69,8 +133,50 @@ fn session_path(conn: &Connection, id: Option<String>) -> zbus::Result<OwnedObje
     reply.body().deserialize()
 }
 
-/// Watches logind until the connection ends, calling `drop_keys` before
-/// each suspend and on each screen lock. Errors only when setting up.
+/// The session to watch: the given id, falling back to the graphical
+/// session when that id doesn't resolve. Logs why when `loud`.
+fn find_session(conn: &Connection, id: Option<&str>, loud: bool) -> Option<OwnedObjectPath> {
+    if let Some(id) = id.filter(|i| !i.is_empty()) {
+        match session_path(conn, Some(id.to_owned())) {
+            Ok(p) => return Some(p),
+            Err(e) if loud => {
+                eprintln!(
+                    "skeletald: login session {id} not found ({e}); trying the graphical session"
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    match session_path(conn, None) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            if loud {
+                eprintln!(
+                    "skeletald: no login session found ({e}), so keys won't drop on screen lock yet; will keep looking"
+                );
+            }
+            None
+        }
+    }
+}
+
+fn take_inhibitor(conn: &Connection, loud: bool) -> Option<OwnedFd> {
+    match inhibit(conn) {
+        Ok(fd) => Some(fd),
+        Err(e) => {
+            if loud {
+                eprintln!(
+                    "skeletald: couldn't get logind to wait for skeletald before sleep ({e}); keys may still be in memory when the machine sleeps; will keep trying"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Watches logind, calling `drop_keys` before each suspend and on each
+/// screen lock. Only returns on error: when setting up fails or when the
+/// connection ends, so the caller can say so and reconnect.
 pub fn watch(
     conn: &Connection,
     session_id: Option<String>,
@@ -82,13 +188,22 @@ pub fn watch(
         .build();
     // Subscribe before taking the inhibitor, so no signal is missed.
     let signals = MessageIterator::for_match_rule(rule, conn, Some(64))?;
-    let mut inhibitor = Some(inhibit(conn)?);
-    let session = session_path(conn, session_id).ok();
-    if session.is_none() {
-        eprintln!("skeletald: no login session found, so keys won't drop on screen lock");
-    }
+    let mut inhibitor = take_inhibitor(conn, true);
+    let mut session = find_session(conn, session_id.as_deref(), true);
+    let mut asleep = false;
+    let mut next_retry = Instant::now() + RETRY;
     for msg in signals {
         let Ok(msg) = msg else { continue };
+        // Whatever arrives, use it as a chance to fill in what's missing.
+        if (session.is_none() || (inhibitor.is_none() && !asleep)) && Instant::now() >= next_retry {
+            next_retry = Instant::now() + RETRY;
+            if session.is_none() {
+                session = find_session(conn, session_id.as_deref(), false);
+            }
+            if inhibitor.is_none() && !asleep {
+                inhibitor = take_inhibitor(conn, false);
+            }
+        }
         let h = msg.header();
         let (Some(iface), Some(member), Some(path)) = (h.interface(), h.member(), h.path()) else {
             continue;
@@ -99,13 +214,15 @@ pub fn watch(
         match (iface.as_str(), member.as_str()) {
             (MANAGER, "PrepareForSleep") => match msg.body().deserialize::<bool>() {
                 Ok(true) => {
+                    asleep = true;
                     drop_keys(Reason::Suspend);
                     // Done: let the machine sleep.
                     inhibitor = None;
                 }
                 Ok(false) => {
+                    asleep = false;
                     if inhibitor.is_none() {
-                        inhibitor = inhibit(conn).ok();
+                        inhibitor = take_inhibitor(conn, true);
                     }
                 }
                 Err(_) => {}
@@ -127,7 +244,9 @@ pub fn watch(
         }
     }
     drop(inhibitor);
-    Ok(())
+    Err(zbus::Error::Failure(
+        "the system bus connection ended".to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -155,9 +274,23 @@ mod tests {
         }
     }
 
-    /// A private dbus-daemon, or None when it isn't installed.
+    /// A private dbus-daemon. Without one the dbus tests skip, unless
+    /// `SKEL_REQUIRE_DBUS` is set (CI sets it), when they fail instead.
     fn bus() -> Option<(Bus, String)> {
-        let dir = std::env::temp_dir().join(format!("skel-bus-{}", std::process::id()));
+        let b = start_bus();
+        if b.is_none() && std::env::var_os("SKEL_REQUIRE_DBUS").is_some() {
+            panic!("dbus-daemon is needed for this test (SKEL_REQUIRE_DBUS is set)");
+        }
+        b
+    }
+
+    fn start_bus() -> Option<(Bus, String)> {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "skel-bus-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::create_dir_all(&dir).ok()?;
         let sock = dir.join("bus");
         let child = Command::new("dbus-daemon")
@@ -181,6 +314,14 @@ mod tests {
     /// Plays logind: hands out inhibitor fds (sending the read ends back to
     /// the test) and answers the session lookups.
     fn fake_logind(addr: &str, fds: mpsc::Sender<std::io::PipeReader>) -> Connection {
+        fake_logind_with(addr, fds, true)
+    }
+
+    fn fake_logind_with(
+        addr: &str,
+        fds: mpsc::Sender<std::io::PipeReader>,
+        inhibit_ok: bool,
+    ) -> Connection {
         let conn = Builder::address(addr).unwrap().build().unwrap();
         conn.request_name(LOGIN1).unwrap();
         let c = conn.clone();
@@ -193,6 +334,9 @@ mod tests {
                 }
                 let member = h.member().map(|m| m.to_string()).unwrap_or_default();
                 let _ = match member.as_str() {
+                    "Inhibit" if !inhibit_ok => {
+                        c.reply_error(&h, "org.freedesktop.DBus.Error.AccessDenied", &"not today")
+                    }
                     "Inhibit" => {
                         let (r, w) = std::io::pipe().unwrap();
                         fds.send(r).unwrap();
@@ -267,5 +411,118 @@ mod tests {
         inhibitor = fd_rx.recv_timeout(wait).unwrap();
         drop(inhibitor);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[derive(Default)]
+    struct FakeKeys(bool);
+
+    impl Lockable for FakeKeys {
+        fn is_unlocked(&self) -> bool {
+            self.0
+        }
+        fn lock(&mut self) {
+            self.0 = false;
+        }
+    }
+
+    #[test]
+    fn a_busy_keyholder_drops_the_keys_when_its_request_ends() {
+        let kh = Mutex::new(FakeKeys(true));
+        let pending = AtomicBool::new(false);
+        // Nobody holds it: the keys go at once.
+        assert_eq!(drop_keys(&kh, &pending, DROP_WAIT), Some(true));
+        assert!(!pending.load(Ordering::SeqCst));
+        assert_eq!(drop_keys(&kh, &pending, DROP_WAIT), Some(false));
+
+        // A request (an unlock, say) holds it past the wait.
+        kh.lock().unwrap().0 = true;
+        let guard = kh.lock().unwrap();
+        assert_eq!(drop_keys(&kh, &pending, Duration::from_millis(50)), None);
+        assert!(pending.load(Ordering::SeqCst));
+        // The request checks on its way out and drops them.
+        let mut guard = guard;
+        assert!(apply_pending(&mut *guard, &pending));
+        assert!(!guard.0);
+        assert!(!pending.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn ignores_what_is_not_a_lock_or_sleep() {
+        let Some((_bus, addr)) = bus() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let (fd_tx, fd_rx) = mpsc::channel();
+        let logind = fake_logind(&addr, fd_tx);
+        let (tx, rx) = mpsc::channel();
+        let me = Builder::address(addr.as_str()).unwrap().build().unwrap();
+        std::thread::spawn(move || watch(&me, None, |r| tx.send(r).unwrap()));
+        let wait = Duration::from_secs(5);
+        let _inhibitor = fd_rx.recv_timeout(wait).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+
+        let props = |c: &Connection, iface: &str, hint: bool| {
+            let mut changed = HashMap::new();
+            changed.insert("LockedHint", Value::from(hint));
+            c.emit_signal(
+                None::<&str>,
+                OURS,
+                PROPS,
+                "PropertiesChanged",
+                &(iface, changed, Vec::<String>::new()),
+            )
+            .unwrap();
+        };
+        // Unlocking, or another interface's LockedHint, isn't a lock.
+        props(&logind, SESSION, false);
+        props(&logind, "org.example.Other", true);
+        // A PrepareForSleep with the wrong body is ignored.
+        logind
+            .emit_signal(None::<&str>, PATH, MANAGER, "PrepareForSleep", &"yes")
+            .unwrap();
+        // Something that isn't logind can't drop the keys, even on the
+        // right path and interface.
+        let stranger = Builder::address(addr.as_str()).unwrap().build().unwrap();
+        stranger
+            .emit_signal(None::<&str>, OURS, SESSION, "Lock", &())
+            .unwrap();
+        stranger
+            .emit_signal(None::<&str>, PATH, MANAGER, "PrepareForSleep", &true)
+            .unwrap();
+        // Signals arrive in order, so if any of the above had dropped the
+        // keys it would show up before this one.
+        logind
+            .emit_signal(None::<&str>, PATH, MANAGER, "PrepareForSleep", &true)
+            .unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Reason::Suspend);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn keeps_watching_without_an_inhibitor_and_errors_when_the_bus_goes() {
+        let Some((bus, addr)) = bus() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let (fd_tx, _fd_rx) = mpsc::channel();
+        let logind = fake_logind_with(&addr, fd_tx, false);
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let me = Builder::address(addr.as_str()).unwrap().build().unwrap();
+        std::thread::spawn(move || {
+            let r = watch(&me, None, |r| tx.send(r).unwrap());
+            done_tx.send(r.is_err()).unwrap();
+        });
+        let wait = Duration::from_secs(5);
+        std::thread::sleep(Duration::from_millis(300));
+        // No inhibitor, but screen lock still works.
+        logind
+            .emit_signal(None::<&str>, OURS, SESSION, "Lock", &())
+            .unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Reason::ScreenLock);
+        // The bus going away is an error the caller sees, not a quiet stop.
+        drop(bus);
+        assert!(done_rx.recv_timeout(wait).unwrap());
     }
 }
