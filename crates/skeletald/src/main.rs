@@ -2,16 +2,55 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use skel_chip::Argon2Params;
 use skeletald::home::Home;
 use skeletald::keyholder::{Config, Keyholder};
 use skeletald::server::Server;
+use skeletald::session;
 
 fn fail(msg: &str) -> ! {
     eprintln!("skeletald: {msg}");
     std::process::exit(1)
+}
+
+/// Drops the keys on screen lock and suspend, in the background. If the
+/// bus goes away it says so and reconnects, backing off up to 5 minutes.
+fn watch_session(keyholder: Arc<Mutex<Keyholder>>, pending: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut backoff = Duration::from_secs(5);
+        loop {
+            let drop_keys = |why: session::Reason| match session::drop_keys(
+                &keyholder,
+                &pending,
+                session::DROP_WAIT,
+            ) {
+                Some(true) => eprintln!("skeletald: locked ({})", why.as_str()),
+                Some(false) => {}
+                None => eprintln!(
+                    "skeletald: a request is still running; keys drop as soon as it ends ({})",
+                    why.as_str()
+                ),
+            };
+            let started = Instant::now();
+            let res = zbus::blocking::Connection::system()
+                .and_then(|c| session::watch(&c, std::env::var("XDG_SESSION_ID").ok(), drop_keys));
+            if let Err(e) = res {
+                eprintln!(
+                    "skeletald: lost logind ({e}), so keys won't drop on screen lock or suspend until it's back; retrying in {}s",
+                    backoff.as_secs()
+                );
+            }
+            if started.elapsed() > Duration::from_secs(600) {
+                backoff = Duration::from_secs(5);
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(Duration::from_secs(300));
+        }
+    });
 }
 
 fn main() {
@@ -47,11 +86,15 @@ fn main() {
             // rather than run with an empty match.
             fail("can't find the skel binary next to skeletald")
         });
+    let keyholder = Arc::new(Mutex::new(Keyholder::new(Config {
+        home,
+        argon2: Argon2Params::DEFAULT,
+    })));
+    let drop_pending = Arc::new(AtomicBool::new(false));
+    watch_session(Arc::clone(&keyholder), Arc::clone(&drop_pending));
     let server = Server {
-        keyholder: Arc::new(Mutex::new(Keyholder::new(Config {
-            home,
-            argon2: Argon2Params::DEFAULT,
-        }))),
+        keyholder,
+        drop_pending,
         skel_exe,
         uid: rustix::process::getuid().as_raw(),
     };

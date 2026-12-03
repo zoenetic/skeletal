@@ -24,6 +24,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
+        env:
+          # The logind tests need dbus-daemon; fail rather than skip here.
+          SKEL_REQUIRE_DBUS: "1"
 
   deny:
     runs-on: ubuntu-latest

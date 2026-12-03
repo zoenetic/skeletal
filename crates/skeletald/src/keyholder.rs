@@ -222,6 +222,10 @@ impl Keyholder {
         Ok(())
     }
 
+    pub fn is_unlocked(&self) -> bool {
+        self.unlocked.is_some()
+    }
+
     pub fn lock(&mut self) {
         self.unlocked = None;
     }

@@ -15,12 +15,6 @@ edition = "2024"
 rust-version = "1.90"
 repository = "https://github.com/zoenetic/skeletal"
 
-[workspace.dependencies]
-skel-core = { path = "crates/skel-core" }
-skel-store = { path = "crates/skel-store" }
-skel-chip = { path = "crates/skel-chip" }
-skel-proto = { path = "crates/skel-proto" }
-
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
@@ -39,9 +33,6 @@ strip = "symbols"
 
 # Keep tests fast: Argon2id and the KEM are slow without optimisation.
 [profile.dev.package.argon2]
-opt-level = 3
-
-[profile.dev.package.blake2]
 opt-level = 3
 
 [profile.dev.package.libcrux-ml-kem]
