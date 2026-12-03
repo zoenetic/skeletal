@@ -58,11 +58,19 @@ impl ValuePath<'_> {
 }
 
 /// What came out of [`open`].
-#[derive(Debug)]
 pub struct Opened {
     pub epoch: u32,
     pub version: u32,
     pub plaintext: Secret,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Opened")
+            .field("epoch", &self.epoch)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Header fields readable without a key (to pick the epoch's key).
@@ -121,9 +129,9 @@ pub fn seal(
     )
 }
 
-/// [`seal`] with a given nonce. Only for test vectors: never reuse a nonce.
-#[doc(hidden)]
-pub fn seal_with_nonce(
+/// [`seal`] with a given nonce. Private so no caller can reuse a nonce;
+/// the known-answer vectors test it from inside this module.
+fn seal_with_nonce(
     vault_key: &Key,
     epoch: u32,
     path: ValuePath<'_>,
@@ -360,5 +368,82 @@ mod tests {
         let k = key();
         let t = seal(&k, 1, path("a", "f"), 1, b"", b"s").unwrap();
         assert!(crate::format::is_sealed_text(&t));
+    }
+}
+
+/// Known-answer vectors (SPEC-001 5.2). Regenerate only when the format
+/// version changes: these bytes are on users' disks.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod vectors {
+    use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn seal_v1_vectors() {
+        let text = include_str!("../../tests/vectors/seal-v1.txt");
+        let mut n = 0;
+        for block in text
+            .split("\n\n")
+            .filter(|b| b.lines().any(|l| l.starts_with("sealed = ")))
+        {
+            let get = |k: &str| {
+                let prefix = format!("{k} = ");
+                block
+                    .lines()
+                    .find_map(|l| l.strip_prefix(&prefix))
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let key = Key::from_bytes(hex(&get("key")).try_into().unwrap());
+            let epoch: u32 = get("epoch").parse().unwrap();
+            let version: u32 = get("version").parse().unwrap();
+            let (vid, ty, item, field) = (
+                get("vault_id"),
+                get("item_type"),
+                get("item_name"),
+                get("field"),
+            );
+            let path = ValuePath {
+                vault_id: &vid,
+                item_type: &ty,
+                item_name: &item,
+                field: &field,
+            };
+            let commitment = hex(&get("commitment"));
+            let plaintext = hex(&get("plaintext"));
+            let nonce: [u8; 24] = hex(&get("nonce")).try_into().unwrap();
+            let want = get("sealed");
+
+            let got = seal_with_nonce(&key, epoch, path, version, &commitment, &plaintext, &nonce)
+                .unwrap();
+            assert_eq!(got, want, "vector {n}");
+            let opened = open(|e| (e == epoch).then_some(&key), path, &commitment, &want).unwrap();
+            assert_eq!(&opened.plaintext[..], plaintext.as_slice());
+            n += 1;
+        }
+        assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn opened_debug_hides_plaintext() {
+        let key = Key::from_bytes([9; 32]);
+        let path = ValuePath {
+            vault_id: "v",
+            item_type: "login",
+            item_name: "x",
+            field: "password",
+        };
+        let sealed = seal(&key, 1, path, 1, b"c", b"hunter2").unwrap();
+        let opened = open(|_| Some(&key), path, b"c", &sealed).unwrap();
+        let shown = format!("{opened:?}");
+        assert!(!shown.contains("104"), "{shown}");
+        assert_eq!(shown, "Opened { epoch: 1, version: 1, .. }");
     }
 }
