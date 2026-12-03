@@ -76,12 +76,35 @@ impl std::fmt::Display for CryptoError {
 impl std::error::Error for CryptoError {}
 
 /// A 256-bit symmetric key (a vault key for one epoch, or a derived key).
-#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Key([u8; KEY_LEN]);
+
+/// Keys compare in constant time.
+impl subtle::ConstantTimeEq for Key {
+    fn ct_eq(&self, other: &Key) -> subtle::Choice {
+        self.0.ct_eq(&other.0)
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Key) -> bool {
+        subtle::ConstantTimeEq::ct_eq(self, other).into()
+    }
+}
+
+impl Eq for Key {}
 
 impl Key {
     pub fn from_bytes(bytes: [u8; KEY_LEN]) -> Key {
         Key(bytes)
+    }
+
+    /// Copies a key out of a buffer the caller wipes (such as a
+    /// `Zeroizing` array), without leaving another copy behind.
+    pub fn from_secret(bytes: &[u8; KEY_LEN]) -> Key {
+        let mut k = Key([0; KEY_LEN]);
+        k.0.copy_from_slice(bytes);
+        k
     }
 
     /// A fresh random key from the OS.
@@ -116,9 +139,12 @@ pub fn fill_random(buf: &mut [u8]) -> Result<(), CryptoError> {
 }
 
 /// Appends `part` prefixed with its length as u32 big-endian (P1), so
-/// "ab" + "c" never encodes like "a" + "bc".
+/// "ab" + "c" never encodes like "a" + "bc". A part over 4 GiB can't be
+/// framed, so it stops the process rather than break that guarantee.
 pub fn put_lp(out: &mut Vec<u8>, part: &[u8]) {
-    let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+    let Ok(len) = u32::try_from(part.len()) else {
+        panic!("length-prefixed part over 4 GiB");
+    };
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(part);
 }

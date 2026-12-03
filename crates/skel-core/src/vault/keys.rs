@@ -7,7 +7,7 @@
 //! Record layout (`SKVK` v1): magic, version, vault id, then each epoch as
 //! `epoch ‖ recipients ‖ previous key sealed under this one`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zeroize::Zeroizing;
 
@@ -93,16 +93,16 @@ fn chain_seal(
     let k = newer.derive(CHAIN_CTX, &seal_context(vault_id, epoch));
     let mut nonce = [0u8; NONCE_LEN];
     fill_random(&mut nonce)?;
-    let mut buf = *older.as_bytes();
-    let tag = aead_seal(&k, &nonce, &seal_context(vault_id, epoch - 1), &mut buf)?;
+    let mut buf = Zeroizing::new(*older.as_bytes());
+    let tag = aead_seal(&k, &nonce, &seal_context(vault_id, epoch - 1), &mut buf[..])?;
     let mut out = nonce.to_vec();
-    out.extend_from_slice(&buf);
+    out.extend_from_slice(&buf[..]);
     out.extend_from_slice(&tag);
     Ok(out)
 }
 
 fn chain_open(newer: &Key, vault_id: &str, epoch: u32, blob: &[u8]) -> Result<Key, CryptoError> {
-    if blob.len() != NONCE_LEN + KEY_LEN + TAG_LEN {
+    if epoch < 2 || blob.len() != NONCE_LEN + KEY_LEN + TAG_LEN {
         return Err(CryptoError::Malformed);
     }
     let k = newer.derive(CHAIN_CTX, &seal_context(vault_id, epoch));
@@ -121,7 +121,7 @@ fn chain_open(newer: &Key, vault_id: &str, epoch: u32, blob: &[u8]) -> Result<Ke
         &mut buf[..],
         &tag,
     )?;
-    Ok(Key::from_bytes(*buf))
+    Ok(Key::from_secret(&buf))
 }
 
 /// One epoch as stored: sealed to each recipient, plus the chain link.
@@ -184,10 +184,28 @@ impl SealedKeys {
         })
     }
 
-    /// Opens the newest epoch sealed to `me`, then walks the chain back.
-    pub fn open(&self, me_id: &str, me: &xwing::SecretKey) -> Result<VaultKeys, CryptoError> {
+    /// Opens the newest epoch sealed to `me`, then walks the chain back to
+    /// epoch 1.
+    ///
+    /// `signed` is who each epoch is sealed to, from the verified log
+    /// ([`super::LogState::epochs`]). Anyone can seal a key to this
+    /// device's public key, so a record is only trusted when it matches
+    /// the log: no epoch above the log's, and the same recipients.
+    pub fn open(
+        &self,
+        me_id: &str,
+        me: &xwing::SecretKey,
+        signed: &BTreeMap<u32, BTreeSet<String>>,
+    ) -> Result<VaultKeys, CryptoError> {
         let mut by_epoch: Vec<&SealedEpoch> = self.epochs.iter().collect();
         by_epoch.sort_by_key(|e| std::cmp::Reverse(e.epoch));
+        for (i, e) in by_epoch.iter().enumerate() {
+            let ids: BTreeSet<String> = e.recipients.iter().map(|(id, _)| id.clone()).collect();
+            let repeated = by_epoch.get(i + 1).is_some_and(|n| n.epoch == e.epoch);
+            if repeated || ids.len() != e.recipients.len() || signed.get(&e.epoch) != Some(&ids) {
+                return Err(CryptoError::Rejected);
+            }
+        }
         let (start, blob) = by_epoch
             .iter()
             .find_map(|e| {
@@ -197,13 +215,29 @@ impl SealedKeys {
                     .map(|(_, b)| (e, b))
             })
             .ok_or(CryptoError::UnknownEpoch)?;
+        // A record the store held back must not leave this device on an
+        // older key than the log says it has.
+        let newest_for_me = signed
+            .iter()
+            .rev()
+            .find(|(_, ids)| ids.contains(me_id))
+            .map(|(e, _)| *e);
+        if newest_for_me != Some(start.epoch) {
+            return Err(CryptoError::Rejected);
+        }
         let raw = xwing::open_from(me, &seal_context(&self.vault_id, start.epoch), blob)?;
-        let raw: [u8; KEY_LEN] = raw[..].try_into().map_err(|_| CryptoError::Malformed)?;
+        let raw: &[u8; KEY_LEN] = raw[..].try_into().map_err(|_| CryptoError::Malformed)?;
         let mut keys = BTreeMap::new();
-        keys.insert(start.epoch, Key::from_bytes(raw));
+        keys.insert(start.epoch, Key::from_secret(raw));
         let mut epoch = start.epoch;
-        while let Some(e) = by_epoch.iter().find(|e| e.epoch == epoch) {
-            let Some(link) = &e.prev else { break };
+        // Every epoch down to 1 must be there and linked: a missing record
+        // or a stripped link is refused, not read as shorter history.
+        while epoch > 1 {
+            let link = by_epoch
+                .iter()
+                .find(|e| e.epoch == epoch)
+                .and_then(|e| e.prev.as_ref())
+                .ok_or(CryptoError::Malformed)?;
             let older = chain_open(&keys[&epoch], &self.vault_id, epoch, link)?;
             epoch -= 1;
             keys.insert(epoch, older);
@@ -274,6 +308,13 @@ mod tests {
 
     const VID: &str = "vlt_aaaaaaaaaaaaaaaaaaaaaaaaaa";
 
+    /// What a verified log would say: epochs 1..=n, each sealed to `to`.
+    fn signed(n: u32, to: &[&str]) -> BTreeMap<u32, BTreeSet<String>> {
+        (1..=n)
+            .map(|e| (e, to.iter().map(|s| (*s).to_owned()).collect()))
+            .collect()
+    }
+
     #[test]
     fn seal_open_and_chain() {
         let dev = xwing::SecretKey::generate().unwrap();
@@ -292,16 +333,25 @@ mod tests {
         }
         let parsed = SealedKeys::parse(&s.to_bytes()).unwrap();
         assert_eq!(parsed, s);
-        let opened = parsed.open("dev_a", &dev).unwrap();
+        let opened = parsed
+            .open("dev_a", &dev, &signed(4, &["dev_a", RECOVERY]))
+            .unwrap();
         assert_eq!(opened.current_epoch(), 4);
         for e in 1..=4 {
             assert_eq!(opened.get(e), keys2.get(e), "epoch {e}");
         }
-        let via_recovery = parsed.open(RECOVERY, &rec).unwrap();
+        let via_recovery = parsed
+            .open(RECOVERY, &rec, &signed(4, &["dev_a", RECOVERY]))
+            .unwrap();
         assert_eq!(via_recovery.get(1), keys2.get(1));
 
         // The first record still opens epoch 1 alone.
-        assert_eq!(s1.open("dev_a", &dev).unwrap().get(1), Some(&k1));
+        assert_eq!(
+            s1.open("dev_a", &dev, &signed(1, &["dev_a", RECOVERY]))
+                .unwrap()
+                .get(1),
+            Some(&k1)
+        );
     }
 
     #[test]
@@ -318,10 +368,12 @@ mod tests {
         keys.rotate().unwrap();
         let s2 = SealedKeys::seal(&keys, Some(&s1), &[("dev_a", &a.public_key())]).unwrap();
         // b can still read epoch 1 (history it already had), never epoch 2.
-        let b_keys = s2.open("dev_b", &b).unwrap();
+        let mut log = signed(1, &["dev_a", "dev_b"]);
+        log.insert(2, BTreeSet::from(["dev_a".to_owned()]));
+        let b_keys = s2.open("dev_b", &b, &log).unwrap();
         assert_eq!(b_keys.current_epoch(), 1);
         assert!(b_keys.get(2).is_none());
-        assert_eq!(s2.open("dev_a", &a).unwrap().current_epoch(), 2);
+        assert_eq!(s2.open("dev_a", &a, &log).unwrap().current_epoch(), 2);
     }
 
     #[test]
@@ -330,17 +382,76 @@ mod tests {
         let x = xwing::SecretKey::generate().unwrap();
         let keys = VaultKeys::new(VID).unwrap();
         let s = SealedKeys::seal(&keys, None, &[("dev_a", &a.public_key())]).unwrap();
-        assert_eq!(s.open("dev_a", &x).unwrap_err(), CryptoError::Rejected);
-        assert_eq!(s.open("dev_x", &a).unwrap_err(), CryptoError::UnknownEpoch);
+        let log = signed(1, &["dev_a"]);
+        assert_eq!(
+            s.open("dev_a", &x, &log).unwrap_err(),
+            CryptoError::Rejected
+        );
+        assert_eq!(
+            s.open("dev_x", &a, &log).unwrap_err(),
+            CryptoError::UnknownEpoch
+        );
         // A record moved to another vault id fails.
         let moved = SealedKeys {
             vault_id: "vlt_bbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
             ..s.clone()
         };
-        assert!(moved.open("dev_a", &a).is_err());
+        assert!(moved.open("dev_a", &a, &log).is_err());
         let mut b = s.to_bytes();
         b.push(0);
         assert!(SealedKeys::parse(&b).is_err());
+    }
+
+    #[test]
+    fn forged_records_are_refused() {
+        let dev = xwing::SecretKey::generate().unwrap();
+        let dpk = dev.public_key();
+        let mut keys = VaultKeys::new(VID).unwrap();
+        let s1 = SealedKeys::seal(&keys, None, &[("dev_a", &dpk)]).unwrap();
+        let log = signed(1, &["dev_a"]);
+
+        // Anyone with the public key can seal a key of their choosing to
+        // epoch 2. The log only knows epoch 1, so it is refused.
+        let mut attacker = keys.clone();
+        attacker.rotate().unwrap();
+        let forged = SealedKeys::seal(&attacker, Some(&s1), &[("dev_a", &dpk)]).unwrap();
+        assert_eq!(
+            forged.open("dev_a", &dev, &log).unwrap_err(),
+            CryptoError::Rejected
+        );
+
+        // An epoch whose recipients differ from the signed list is refused.
+        let extra = xwing::SecretKey::generate().unwrap().public_key();
+        let wider = SealedKeys::seal(&keys, None, &[("dev_a", &dpk), ("dev_x", &extra)]).unwrap();
+        assert_eq!(
+            wider.open("dev_a", &dev, &log).unwrap_err(),
+            CryptoError::Rejected
+        );
+
+        // A stripped link or a link on epoch 1 is refused, not read as
+        // shorter history, and never underflows the epoch number.
+        keys.rotate().unwrap();
+        let s2 = SealedKeys::seal(&keys, Some(&s1), &[("dev_a", &dpk)]).unwrap();
+        let log2 = signed(2, &["dev_a"]);
+        assert!(s2.open("dev_a", &dev, &log2).is_ok());
+        let mut stripped = s2.clone();
+        stripped.epochs[1].prev = None;
+        assert_eq!(
+            stripped.open("dev_a", &dev, &log2).unwrap_err(),
+            CryptoError::Malformed
+        );
+        // Holding back the newest record would leave the device on epoch 1.
+        let mut held_back = s2.clone();
+        held_back.epochs.pop();
+        assert_eq!(
+            held_back.open("dev_a", &dev, &log2).unwrap_err(),
+            CryptoError::Rejected
+        );
+        let mut zero = s1.clone();
+        zero.epochs[0].prev = Some(vec![0; NONCE_LEN + KEY_LEN + TAG_LEN]);
+        assert!(zero.open("dev_a", &dev, &log).is_ok());
+        zero.epochs[0].epoch = 0;
+        assert!(zero.open("dev_a", &dev, &signed(0, &[])).is_err());
     }
 
     #[test]

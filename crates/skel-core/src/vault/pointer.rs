@@ -15,7 +15,10 @@ const VERSION: u8 = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pointer {
     pub vault_id: String,
+    /// The log's last sequence number.
     pub seq: u64,
+    /// The log's head hash, so a store can't serve a truncated log.
+    pub log_head: [u8; 32],
     pub epoch: u32,
     /// Hash of the previous pointer's signed content; zeros for the first.
     pub parent: [u8; 32],
@@ -74,11 +77,8 @@ impl std::error::Error for PointerError {}
 impl Pointer {
     pub fn signed_content(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.raw(MAGIC)
-            .u8(VERSION)
-            .str(&self.vault_id)
-            .u64(self.seq)
-            .u32(self.epoch);
+        w.raw(MAGIC).u8(VERSION).str(&self.vault_id).u64(self.seq);
+        w.raw(&self.log_head).u32(self.epoch);
         w.raw(&self.parent)
             .raw(&self.manifest)
             .u32(self.format)
@@ -88,6 +88,13 @@ impl Pointer {
 
     pub fn hash(&self) -> [u8; 32] {
         *blake3::hash(&self.signed_content()).as_bytes()
+    }
+
+    /// True when this pointer names exactly this verified log: same last
+    /// entry, same head hash, same key epoch. A log cut short or swapped
+    /// for another fails this even when every entry in it is signed.
+    pub fn matches_log(&self, state: &super::LogState) -> bool {
+        self.seq == state.seq && self.log_head == state.head && self.epoch == state.epoch
     }
 
     pub fn sign(self, key: &sign::SigningKey) -> SignedPointer {
@@ -124,6 +131,7 @@ impl SignedPointer {
         let pointer = Pointer {
             vault_id: r.str().map_err(bad)?.to_owned(),
             seq: r.u64().map_err(bad)?,
+            log_head: r.array().map_err(bad)?,
             epoch: r.u32().map_err(bad)?,
             parent: r.array().map_err(bad)?,
             manifest: r.array().map_err(bad)?,
@@ -190,6 +198,7 @@ mod tests {
         Pointer {
             vault_id: VID.into(),
             seq,
+            log_head: [seq as u8; 32],
             epoch: 1,
             parent: [0; 32],
             manifest: [manifest; 32],
