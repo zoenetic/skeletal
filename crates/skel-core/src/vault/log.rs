@@ -11,9 +11,12 @@
 //! - every entry is signed by a member (a device in the log, or recovery);
 //! - `seq` counts up by one and `prev` is the previous entry's hash;
 //! - no field's version ever goes backwards;
-//! - the format never goes down (F6).
+//! - the format never goes down (F6);
+//! - key epochs start at 1 (genesis: the first device plus recovery) and
+//!   count up by one, each sealed only to members. Adding devices is a
+//!   later milestone, so for now only genesis adds members.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::crypto::{CryptoError, ns, sign};
 use crate::wire::{Reader, Writer};
@@ -227,6 +230,8 @@ pub enum LogError {
     Signature(u64),
     /// Entry `seq` lowers a version or the format.
     Backwards(u64),
+    /// Entry `seq` skips a key epoch or seals one to a non-member.
+    Epoch(u64),
 }
 
 impl std::fmt::Display for LogError {
@@ -240,6 +245,9 @@ impl std::fmt::Display for LogError {
             }
             LogError::Backwards(s) => {
                 write!(f, "vault log entry {s} would roll a value or format back")
+            }
+            LogError::Epoch(s) => {
+                write!(f, "vault log entry {s} starts a key epoch out of order")
             }
         }
     }
@@ -261,6 +269,8 @@ pub struct LogState {
     pub seq: u64,
     pub format: u32,
     pub epoch: u32,
+    /// Who each key epoch is sealed to, as signed in the log.
+    pub epochs: BTreeMap<u32, BTreeSet<String>>,
     /// Highest version written per `item#field`.
     pub versions: HashMap<String, u32>,
     /// Latest MAC per item from `Meta` entries.
@@ -352,7 +362,11 @@ impl Log {
             head: [0; 32],
             seq: 0,
             format: *format,
-            epoch: 0,
+            epoch: 1,
+            epochs: BTreeMap::from([(
+                1,
+                BTreeSet::from([device.clone(), super::RECOVERY.to_owned()]),
+            )]),
             versions: HashMap::new(),
             macs: HashMap::new(),
             members,
@@ -385,11 +399,23 @@ impl Log {
                     }
                     state.format = *format;
                 }
-                Body::Epoch { epoch, .. } => {
+                Body::Epoch { epoch, recipients } => {
                     if *epoch <= state.epoch {
                         return Err(LogError::Backwards(e.seq));
                     }
+                    let set: BTreeSet<String> = recipients.iter().cloned().collect();
+                    let member = |id: &String| {
+                        id == super::RECOVERY
+                            || state.members.contains_key(&Signer::Device(id.clone()))
+                    };
+                    if Some(*epoch) != state.epoch.checked_add(1)
+                        || set.len() != recipients.len()
+                        || !set.iter().all(member)
+                    {
+                        return Err(LogError::Epoch(e.seq));
+                    }
                     state.epoch = *epoch;
+                    state.epochs.insert(*epoch, set);
                 }
                 Body::Meta { item, mac } => {
                     state.macs.insert(item.clone(), *mac);
@@ -565,11 +591,25 @@ mod tests {
         let mut other_vault = log.clone();
         other_vault.vault_id = "vlt_bbbbbbbbbbbbbbbbbbbbbbbbbb".into();
         assert_eq!(other_vault.verify().unwrap_err(), LogError::NoGenesis);
-        // Truncating the tail is not detectable from the log alone; the
-        // pointer's high-water mark covers that (see pointer.rs).
+        // Truncating the tail is not detectable from the log alone. The
+        // signed pointer names the log's seq and head hash, and the
+        // high-water mark refuses an older pointer (see pointer.rs).
         let mut truncated = log.clone();
         truncated.entries.pop();
-        assert!(truncated.verify().is_ok());
+        let short = truncated.verify().unwrap();
+        let full = log.verify().unwrap();
+        let p = super::super::Pointer {
+            vault_id: VID.into(),
+            seq: full.seq,
+            log_head: full.head,
+            epoch: full.epoch,
+            parent: [0; 32],
+            manifest: [0; 32],
+            format: 1,
+            device: "dev_a".into(),
+        };
+        assert!(p.matches_log(&full));
+        assert!(!p.matches_log(&short));
     }
 
     #[test]
@@ -580,5 +620,45 @@ mod tests {
         assert_eq!(Log::parse(&b).unwrap_err(), LogError::Malformed);
         assert_eq!(Log::parse(b"SKLG").unwrap_err(), LogError::Malformed);
         assert_eq!(Log::parse(&[]).unwrap_err(), LogError::Malformed);
+    }
+
+    #[test]
+    fn epochs_count_up_by_one_and_go_to_members() {
+        let (log, dev, rec) = setup();
+        let st = log.verify().unwrap();
+        assert_eq!(st.epoch, 1);
+        assert_eq!(
+            st.epochs[&1],
+            BTreeSet::from(["dev_a".to_owned(), "recovery".to_owned()])
+        );
+        let epoch = |n: u32, to: &[&str]| Body::Epoch {
+            epoch: n,
+            recipients: to.iter().map(|s| (*s).to_owned()).collect(),
+        };
+        let me = Signer::Device("dev_a".into());
+        let mut skip = log.clone();
+        assert_eq!(
+            skip.append(me.clone(), &dev, 2, epoch(5, &["dev_a"]))
+                .unwrap_err(),
+            LogError::Epoch(1)
+        );
+        let mut stranger = log.clone();
+        assert_eq!(
+            stranger
+                .append(me.clone(), &dev, 2, epoch(2, &["dev_a", "dev_evil"]))
+                .unwrap_err(),
+            LogError::Epoch(1)
+        );
+        let mut twice = log.clone();
+        assert_eq!(
+            twice
+                .append(me.clone(), &dev, 2, epoch(2, &["dev_a", "dev_a"]))
+                .unwrap_err(),
+            LogError::Epoch(1)
+        );
+        let mut ok = log.clone();
+        ok.append(Signer::Recovery, &rec, 2, epoch(2, &["dev_a", "recovery"]))
+            .unwrap();
+        assert_eq!(ok.verify().unwrap().epoch, 2);
     }
 }
