@@ -1417,12 +1417,14 @@ dependencies = [
 name = "skel-cli"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "clap",
  "rustix",
  "serde_json",
  "skel-core",
  "skel-proto",
  "skel-store",
+ "subtle",
  "zeroize",
 ]
 
