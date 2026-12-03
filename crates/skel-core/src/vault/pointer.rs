@@ -151,9 +151,20 @@ pub struct HighWater {
 }
 
 impl HighWater {
-    /// Accepts `p` if it is at or above the mark; returns the new mark.
-    /// Equal `seq` must be the identical pointer.
-    pub fn accept(current: Option<HighWater>, p: &Pointer) -> Result<HighWater, PointerError> {
+    /// Accepts `sp` if its signature checks out under `signer` and it is
+    /// at or above the mark; returns the new mark. Taking the signed
+    /// pointer means an unverified one can never raise the mark and lock
+    /// the vault out. Equal `seq` must be the identical pointer, and the
+    /// pointer right after the mark must name it as its parent. (Checking
+    /// ancestry across bigger jumps needs the pointer history, which comes
+    /// with multi-device sync.)
+    pub fn accept(
+        current: Option<HighWater>,
+        sp: &SignedPointer,
+        signer: &sign::VerifyingKey,
+    ) -> Result<HighWater, PointerError> {
+        sp.verify(&sp.pointer.vault_id, signer)?;
+        let p = &sp.pointer;
         let new = HighWater {
             seq: p.seq,
             hash: p.hash(),
@@ -165,6 +176,9 @@ impl HighWater {
                 got: p.seq,
             }),
             Some(hw) if p.seq == hw.seq && hw.hash != new.hash => {
+                Err(PointerError::Fork { seq: p.seq })
+            }
+            Some(hw) if Some(p.seq) == hw.seq.checked_add(1) && p.parent != hw.hash => {
                 Err(PointerError::Fork { seq: p.seq })
             }
             Some(_) => Ok(new),
@@ -233,17 +247,50 @@ mod tests {
 
     #[test]
     fn high_water_mark() {
-        let hw = HighWater::accept(None, &ptr(5, 1)).unwrap();
+        let key = sign::SigningKey::generate().unwrap();
+        let vk = key.verifying_key();
+        let signed = |p: Pointer| p.sign(&key);
+        let hw = HighWater::accept(None, &signed(ptr(5, 1)), &vk).unwrap();
         assert_eq!(
-            HighWater::accept(Some(hw), &ptr(4, 1)),
+            HighWater::accept(Some(hw), &signed(ptr(4, 1)), &vk),
             Err(PointerError::Rollback { seen: 5, got: 4 })
         );
         assert_eq!(
-            HighWater::accept(Some(hw), &ptr(5, 2)),
+            HighWater::accept(Some(hw), &signed(ptr(5, 2)), &vk),
             Err(PointerError::Fork { seq: 5 })
         );
-        assert_eq!(HighWater::accept(Some(hw), &ptr(5, 1)).unwrap(), hw);
-        assert_eq!(HighWater::accept(Some(hw), &ptr(6, 9)).unwrap().seq, 6);
+        assert_eq!(
+            HighWater::accept(Some(hw), &signed(ptr(5, 1)), &vk).unwrap(),
+            hw
+        );
+        // The next pointer must name the mark as its parent.
+        assert_eq!(
+            HighWater::accept(Some(hw), &signed(ptr(6, 9)), &vk),
+            Err(PointerError::Fork { seq: 6 })
+        );
+        let child = Pointer {
+            parent: hw.hash,
+            ..ptr(6, 9)
+        };
+        assert_eq!(
+            HighWater::accept(Some(hw), &signed(child), &vk)
+                .unwrap()
+                .seq,
+            6
+        );
+        assert_eq!(
+            HighWater::accept(Some(hw), &signed(ptr(9, 9)), &vk)
+                .unwrap()
+                .seq,
+            9
+        );
+        // An unverified pointer with a huge seq can't raise the mark.
+        let other = sign::SigningKey::generate().unwrap();
+        let forged = ptr(u64::MAX, 1).sign(&other);
+        assert_eq!(
+            HighWater::accept(Some(hw), &forged, &vk),
+            Err(PointerError::BadSignature)
+        );
         assert_eq!(HighWater::parse(&hw.to_bytes()), Some(hw));
         assert_eq!(HighWater::parse(&[1, 2]), None);
     }
