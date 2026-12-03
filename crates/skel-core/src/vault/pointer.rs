@@ -50,6 +50,8 @@ pub enum PointerError {
     Fork {
         seq: u64,
     },
+    /// The pointer doesn't name a point in the verified log.
+    LogMismatch,
 }
 
 impl std::fmt::Display for PointerError {
@@ -68,6 +70,7 @@ impl std::fmt::Display for PointerError {
                 f,
                 "the store showed different versions of this vault at step {seq}"
             ),
+            PointerError::LogMismatch => f.write_str("the vault log and its pointer don't match"),
         }
     }
 }
@@ -97,6 +100,27 @@ impl Pointer {
         self.seq == state.seq && self.log_head == state.head && self.epoch == state.epoch
     }
 
+    /// True when this pointer names `log` or a point inside it. The log may
+    /// be ahead of its pointer when a write stopped after the log landed;
+    /// every entry is signed, so a longer log is fine and a shorter one
+    /// never is. `state` must come from `log.verify()`.
+    pub fn within_log(&self, log: &super::Log, state: &super::LogState) -> bool {
+        if self.matches_log(state) {
+            return true;
+        }
+        self.seq < state.seq && self.epoch <= state.epoch && log_has(log, self.seq, &self.log_head)
+    }
+}
+
+/// True when entry `seq` of `log` hashes to `head`.
+fn log_has(log: &super::Log, seq: u64, head: &[u8; 32]) -> bool {
+    usize::try_from(seq)
+        .ok()
+        .and_then(|i| log.entries.get(i))
+        .is_some_and(|e| e.entry.seq == seq && e.entry.hash(&log.vault_id) == *head)
+}
+
+impl Pointer {
     pub fn sign(self, key: &sign::SigningKey) -> SignedPointer {
         let sig = key.sign(ns::POINTER, &self.signed_content());
         SignedPointer { pointer: self, sig }
@@ -148,26 +172,37 @@ impl SignedPointer {
 pub struct HighWater {
     pub seq: u64,
     pub hash: [u8; 32],
+    /// The log head that pointer named, so a later log must contain it.
+    pub log_head: [u8; 32],
 }
 
 impl HighWater {
-    /// Accepts `sp` if its signature checks out under `signer` and it is
-    /// at or above the mark; returns the new mark. Taking the signed
-    /// pointer means an unverified one can never raise the mark and lock
-    /// the vault out. Equal `seq` must be the identical pointer, and the
-    /// pointer right after the mark must name it as its parent. (Checking
-    /// ancestry across bigger jumps needs the pointer history, which comes
-    /// with multi-device sync.)
+    /// The only way to move the mark. Accepts `sp` when:
+    /// - it is signed by `signer` for `vault_id` (the vault the caller
+    ///   opened, not the id the pointer claims);
+    /// - it names `log` or a point in it (`state` from `log.verify()`), so
+    ///   a truncated or swapped log can't pass;
+    /// - it isn't below the mark, and an equal `seq` is the same pointer;
+    /// - the pointer right after the mark names it as parent, and for any
+    ///   jump the log still holds the entry the mark saw, so the history
+    ///   this device accepted can't be forked away.
     pub fn accept(
         current: Option<HighWater>,
         sp: &SignedPointer,
         signer: &sign::VerifyingKey,
+        vault_id: &str,
+        log: &super::Log,
+        state: &super::LogState,
     ) -> Result<HighWater, PointerError> {
-        sp.verify(&sp.pointer.vault_id, signer)?;
+        sp.verify(vault_id, signer)?;
         let p = &sp.pointer;
+        if !p.within_log(log, state) {
+            return Err(PointerError::LogMismatch);
+        }
         let new = HighWater {
             seq: p.seq,
             hash: p.hash(),
+            log_head: p.log_head,
         };
         match current {
             None => Ok(new),
@@ -181,13 +216,16 @@ impl HighWater {
             Some(hw) if Some(p.seq) == hw.seq.checked_add(1) && p.parent != hw.hash => {
                 Err(PointerError::Fork { seq: p.seq })
             }
+            Some(hw) if !log_has(log, hw.seq, &hw.log_head) => {
+                Err(PointerError::Fork { seq: hw.seq })
+            }
             Some(_) => Ok(new),
         }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::new();
-        w.u64(self.seq).raw(&self.hash);
+        w.u64(self.seq).raw(&self.hash).raw(&self.log_head);
         w.finish()
     }
 
@@ -196,6 +234,7 @@ impl HighWater {
         let hw = HighWater {
             seq: r.u64().ok()?,
             hash: r.array().ok()?,
+            log_head: r.array().ok()?,
         };
         r.end().ok()?;
         Some(hw)
@@ -205,6 +244,7 @@ impl HighWater {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vault::{Body, Log, LogState, Signer};
 
     const VID: &str = "vlt_aaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -245,53 +285,127 @@ mod tests {
         );
     }
 
+    /// A signed log of `n + 1` entries; `mark` changes every entry after
+    /// genesis, so two logs with different marks fork at seq 1.
+    fn log_of(key: &sign::SigningKey, n: u64, mark: u8) -> (Log, LogState) {
+        let recovery = sign::SigningKey::generate().unwrap().verifying_key();
+        let mut log = Log::genesis(VID, "v", "dev_a", key, &recovery, 0);
+        for _ in 0..n {
+            log.append(
+                Signer::Device("dev_a".into()),
+                key,
+                0,
+                Body::Meta {
+                    item: "x".into(),
+                    mac: [mark; 32],
+                },
+            )
+            .unwrap();
+        }
+        let state = log.verify().unwrap();
+        (log, state)
+    }
+
+    fn at(log: &Log, seq: u64, manifest: u8, parent: [u8; 32]) -> Pointer {
+        Pointer {
+            log_head: log.entries[seq as usize].entry.hash(VID),
+            parent,
+            ..ptr(seq, manifest)
+        }
+    }
+
     #[test]
     fn high_water_mark() {
         let key = sign::SigningKey::generate().unwrap();
         let vk = key.verifying_key();
-        let signed = |p: Pointer| p.sign(&key);
-        let hw = HighWater::accept(None, &signed(ptr(5, 1)), &vk).unwrap();
+        let (log, state) = log_of(&key, 9, 0xaa);
+        let accept = |hw, p: Pointer| HighWater::accept(hw, &p.sign(&key), &vk, VID, &log, &state);
+        let hw = accept(None, at(&log, 5, 1, [0; 32])).unwrap();
         assert_eq!(
-            HighWater::accept(Some(hw), &signed(ptr(4, 1)), &vk),
+            accept(Some(hw), at(&log, 4, 1, [0; 32])),
             Err(PointerError::Rollback { seen: 5, got: 4 })
         );
         assert_eq!(
-            HighWater::accept(Some(hw), &signed(ptr(5, 2)), &vk),
+            accept(Some(hw), at(&log, 5, 2, [0; 32])),
             Err(PointerError::Fork { seq: 5 })
         );
-        assert_eq!(
-            HighWater::accept(Some(hw), &signed(ptr(5, 1)), &vk).unwrap(),
-            hw
-        );
+        assert_eq!(accept(Some(hw), at(&log, 5, 1, [0; 32])).unwrap(), hw);
         // The next pointer must name the mark as its parent.
         assert_eq!(
-            HighWater::accept(Some(hw), &signed(ptr(6, 9)), &vk),
+            accept(Some(hw), at(&log, 6, 9, [0; 32])),
             Err(PointerError::Fork { seq: 6 })
         );
-        let child = Pointer {
-            parent: hw.hash,
-            ..ptr(6, 9)
-        };
-        assert_eq!(
-            HighWater::accept(Some(hw), &signed(child), &vk)
-                .unwrap()
-                .seq,
-            6
-        );
-        assert_eq!(
-            HighWater::accept(Some(hw), &signed(ptr(9, 9)), &vk)
-                .unwrap()
-                .seq,
-            9
-        );
-        // An unverified pointer with a huge seq can't raise the mark.
-        let other = sign::SigningKey::generate().unwrap();
-        let forged = ptr(u64::MAX, 1).sign(&other);
-        assert_eq!(
-            HighWater::accept(Some(hw), &forged, &vk),
-            Err(PointerError::BadSignature)
-        );
+        assert_eq!(accept(Some(hw), at(&log, 6, 9, hw.hash)).unwrap().seq, 6);
+        // A bigger jump is fine while the log still holds what the mark saw.
+        assert_eq!(accept(Some(hw), at(&log, 9, 9, [0; 32])).unwrap().seq, 9);
         assert_eq!(HighWater::parse(&hw.to_bytes()), Some(hw));
         assert_eq!(HighWater::parse(&[1, 2]), None);
+    }
+
+    #[test]
+    fn high_water_refuses_bad_pointers() {
+        let key = sign::SigningKey::generate().unwrap();
+        let vk = key.verifying_key();
+        let (log, state) = log_of(&key, 9, 0xaa);
+        let hw = HighWater::accept(
+            None,
+            &at(&log, 5, 1, [0; 32]).sign(&key),
+            &vk,
+            VID,
+            &log,
+            &state,
+        )
+        .unwrap();
+
+        // An unverified pointer with a huge seq can't raise the mark.
+        let other = sign::SigningKey::generate().unwrap();
+        let forged = at(&log, 9, 1, [0; 32]).sign(&other);
+        assert_eq!(
+            HighWater::accept(Some(hw), &forged, &vk, VID, &log, &state),
+            Err(PointerError::BadSignature)
+        );
+
+        // Signed by the right key but for another vault: checked against
+        // the vault the caller opened, not the id the pointer claims.
+        let elsewhere = Pointer {
+            vault_id: "vlt_bbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            ..at(&log, 9, 1, [0; 32])
+        };
+        assert_eq!(
+            HighWater::accept(Some(hw), &elsewhere.sign(&key), &vk, VID, &log, &state),
+            Err(PointerError::WrongVault)
+        );
+
+        // A pointer past the end of a truncated log, or naming a head the
+        // log doesn't have, is refused.
+        let (short, short_state) = log_of(&key, 3, 0xaa);
+        assert_eq!(
+            HighWater::accept(
+                None,
+                &at(&log, 5, 1, [0; 32]).sign(&key),
+                &vk,
+                VID,
+                &short,
+                &short_state
+            ),
+            Err(PointerError::LogMismatch)
+        );
+        let wrong_head = Pointer {
+            log_head: [7; 32],
+            ..at(&log, 9, 1, [0; 32])
+        };
+        assert_eq!(
+            HighWater::accept(Some(hw), &wrong_head.sign(&key), &vk, VID, &log, &state),
+            Err(PointerError::LogMismatch)
+        );
+
+        // A jump onto a log that forked below the mark is refused, even
+        // though that log is fully signed and the pointer names it.
+        let (forked, forked_state) = log_of(&key, 9, 0xbb);
+        let jump = at(&forked, 8, 1, [0; 32]).sign(&key);
+        assert_eq!(
+            HighWater::accept(Some(hw), &jump, &vk, VID, &forked, &forked_state),
+            Err(PointerError::Fork { seq: 5 })
+        );
     }
 }
