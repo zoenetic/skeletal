@@ -384,12 +384,33 @@ fn repo_errors() {
         "PATH",
         "node_options",
         "DYLD_INSERT_LIBRARIES",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_COUNT",
+        "SSH_ASKPASS",
+        "EDITOR",
+        "LESSOPEN",
+        "https_proxy",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "BASH_FUNC_ls",
+        "_JAVA_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+        "PYTHONINSPECT",
     ] {
         assert_eq!(
             err_codes(&format!("{head}want \"{bad}\"\n")),
             vec![Code::Name],
             "{bad}"
         );
+    }
+    // Ordinary secrets still pass.
+    for ok in [
+        "OPENAI_API_KEY",
+        "DATABASE_URL",
+        "GITHUB_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+    ] {
+        assert!(parse(&format!("{head}want \"{ok}\"\n")).is_ok(), "{ok}");
     }
     assert_eq!(
         err_codes(&format!(

@@ -40,41 +40,73 @@ pub fn is_env_name(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Variables that change how a program or its loader starts rather than
-/// carrying data (W6). `skel run` never sets these, whoever asks: a repo
-/// could otherwise `want "LD_PRELOAD"` and run code in every command.
+/// Variables that change what a program runs, loads or trusts rather than
+/// carrying data (W6): loader and interpreter start-up settings, helper
+/// commands (editors, pagers, askpass, git hooks), proxies and CA bundles,
+/// and build flags. `skel run` never sets these, whoever asks: a repo could
+/// otherwise `want "LD_PRELOAD"` and run code in every command. A list can
+/// lag, so whole families are matched by prefix and suffix.
 pub fn is_loader_env(s: &str) -> bool {
-    const PREFIXES: &[&str] = &["LD_", "DYLD_", "GCONV_", "MALLOC_", "GLIBC_"];
+    const PREFIXES: &[&str] = &[
+        "LD_",
+        "DYLD_",
+        "GCONV_",
+        "MALLOC_",
+        "GLIBC_",
+        "BASH_FUNC_",
+        "GIT_",
+        "PYTHON",
+        "PERL",
+        "RUBY",
+        "NODE_",
+        "JAVA_",
+        "_JAVA_",
+        "JDK_",
+        "LESS",
+        "SSL_",
+        "RUSTC",
+    ];
+    const SUFFIXES: &[&str] = &[
+        "_OPTIONS",
+        "_OPTS",
+        "_ASKPASS",
+        "_PROXY",
+        "_WRAPPER",
+        "FLAGS",
+        "_CA_BUNDLE",
+        "_CA_CERTS",
+        "_EDITOR",
+        "_PAGER",
+    ];
     const NAMES: &[&str] = &[
         "BASH_ENV",
         "BASHOPTS",
+        "BROWSER",
+        "CARGO_HOME",
         "CDPATH",
+        "EDITOR",
         "ENV",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_EXEC_PATH",
-        "GIT_SSH_COMMAND",
         "HOME",
         "IFS",
-        "JAVA_TOOL_OPTIONS",
-        "NODE_OPTIONS",
-        "NODE_PATH",
+        "PAGER",
         "PATH",
-        "PERL5LIB",
-        "PERL5OPT",
         "PROMPT_COMMAND",
         "PS4",
-        "PYTHONHOME",
-        "PYTHONPATH",
-        "PYTHONSTARTUP",
-        "RUBYLIB",
-        "RUBYOPT",
         "SHELL",
         "SHELLOPTS",
+        "SSH_AUTH_SOCK",
+        "TERMINFO",
+        "TMPDIR",
+        "VISUAL",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
         "XDG_RUNTIME_DIR",
         "ZDOTDIR",
     ];
     let upper = s.to_ascii_uppercase();
-    PREFIXES.iter().any(|p| upper.starts_with(p)) || NAMES.contains(&upper.as_str())
+    PREFIXES.iter().any(|p| upper.starts_with(p))
+        || SUFFIXES.iter().any(|x| upper.ends_with(x))
+        || NAMES.contains(&upper.as_str())
 }
 
 /// Vault ids: `vlt_` + 26 lowercase base32 characters (128-bit, F8).
