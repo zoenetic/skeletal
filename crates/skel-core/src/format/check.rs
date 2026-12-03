@@ -992,6 +992,15 @@ impl<'a> Checker<'a> {
                             );
                             continue;
                         }
+                        if is_loader_env(&var) {
+                            self.err(
+                                Code::Name,
+                                off(v),
+                                "skel run never sets this variable".to_owned(),
+                                "it changes how programs start, so it can't come from a vault",
+                            );
+                            continue;
+                        }
                         let a: Vec<_> = args(v).collect();
                         let [e] = a.as_slice() else {
                             self.err(
@@ -1033,6 +1042,13 @@ impl<'a> Checker<'a> {
                                 o,
                                 "this isn't a valid variable name".to_owned(),
                                 "use letters, digits and `_`",
+                            );
+                        } else if is_loader_env(&w) {
+                            self.err(
+                                Code::Name,
+                                o,
+                                "skel run never sets this variable".to_owned(),
+                                "it changes how programs start, so it can't come from a vault",
                             );
                         } else if cfg.wants.contains(&w) {
                             self.err(

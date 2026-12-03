@@ -40,6 +40,43 @@ pub fn is_env_name(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+/// Variables that change how a program or its loader starts rather than
+/// carrying data (W6). `skel run` never sets these, whoever asks: a repo
+/// could otherwise `want "LD_PRELOAD"` and run code in every command.
+pub fn is_loader_env(s: &str) -> bool {
+    const PREFIXES: &[&str] = &["LD_", "DYLD_", "GCONV_", "MALLOC_", "GLIBC_"];
+    const NAMES: &[&str] = &[
+        "BASH_ENV",
+        "BASHOPTS",
+        "CDPATH",
+        "ENV",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_EXEC_PATH",
+        "GIT_SSH_COMMAND",
+        "HOME",
+        "IFS",
+        "JAVA_TOOL_OPTIONS",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PATH",
+        "PERL5LIB",
+        "PERL5OPT",
+        "PROMPT_COMMAND",
+        "PS4",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RUBYLIB",
+        "RUBYOPT",
+        "SHELL",
+        "SHELLOPTS",
+        "XDG_RUNTIME_DIR",
+        "ZDOTDIR",
+    ];
+    let upper = s.to_ascii_uppercase();
+    PREFIXES.iter().any(|p| upper.starts_with(p)) || NAMES.contains(&upper.as_str())
+}
+
 /// Vault ids: `vlt_` + 26 lowercase base32 characters (128-bit, F8).
 pub fn is_vault_id(s: &str) -> bool {
     s.strip_prefix("vlt_").is_some_and(|rest| {

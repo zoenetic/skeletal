@@ -9,11 +9,20 @@ use zeroize::Zeroizing;
 
 use crate::format::is_env_name;
 
-#[derive(Debug, PartialEq, Eq)]
 pub struct Entry {
     pub key: String,
     pub value: Zeroizing<String>,
     pub line: usize,
+}
+
+/// Never prints the value, so an `{:?}` or a failed `unwrap` can't leak it.
+impl std::fmt::Debug for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Entry")
+            .field("key", &self.key)
+            .field("line", &self.line)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,8 +52,10 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, DotenvError> {
         let rest = rest.trim_start();
         let value = if let Some(body) = rest.strip_prefix('"') {
             // May run over several lines.
-            let mut acc = Zeroizing::new(String::new());
-            let mut cur = body.to_owned();
+            // Sized for the whole file up front so growing never leaves a
+            // partial copy of the value behind in freed memory.
+            let mut acc = Zeroizing::new(String::with_capacity(text.len()));
+            let mut cur = Zeroizing::new(body.to_owned());
             loop {
                 let mut done = None;
                 let mut chars = cur.chars();
@@ -77,7 +88,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, DotenvError> {
                 }
                 acc.push('\n');
                 match lines.next() {
-                    Some((_, next)) => cur = next.to_owned(),
+                    Some((_, next)) => cur = Zeroizing::new(next.to_owned()),
                     None => return Err(err("unclosed double quote")),
                 }
             }
@@ -136,5 +147,13 @@ mod tests {
             "unclosed double quote"
         );
         assert_eq!(item_name("OPENAI_API_KEY"), "openai-api-key");
+    }
+
+    #[test]
+    fn debug_hides_values() {
+        let e = parse("TOKEN=sk-live-123456\n").unwrap();
+        let d = format!("{e:?}");
+        assert!(d.contains("TOKEN"));
+        assert!(!d.contains("sk-live"));
     }
 }

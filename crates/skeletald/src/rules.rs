@@ -6,6 +6,14 @@
 //! in its state, under a key only the unlocked device has. If the file
 //! changes behind its back, the rules count as empty (no grants, mode ask)
 //! until you approve again from your terminal.
+//!
+//! The MAC covers a counter that goes up on every save, and skeletald
+//! refuses a counter lower than one it has already seen while unlocked, so
+//! an old rules file can't be put back with its old MAC. (Across a restart
+//! the in-memory mark is gone; a same-user process that can rewrite home
+//! files is outside what detection can stop, per H4.) A save writes the new
+//! MAC next to the old one before replacing the file, so a crash between
+//! the two writes leaves rules that still check out.
 
 use std::path::{Path, PathBuf};
 
@@ -50,47 +58,102 @@ fn mac_path(home: &Home) -> PathBuf {
     home.root().join("state").join("rules.mac")
 }
 
-fn mac(key: &Key, text: &str) -> [u8; 32] {
-    *blake3::keyed_hash(key.as_bytes(), text.as_bytes()).as_bytes()
+const RECORD: usize = 8 + 32;
+
+fn mac(key: &Key, counter: u64, text: &str) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_keyed(key.as_bytes());
+    h.update(&counter.to_le_bytes());
+    h.update(text.as_bytes());
+    *h.finalize().as_bytes()
 }
 
-pub fn load(home: &Home, key: &Key) -> Result<Rules, RpcError> {
-    let Some(bytes) = home.read(&path(home)).map_err(io)? else {
-        return Ok(Rules {
-            file: empty(),
-            ignored: false,
-        });
-    };
-    let text = String::from_utf8(bytes).unwrap_or_default();
-    let stored = home.read(&mac_path(home)).map_err(io)?;
-    let ok = stored.is_some_and(|m| m.len() == 32 && bool::from(m.ct_eq(&mac(key, &text))));
-    if !ok {
-        return Ok(Rules {
-            file: empty(),
-            ignored: true,
-        });
+/// The state file: one or two (counter, MAC) records, newest first.
+fn records(bytes: &[u8]) -> Vec<(u64, &[u8])> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(RECORD) || bytes.len() > 2 * RECORD {
+        return vec![];
     }
-    match format::parse(&text).map(|p| p.file) {
-        Ok(SkelFile::Agents(a)) => Ok(Rules {
-            file: a,
-            ignored: false,
-        }),
-        _ => Ok(Rules {
-            file: empty(),
-            ignored: true,
-        }),
-    }
+    bytes
+        .chunks(RECORD)
+        .filter_map(|r| {
+            let c = u64::from_le_bytes(r[..8].try_into().ok()?);
+            Some((c, &r[8..]))
+        })
+        .collect()
 }
 
-pub fn save(home: &Home, key: &Key, file: &AgentsFile) -> Result<(), RpcError> {
-    let text = format::agents_text(file);
-    // Check it parses back before it replaces anything.
-    match format::parse(&text).map(|p| p.file) {
-        Ok(SkelFile::Agents(_)) => {}
-        _ => return Err(rpc(Code::Internal, "couldn't write valid home rules")),
+fn record(counter: u64, mac: &[u8; 32]) -> Vec<u8> {
+    let mut v = counter.to_le_bytes().to_vec();
+    v.extend_from_slice(mac);
+    v
+}
+
+/// The rules MAC key plus the highest counter seen while unlocked.
+#[derive(Debug)]
+pub struct Guard {
+    key: Key,
+    seen: u64,
+}
+
+impl Guard {
+    pub fn new(key: Key) -> Guard {
+        Guard { key, seen: 0 }
     }
-    home.write(&mac_path(home), &mac(key, &text)).map_err(io)?;
-    home.write(&path(home), text.as_bytes()).map_err(io)
+
+    pub fn load(&mut self, home: &Home) -> Result<Rules, RpcError> {
+        let Some(bytes) = home.read(&path(home)).map_err(io)? else {
+            return Ok(Rules {
+                file: empty(),
+                ignored: false,
+            });
+        };
+        let ignored = || Rules {
+            file: empty(),
+            ignored: true,
+        };
+        let text = String::from_utf8(bytes).unwrap_or_default();
+        let stored = home.read(&mac_path(home)).map_err(io)?.unwrap_or_default();
+        let found = records(&stored)
+            .into_iter()
+            .find(|(c, m)| *c >= self.seen && bool::from(m.ct_eq(&mac(&self.key, *c, &text))));
+        let Some((counter, _)) = found else {
+            return Ok(ignored());
+        };
+        match format::parse(&text).map(|p| p.file) {
+            Ok(SkelFile::Agents(a)) => {
+                self.seen = counter;
+                Ok(Rules {
+                    file: a,
+                    ignored: false,
+                })
+            }
+            _ => Ok(ignored()),
+        }
+    }
+
+    pub fn save(&mut self, home: &Home, file: &AgentsFile) -> Result<(), RpcError> {
+        let text = format::agents_text(file);
+        // Check it parses back before it replaces anything.
+        match format::parse(&text).map(|p| p.file) {
+            Ok(SkelFile::Agents(_)) => {}
+            _ => return Err(rpc(Code::Internal, "couldn't write valid home rules")),
+        }
+        let stored = home.read(&mac_path(home)).map_err(io)?.unwrap_or_default();
+        let old = records(&stored);
+        let top = old.iter().map(|(c, _)| *c).max().unwrap_or(0);
+        let n = self.seen.max(top) + 1;
+        let new = record(n, &mac(&self.key, n, &text));
+        // New MAC beside the old one, then the file, then the new MAC alone.
+        let mut both = new.clone();
+        if let Some((c, m)) = old.first() {
+            both.extend_from_slice(&c.to_le_bytes());
+            both.extend_from_slice(m);
+        }
+        home.write(&mac_path(home), &both).map_err(io)?;
+        home.write(&path(home), text.as_bytes()).map_err(io)?;
+        home.write(&mac_path(home), &new).map_err(io)?;
+        self.seen = n;
+        Ok(())
+    }
 }
 
 /// A rule applies to a repo only when both its remote and its folder
@@ -203,6 +266,60 @@ fn git_remote(root: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_mode(m: Mode) -> AgentsFile {
+        AgentsFile {
+            default_mode: m,
+            ..empty()
+        }
+    }
+
+    #[test]
+    fn rules_mac_counter_and_crash() {
+        let d = std::env::temp_dir().join(format!("skel-rules-mac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let home = Home::new(&d);
+        let key = Key::from_secret(&[7; 32]);
+        let mut g = Guard::new(key.clone());
+        g.save(&home, &with_mode(Mode::Off)).unwrap();
+        let old_text = std::fs::read(path(&home)).unwrap();
+        let old_mac = std::fs::read(mac_path(&home)).unwrap();
+        g.save(&home, &with_mode(Mode::Auto)).unwrap();
+        assert_eq!(g.load(&home).unwrap().file.default_mode, Mode::Auto);
+
+        // Putting back the old file with its old MAC is refused.
+        std::fs::write(path(&home), &old_text).unwrap();
+        std::fs::write(mac_path(&home), &old_mac).unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(r.ignored);
+        assert_eq!(r.file.default_mode, Mode::Ask);
+
+        // A hand edit is ignored.
+        let mut g = Guard::new(key.clone());
+        g.save(&home, &with_mode(Mode::Off)).unwrap();
+        let text = std::fs::read_to_string(path(&home)).unwrap();
+        std::fs::write(path(&home), text.replace("off", "auto")).unwrap();
+        assert!(g.load(&home).unwrap().ignored);
+
+        // A crash part way through a save leaves rules that check out:
+        // both MACs are on disk while the file is replaced.
+        let mut g = Guard::new(key.clone());
+        g.save(&home, &with_mode(Mode::Off)).unwrap();
+        let n = g.seen;
+        let off_record = std::fs::read(mac_path(&home)).unwrap();
+        let auto_text = format::agents_text(&with_mode(Mode::Auto));
+        let mut both = record(n + 1, &mac(&key, n + 1, &auto_text));
+        both.extend_from_slice(&off_record);
+        std::fs::write(mac_path(&home), &both).unwrap();
+        let r = Guard::new(key.clone()).load(&home).unwrap();
+        assert!(!r.ignored);
+        assert_eq!(r.file.default_mode, Mode::Off);
+        std::fs::write(path(&home), &auto_text).unwrap();
+        let r = Guard::new(key).load(&home).unwrap();
+        assert!(!r.ignored);
+        assert_eq!(r.file.default_mode, Mode::Auto);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn remote_from_git_config() {

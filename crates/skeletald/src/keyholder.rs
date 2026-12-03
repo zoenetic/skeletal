@@ -38,7 +38,7 @@ struct Unlocked {
     me: Me,
     vaults: BTreeMap<String, Vault>,
     /// MACs home rules (see [`crate::rules`]).
-    rules_key: skel_core::crypto::Key,
+    rules: rules::Guard,
 }
 
 #[derive(Debug)]
@@ -217,12 +217,8 @@ impl Keyholder {
             let v = Vault::load(&self.cfg.home, &id, &me, &xwing)?;
             vaults.insert(id, v);
         }
-        let rules_key = secret.local_key(crate::rules::KEY_CONTEXT);
-        self.unlocked = Some(Unlocked {
-            me,
-            vaults,
-            rules_key,
-        });
+        let rules = rules::Guard::new(secret.local_key(crate::rules::KEY_CONTEXT));
+        self.unlocked = Some(Unlocked { me, vaults, rules });
         Ok(())
     }
 
@@ -839,9 +835,9 @@ impl Keyholder {
         let repo = Self::need_repo(cwd)?;
         let home = self.cfg.home.clone();
         let u = self.me()?;
-        let mut r = rules::load(&home, &u.rules_key)?;
+        let mut r = u.rules.load(&home)?;
         rules::rule_mut(&mut r.file, &repo).mode = Some(m);
-        rules::save(&home, &u.rules_key, &r.file)
+        u.rules.save(&home, &r.file)
     }
 
     /// Approves `want`s for the caller's repo (terminal only).
@@ -889,13 +885,13 @@ impl Keyholder {
                 }
             }
         }
-        let mut r = rules::load(&home, &u.rules_key)?;
+        let mut r = u.rules.load(&home)?;
         let rule = rules::rule_mut(&mut r.file, &repo);
         for g in grants {
             rule.allow_home.retain(|x| x.env != g.env);
             rule.allow_home.push(g);
         }
-        rules::save(&home, &u.rules_key, &r.file)
+        u.rules.save(&home, &r.file)
     }
 
     /// `skel run`: values for the child, within scope (R2).
@@ -909,7 +905,7 @@ impl Keyholder {
         let home = self.cfg.home.clone();
         let chosen = repo.as_ref().and_then(|r| self.chosen_env(&r.id));
         let u = self.me()?;
-        let r = rules::load(&home, &u.rules_key)?;
+        let r = u.rules.load(&home)?;
         let (wants, grants, mode, id) = match &repo {
             Some(repo) => (
                 repo.config.wants.clone(),

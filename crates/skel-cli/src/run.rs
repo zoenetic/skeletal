@@ -22,7 +22,7 @@ fn parse_refs(env: &[String]) -> Result<Vec<RunRef>> {
             .split_once('=')
             .ok_or_else(|| Fail::usage(format!("`-e {e}` should be NAME=vault/item#field")))?;
         // Never forward loader variables (W6).
-        if name.starts_with("LD_") {
+        if skel_core::format::is_loader_env(name) {
             return Err(Fail::usage(format!("`{name}` can't be set by skel run")));
         }
         out.push(RunRef {
@@ -92,6 +92,17 @@ pub fn run(env: &[String], argv: &[String]) -> Result<u8> {
     let mut cmd = Command::new(prog);
     cmd.args(args);
     for (k, v) in &pairs {
+        // skeletald refuses these in repo config already; this is the last
+        // line, whatever a vault or a future daemon sends.
+        if skel_core::format::is_loader_env(k) {
+            return Err(Fail::usage(format!("`{k}` can't be set by skel run")));
+        }
+        if r.scrub && v.len() < skel_core::scrub::MIN_LEN {
+            eprintln!(
+                "skel: warning: {k} is shorter than {} characters, so it can't be hidden from the output",
+                skel_core::scrub::MIN_LEN
+            );
+        }
         let v = std::str::from_utf8(v).map_err(|_| {
             Fail::usage(format!(
                 "{k} isn't text, so it can't go in an environment variable"
@@ -234,27 +245,36 @@ pub fn import(file: &std::path::Path, vault: Option<String>) -> Result<()> {
             }
         }
     };
-    let mut names = Vec::new();
+    // Check every name before writing anything, so a clash can't leave
+    // half the file imported.
+    let (existing, _) = call::<ItemList>(
+        &mut c,
+        &ItemListParams {
+            vault: Some(vault.clone()),
+            ..ItemListParams::default()
+        },
+        &[],
+    )?;
+    let mut taken: std::collections::BTreeSet<String> =
+        existing.into_iter().map(|i| i.name).collect();
     for e in &entries {
+        if e.value.contains('\0') {
+            return Err(Fail::usage(format!(
+                "{} holds a NUL byte, so nothing was imported",
+                e.key
+            )));
+        }
         let item = skel_core::dotenv::item_name(&e.key);
-        let pairs = secret::encode_pairs([("value", e.value.as_bytes())])
-            .ok_or_else(|| Fail::usage(format!("{} holds a NUL byte", e.key)))?;
-        let p = ItemPutParams {
-            path: format!("{vault}/{item}"),
-            item_type: Some("env".into()),
-            env: Some(e.key.clone()),
-            values: Some(0),
-            ..ItemPutParams::default()
-        };
-        call::<ItemPut>(&mut c, &p, &[&pairs])?;
-        eprintln!("  {vault}/{item}  ${}", e.key);
-        names.push(e.key.clone());
+        if !taken.insert(item.clone()) {
+            return Err(Fail::usage(format!(
+                "{vault}/{item} already exists (from ${}), so nothing was imported",
+                e.key
+            ))
+            .fix(format!("rename or remove {vault}/{item} first")));
+        }
     }
-    eprintln!("Imported {} values.", entries.len());
-    eprintln!(
-        "In a repo, add `want \"NAME\"` lines to skeletal.kdl and use `skel run -- <command>`."
-    );
-    // W9: if git ever saw this file, deleting it isn't enough.
+    // W9: if git ever saw this file, deleting it isn't enough. Checked
+    // first so the warning shows even if a write fails below.
     let dir = file
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -269,6 +289,7 @@ pub fn import(file: &std::path::Path, vault: Option<String>) -> Result<()> {
         .stderr(Stdio::null())
         .output()
         .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+    let names: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
     if seen {
         eprintln!(
             "warning: {} is in this repo's git history, so these values have been exposed: {}",
@@ -279,6 +300,24 @@ pub fn import(file: &std::path::Path, vault: Option<String>) -> Result<()> {
             "  rotate each one with `skel rotate {vault}/<item>` and change it where it's issued"
         );
     }
+    for e in &entries {
+        let item = skel_core::dotenv::item_name(&e.key);
+        let pairs = secret::encode_pairs([("value", e.value.as_bytes())])
+            .ok_or_else(|| Fail::usage(format!("{} holds a NUL byte", e.key)))?;
+        let p = ItemPutParams {
+            path: format!("{vault}/{item}"),
+            item_type: Some("env".into()),
+            env: Some(e.key.clone()),
+            values: Some(0),
+            ..ItemPutParams::default()
+        };
+        call::<ItemPut>(&mut c, &p, &[&pairs])?;
+        eprintln!("  {vault}/{item}  ${}", e.key);
+    }
+    eprintln!("Imported {} values.", entries.len());
+    eprintln!(
+        "In a repo, add `want \"NAME\"` lines to skeletal.kdl and use `skel run -- <command>`."
+    );
     if ask_yes(&format!("Delete {}?", file.display()), !seen) {
         std::fs::remove_file(file)
             .map_err(|e| Fail::usage(format!("couldn't delete {}: {e}", file.display())))?;
