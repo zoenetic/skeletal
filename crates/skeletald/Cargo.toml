@@ -29,3 +29,6 @@ zeroize = "1.9.2"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+skel-chip = { version = "0.0.1", path = "../skel-chip", features = ["test-support"] }

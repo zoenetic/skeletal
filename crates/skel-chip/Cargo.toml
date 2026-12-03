@@ -10,6 +10,11 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Cheap Argon2 settings for other crates' tests. Never enable outside
+# dev-dependencies.
+test-support = []
+
 [dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 blake3 = { version = "1.8", default-features = false }
