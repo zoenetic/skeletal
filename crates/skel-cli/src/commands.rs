@@ -11,8 +11,25 @@ use zeroize::Zeroizing;
 
 use crate::exit;
 use crate::service::{
-    Fail, Result, ask_yes, call, connect, new_password, prompt_hidden, read_stdin,
+    Fail, Result, ask_yes, call, connect, new_password, open_tty, prompt_hidden, read_stdin,
 };
+
+/// Reads a value from a file into one buffer that never regrows. Over
+/// 1 MiB is refused.
+fn read_file(f: &std::path::Path) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    let max = skel_core::crypto::seal::MAX_PLAINTEXT;
+    let fail = |e: std::io::Error| Fail::usage(format!("can't read {}: {e}", f.display()));
+    let file = std::fs::File::open(f).map_err(fail)?;
+    let mut v = Zeroizing::new(Vec::with_capacity(max + 1));
+    file.take(max as u64 + 1)
+        .read_to_end(&mut v)
+        .map_err(fail)?;
+    if v.len() > max {
+        return Err(Fail::usage(format!("{} is over 1 MiB", f.display())));
+    }
+    Ok(v)
+}
 
 /// Adds the vault when the path is just an item and there's one vault.
 fn full_path(c: &mut Client, path: &str) -> Result<String> {
@@ -34,6 +51,12 @@ fn full_path(c: &mut Client, path: &str) -> Result<String> {
 }
 
 pub fn init(vault: &str, json: bool) -> Result<()> {
+    // The words can only be shown on a terminal, so check for one before
+    // anything is created: a vault without its words has no way back.
+    let mut tty = open_tty().map_err(|_| {
+        Fail::usage("no terminal to show your recovery words on")
+            .fix("run `skel init` in a terminal")
+    })?;
     let mut c = connect()?;
     let pw = new_password()?;
     let (r, words) = call::<Init>(
@@ -44,35 +67,73 @@ pub fn init(vault: &str, json: bool) -> Result<()> {
         },
         &[pw.as_bytes()],
     )?;
-    let words = String::from_utf8_lossy(&words[0]).into_owned();
-    let words = Zeroizing::new(words);
+    let words = words.first().ok_or_else(|| {
+        Fail::new(
+            "SKEL-E411",
+            exit::SERVICE,
+            "skeletald sent no recovery words",
+        )
+    })?;
+    let words = std::str::from_utf8(words).map_err(|_| {
+        Fail::new(
+            "SKEL-E411",
+            exit::SERVICE,
+            "the recovery words were damaged",
+        )
+    })?;
+    // The words go to the terminal only, never to a pipe or a log. If they
+    // can't be shown, say so loudly: the user has to run recovery setup.
+    let shown = show_words(&mut tty, vault, words);
+    if let Err(e) = shown {
+        return Err(Fail::new(
+            "SKEL-E412",
+            exit::CHECK_FAILED,
+            format!("the vault was created but the recovery words couldn't be shown: {e}"),
+        ));
+    }
     if json {
         println!(
             "{}",
             serde_json::json!({"vault_id": r.vault_id, "device_id": r.device_id})
         );
     }
-    // The words go to the terminal only, never to a pipe or a log.
-    let mut tty = std::fs::OpenOptions::new()
-        .write(true)
-        .open("/dev/tty")
-        .map_err(|_| {
-            Fail::usage("no terminal to show your recovery words on")
-                .fix("run `skel init` in a terminal")
-        })?;
-    let list: Vec<&str> = words.split(' ').collect();
-    let _ = writeln!(
+    Ok(())
+}
+
+fn show_words(tty: &mut std::fs::File, vault: &str, words: &str) -> std::io::Result<()> {
+    writeln!(
         tty,
-        "\nYour vault `{vault}` is ready.\n\nRecovery words. Write them down and keep them somewhere safe.\nThey're shown once, and they're the only way back in if you forget your password.\n"
-    );
-    for (i, w) in list.iter().enumerate() {
-        let _ = write!(tty, "  {:>2}. {:<10}", i + 1, w);
+        "\nYour vault `{}` is ready.\n\nRecovery words. Write them down and keep them somewhere safe.\nThey're shown once, and they're the only way back in if you forget your password.\n",
+        printable(vault)
+    )?;
+    for (i, w) in words.split(' ').enumerate() {
+        write!(tty, "  {:>2}. {:<10}", i + 1, w)?;
         if i % 4 == 3 {
-            let _ = writeln!(tty);
+            writeln!(tty)?;
         }
     }
-    let _ = writeln!(tty);
-    Ok(())
+    writeln!(tty)?;
+    tty.flush()
+}
+
+/// Vault contents can come from another device or writer. Control
+/// characters (escape sequences, OSC 52 clipboard writes) are shown as
+/// `\u{..}` so `skel ls` can't drive the terminal.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(
+        s.chars()
+            .map(|c| {
+                if c.is_control() {
+                    c.escape_unicode().to_string()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect(),
+    )
 }
 
 pub fn unlock() -> Result<()> {
@@ -148,20 +209,21 @@ pub fn ls(filter: Option<&str>, json: bool) -> Result<()> {
     if items.is_empty() {
         eprintln!("No items.");
     }
-    let w = items
+    let names: Vec<String> = items
         .iter()
-        .map(|i| i.vault.len() + i.name.len() + 1)
-        .max()
-        .unwrap_or(0);
-    for it in &items {
-        let name = format!("{}/{}", it.vault, it.name);
+        .map(|it| format!("{}/{}", printable(&it.vault), printable(&it.name)))
+        .collect();
+    let w = names.iter().map(|n| n.chars().count()).max().unwrap_or(0);
+    for (it, name) in items.iter().zip(names) {
         let mut extra: Vec<String> = Vec::new();
         if let Some(e) = &it.env {
-            extra.push(format!("${e}"));
+            extra.push(format!("${}", printable(e)));
         }
         for f in &it.fields {
             match &f.plain {
-                Some(p) if f.name != "notes" => extra.push(format!("{}={p}", f.name)),
+                Some(p) if f.name != "notes" => {
+                    extra.push(format!("{}={}", printable(&f.name), printable(p)))
+                }
                 _ => {}
             }
         }
@@ -170,7 +232,11 @@ pub fn ls(filter: Option<&str>, json: bool) -> Result<()> {
         } else {
             ""
         };
-        println!("{name:<w$}  {:<8} {}{flag}", it.item_type, extra.join("  "));
+        println!(
+            "{name:<w$}  {:<8} {}{flag}",
+            printable(&it.item_type),
+            extra.join("  ")
+        );
     }
     Ok(())
 }
@@ -183,22 +249,62 @@ pub fn get(path: &str, reveal: bool, json: bool) -> Result<()> {
         .pop()
         .ok_or_else(|| Fail::new("SKEL-E411", exit::SERVICE, "skeletald sent no value"))?;
     let out = std::io::stdout();
-    if json {
-        let s = Zeroizing::new(String::from_utf8_lossy(&value).into_owned());
-        let v = serde_json::json!({"path": path, "value": &*s});
-        println!("{v}");
-        return Ok(());
-    }
-    if out.is_terminal() && !reveal {
-        return crate::clipboard::copy(&value, &path);
-    }
-    let mut lock = out.lock();
-    lock.write_all(&value)
-        .map_err(|e| Fail::usage(e.to_string()))?;
+    // At a terminal a value is copied, JSON or not; printing it there
+    // takes --reveal and a yes (C-Q1). A pipe gets it as asked.
     if out.is_terminal() {
-        let _ = lock.write_all(b"\n");
+        if !reveal {
+            return crate::clipboard::copy(&value, &path);
+        }
+        if !ask_yes(&format!("Show {path} on screen?"), false) {
+            return Err(Fail::new("SKEL-E420", exit::REFUSED, "cancelled"));
+        }
     }
+    let body = if json {
+        json_value(&path, &value)?
+    } else {
+        value
+    };
+    let mut lock = out.lock();
+    lock.write_all(&body)
+        .and_then(|()| {
+            if out.is_terminal() || json {
+                lock.write_all(b"\n")
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| lock.flush())
+        .map_err(|e| Fail::usage(e.to_string()))?;
     Ok(())
+}
+
+/// `{"path":…,"value":…}` built straight into a wiped buffer. A value that
+/// isn't UTF-8 is refused rather than silently changed.
+fn json_value(path: &str, value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let text = std::str::from_utf8(value).map_err(|_| {
+        Fail::usage("this value isn't text, so it can't go in JSON")
+            .fix("read it without --json, e.g. `skel get … > file`")
+    })?;
+    let path = serde_json::to_string(path).map_err(|e| Fail::usage(e.to_string()))?;
+    let mut out = Zeroizing::new(Vec::with_capacity(path.len() + value.len() * 6 + 32));
+    out.extend_from_slice(b"{\"path\":");
+    out.extend_from_slice(path.as_bytes());
+    out.extend_from_slice(b",\"value\":\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes());
+            }
+            c => {
+                let mut b = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(b"\"}");
+    Ok(out)
 }
 
 /// Splits `field=value` arguments into plain fields. A secret field given
@@ -274,9 +380,7 @@ pub fn set(
         } else if stdin {
             Some(read_stdin()?)
         } else if let Some(f) = from_file {
-            Some(Zeroizing::new(std::fs::read(f).map_err(|e| {
-                Fail::usage(format!("can't read {}: {e}", f.display()))
-            })?))
+            Some(read_file(f)?)
         } else {
             let v = prompt_hidden(&format!("{path}#{target}: "))?;
             Some(Zeroizing::new(v.as_bytes().to_vec()))
@@ -349,9 +453,19 @@ pub fn generate(path: &str, recipe: &[String], item_type: Option<String>) -> Res
     let path = full_path(&mut c, path)?;
     let recipe = parse_recipe(recipe)?;
     if let Some(r) = &recipe {
+        let too_long =
+            || Fail::usage("that recipe is too long").fix("e.g. `32 symbols` or `6 words`");
         let rec = skel_core::format::Recipe {
-            length: r.length.map(|l| l as u16),
-            words: r.words.map(|w| w as u8),
+            length: r
+                .length
+                .map(u16::try_from)
+                .transpose()
+                .map_err(|_| too_long())?,
+            words: r
+                .words
+                .map(u8::try_from)
+                .transpose()
+                .map_err(|_| too_long())?,
             sets: r.sets.as_ref().map(|s| {
                 s.split(' ')
                     .filter_map(skel_core::format::CharSet::from_name)
@@ -452,10 +566,10 @@ pub fn history(path: &str, json: bool) -> Result<()> {
         let cur = if e.current { "  current" } else { "" };
         println!(
             "{:<10} v{:<4} {}  {}{cur}",
-            e.field,
+            printable(&e.field),
             e.version,
             date(e.time),
-            e.device
+            printable(&e.device)
         );
     }
     Ok(())
@@ -570,4 +684,61 @@ pub fn purge(path: &str, yes: bool) -> Result<()> {
         rotate(&path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn strs(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn recipes() {
+        assert!(parse_recipe(&[]).unwrap().is_none());
+        let r = parse_recipe(&strs(&["32", "symbols"])).unwrap().unwrap();
+        assert_eq!(
+            (r.length, r.sets.as_deref(), r.words),
+            (Some(32), Some("symbols"), None)
+        );
+        let r = parse_recipe(&strs(&["24", "letters", "digits"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.sets.as_deref(), Some("letters digits"));
+        let r = parse_recipe(&strs(&["6", "words"])).unwrap().unwrap();
+        assert_eq!((r.words, r.length), (Some(6), None));
+        let r = parse_recipe(&strs(&["words"])).unwrap().unwrap();
+        assert_eq!(r.words, Some(u32::from(skel_core::generate::DEFAULT_WORDS)));
+        assert!(parse_recipe(&strs(&["32", "emoji"])).is_err());
+    }
+
+    #[test]
+    fn plain_arguments() {
+        let p = plain_args(&strs(&["url=https://x.test/a=b", "user="])).unwrap();
+        assert_eq!(p["url"], "https://x.test/a=b");
+        assert_eq!(p["user"], "");
+        assert!(plain_args(&strs(&["novalue"])).is_err());
+    }
+
+    #[test]
+    fn control_characters_are_escaped() {
+        assert_eq!(printable("github"), "github");
+        let s = printable("x\u{1b}]52;c;AAAA\u{7}y");
+        assert!(!s.chars().any(char::is_control), "{s}");
+        assert!(s.starts_with('x') && s.ends_with('y'));
+    }
+
+    #[test]
+    fn json_values() {
+        let j = json_value("p/q", b"a\"b\\c\n\x1b").unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&j).unwrap();
+        assert_eq!(v["value"], "a\"b\\c\n\u{1b}");
+        assert_eq!(v["path"], "p/q");
+        let j = json_value("p", "héllo ✓".as_bytes()).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&j).unwrap();
+        assert_eq!(v["value"], "héllo ✓");
+        assert!(json_value("p", &[0xff]).is_err());
+    }
 }

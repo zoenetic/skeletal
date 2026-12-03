@@ -2,11 +2,15 @@
 //! clears the clipboard after 30 s if it still holds our value.
 //!
 //! Uses `wl-copy` on Wayland and `xclip` on X11. The value goes to the
-//! tool on stdin, never on its command line.
+//! tool on stdin, never on its command line. The clearing helper gets a
+//! keyed hash with a fresh random key over a pipe, so nothing about the
+//! value shows in `ps` and the hash is no guessing oracle.
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+
+use zeroize::Zeroizing;
 
 use crate::exit;
 use crate::service::{Fail, Result};
@@ -30,7 +34,7 @@ fn copy_cmd() -> Command {
     }
 }
 
-fn paste() -> Option<Vec<u8>> {
+fn paste() -> Option<Zeroizing<Vec<u8>>> {
     let mut c = if wayland() {
         let mut c = Command::new("wl-paste");
         c.arg("--no-newline");
@@ -41,7 +45,12 @@ fn paste() -> Option<Vec<u8>> {
         c
     };
     let out = c.stderr(Stdio::null()).output().ok()?;
-    out.status.success().then_some(out.stdout)
+    let bytes = Zeroizing::new(out.stdout);
+    out.status.success().then_some(bytes)
+}
+
+fn mac(key: &[u8; 32], value: &[u8]) -> [u8; 32] {
+    *blake3::keyed_hash(key, value).as_bytes()
 }
 
 fn put(bytes: &[u8]) -> std::io::Result<()> {
@@ -69,28 +78,47 @@ pub fn copy(value: &[u8], path: &str) -> Result<()> {
             "install wl-clipboard, or print it with `skel get --reveal {path}`"
         ))
     })?;
-    // A detached helper clears it later, if it still holds our value.
-    let hash = skel_store::hex(&skel_store::hash(value));
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
-            .args(["__clear-clipboard", &hash])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+    // A detached helper clears it later, if it still holds our value. It
+    // learns a random key and the value's MAC under it on stdin.
+    let mut key = Zeroizing::new([0u8; 32]);
+    let helper = skel_core::crypto::fill_random(&mut key[..])
+        .ok()
+        .and_then(|()| {
+            let exe = std::env::current_exe().ok()?;
+            let mut child = Command::new(exe)
+                .arg("__clear-clipboard")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let mut msg = Zeroizing::new([0u8; 64]);
+            msg[..32].copy_from_slice(&key[..]);
+            msg[32..].copy_from_slice(&mac(&key, value));
+            child.stdin.take()?.write_all(&msg[..]).ok()
+        });
+    if helper.is_none() {
+        eprintln!("Copied {path}. Clear the clipboard yourself when done.");
+        return Ok(());
     }
     eprintln!("Copied {path}. The clipboard clears in 30 seconds.");
     Ok(())
 }
 
-/// The hidden `__clear-clipboard <hash>` helper.
-pub fn clear_later(hash: &str) -> u8 {
-    std::thread::sleep(CLEAR_AFTER);
-    if let Some(now) = paste()
-        && skel_store::hex(&skel_store::hash(&now)) == hash
-    {
-        let _ = put(b"");
+/// The hidden `__clear-clipboard` helper: reads key and MAC from stdin.
+pub fn clear_later() -> u8 {
+    let mut msg = Zeroizing::new([0u8; 64]);
+    if std::io::stdin().read_exact(&mut msg[..]).is_err() {
+        return exit::USAGE;
     }
-    let _ = std::io::stdin().read(&mut [0u8; 0]);
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(&msg[..32]);
+    std::thread::sleep(CLEAR_AFTER);
+    if let Some(now) = paste() {
+        let same: bool = subtle::ConstantTimeEq::ct_eq(&mac(&key, &now)[..], &msg[32..]).into();
+        if same {
+            let _ = put(b"");
+        }
+    }
     exit::OK
 }

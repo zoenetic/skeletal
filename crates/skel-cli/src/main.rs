@@ -122,7 +122,7 @@ enum Command {
         yes: bool,
     },
     #[command(name = "__clear-clipboard", hide = true)]
-    ClearClipboard { hash: String },
+    ClearClipboard,
     /// Rewrite Skeletal files in the canonical layout.
     Fmt {
         /// Don't write; exit 1 if any file would change.
@@ -159,7 +159,7 @@ fn main() -> ExitCode {
         Command::Check { files } => {
             return ExitCode::from(files::check(&files::defaults(files), cli.quiet));
         }
-        Command::ClearClipboard { hash } => return ExitCode::from(clipboard::clear_later(&hash)),
+        Command::ClearClipboard => return ExitCode::from(clipboard::clear_later()),
         Command::Init { vault } => commands::init(&vault, json),
         Command::Unlock => commands::unlock(),
         Command::Lock => commands::lock(),

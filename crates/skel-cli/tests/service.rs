@@ -15,11 +15,19 @@ struct Env {
 }
 
 impl Env {
+    /// A fresh 0700 folder with a random name: a predictable path in a
+    /// shared /tmp could be planted by another user.
     fn new() -> Env {
-        let root = std::env::temp_dir().join(format!("skel-cli-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("home")).unwrap();
-        std::fs::create_dir_all(root.join("run")).unwrap();
+        let mut r = [0u8; 16];
+        skel_core::crypto::fill_random(&mut r).unwrap();
+        let name: String = r.iter().map(|b| format!("{b:02x}")).collect();
+        let root = std::env::temp_dir().join(format!("skel-cli-{name}"));
+        let mut b = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(&root).unwrap();
+        b.recursive(true);
+        b.create(root.join("home")).unwrap();
+        b.create(root.join("run")).unwrap();
         Env { root }
     }
 
@@ -72,9 +80,13 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        // Stop the skeletald this test started.
-        if let Ok(pid) = std::fs::read_to_string(self.root.join("pid")) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
+        // Stop the skeletald this test started (or that skel started).
+        if let Some(pid) = std::fs::read_to_string(self.root.join("pid"))
+            .ok()
+            .and_then(|p| p.trim().parse::<i32>().ok())
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
@@ -133,6 +145,18 @@ fn end_to_end() {
         return;
     }
 
+    // No terminal: refused before anything is created.
+    let o = e.run(&["init"], b"correct horse\ncorrect horse\n");
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    let s = e.run(&["status", "--json"], b"");
+    let s: serde_json::Value = serde_json::from_slice(&s.stdout).unwrap();
+    assert_eq!(s["initialised"], false);
+    // Too short, then not matching.
+    let o = e.run_tty("init", "short\n");
+    assert!(text(&o).contains("at least 8"), "{}", text(&o));
+    let o = e.run_tty("init", "correct horse\ncorrect house\n");
+    assert!(text(&o).contains("don't match"), "{}", text(&o));
+
     let o = e.run_tty("init", "correct horse\ncorrect horse\n");
     assert!(text(&o).contains("Recovery words"), "{}", text(&o));
 
@@ -170,6 +194,47 @@ fn end_to_end() {
     // ls never shows values.
     let o = e.run(&["ls"], b"");
     assert!(text(&o).contains("personal/openai") && !text(&o).contains("sk-123"));
+
+    // --json to a pipe: escaped properly, never altered.
+    let o = e.run(&["set", "personal/q", "--stdin"], b"a\"b\\c\n");
+    assert!(o.status.success(), "{}", text(&o));
+    let o = e.run(&["get", "--json", "personal/q"], b"");
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["value"], "a\"b\\c");
+    assert_eq!(v["path"], "personal/q");
+
+    // --from-file, and a value that isn't text.
+    let f = e.root.join("value.bin");
+    std::fs::write(&f, [0xff, 0xfe, 1]).unwrap();
+    let o = e.run(
+        &["set", "personal/bin", "--from-file", f.to_str().unwrap()],
+        b"",
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(e.run(&["get", "personal/bin"], b"").stdout, [0xff, 0xfe, 1]);
+    let o = e.run(&["get", "--json", "personal/bin"], b"");
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+    assert!(o.stdout.is_empty());
+
+    // A NUL byte can't be stored.
+    let o = e.run(&["set", "personal/nul", "--stdin"], b"a\0b");
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o));
+
+    // Rotate, history, restore, rm.
+    let o = e.run(&["set", "personal/q", "--stdin"], b"second");
+    assert!(o.status.success(), "{}", text(&o));
+    let o = e.run(&["history", "personal/q"], b"");
+    assert!(
+        text(&o).contains("v2") && text(&o).contains("current"),
+        "{}",
+        text(&o)
+    );
+    let o = e.run(&["restore", "personal/q", "1"], b"");
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(e.run(&["get", "personal/q"], b"").stdout, b"a\"b\\c");
+    let o = e.run(&["rm", "-y", "personal/q"], b"");
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(e.run(&["get", "personal/q"], b"").status.code(), Some(5));
 
     let o = e.run(&["gen", "personal/db", "40", "letters", "digits"], b"");
     assert!(o.status.success(), "{}", text(&o));
