@@ -1,0 +1,8 @@
+agents format=1
+
+default mode="ask"
+
+repo "github.com/oz/skeletal" mode="auto" {
+    allow "dev/*"
+    allow-home "OPENAI_API_KEY" vault="vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c"
+}

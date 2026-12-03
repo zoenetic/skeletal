@@ -1,0 +1,14 @@
+skeletal format=1
+
+vault "dev" store="ref:refs/skeletal/vault"
+vault "prod" store="git:git@github.com:acme/secrets.git"
+
+env {
+    DATABASE_URL (ref)"dev/postgres#url"
+}
+
+want "OPENAI_API_KEY"
+
+agents {
+    deny "prod/*"
+}
