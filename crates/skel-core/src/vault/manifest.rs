@@ -55,6 +55,9 @@ impl Manifest {
             return Err(Malformed);
         }
         let vault_id = r.str().map_err(m)?.to_owned();
+        if !crate::format::is_vault_id(&vault_id) {
+            return Err(Malformed);
+        }
         let (log_head, snapshot, history, log) = (
             r.array().map_err(m)?,
             r.array().map_err(m)?,
@@ -120,6 +123,9 @@ impl Backup {
             log: r.bytes().map_err(m)?.to_vec(),
         };
         r.end().map_err(m)?;
+        if !crate::format::is_vault_id(&b.vault_id) {
+            return Err(Malformed);
+        }
         Ok(b)
     }
 }

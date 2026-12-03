@@ -165,11 +165,7 @@ impl Keyholder {
         }
         let home = self.cfg.home.clone();
         home.ensure().map_err(io)?;
-        #[cfg(not(test))]
         let made = SoftwareKey::create(password, self.cfg.argon2);
-        // Tests use cheap Argon2 settings that `create` rightly refuses.
-        #[cfg(test)]
-        let made = SoftwareKey::create_unchecked(password, self.cfg.argon2);
         let (key, secret) = made.map_err(|e| rpc(Code::Internal, e.to_string()))?;
         let recovery = Recovery::generate().map_err(|e| rpc(Code::Internal, e.to_string()))?;
         let me = Me {
