@@ -101,9 +101,6 @@ impl Vault {
         if sealed_keys.vault_id != id {
             return Err(tampered("the vault keys belong to another vault"));
         }
-        let keys = sealed_keys
-            .open(&me.device_id, xwing)
-            .map_err(|_| tampered("this device can't open the vault keys"))?;
         let log = Log::parse(&read("log")?)
             .map_err(|e| tampered(format!("the vault log is damaged: {e}")))?;
         if log.vault_id != id {
@@ -112,6 +109,9 @@ impl Vault {
         let state = log
             .verify()
             .map_err(|e| tampered(format!("the vault log doesn't check out: {e}")))?;
+        let keys = sealed_keys
+            .open(&me.device_id, xwing, &state.epochs)
+            .map_err(|_| tampered("this device can't open the vault keys"))?;
         match state.members.get(&Signer::Device(me.device_id.clone())) {
             Some(k) if *k == me.signing.verifying_key() => {}
             _ => return Err(tampered("this device isn't a member of the vault's log")),
@@ -135,7 +135,7 @@ impl Vault {
                 .ok_or_else(|| tampered("the pointer is signed by an unknown device"))?;
             p.verify(id, signer).map_err(|e| tampered(e.to_string()))?;
             HighWater::accept(hwm, &p.pointer).map_err(|e| tampered(e.to_string()))?;
-            if p.pointer.seq != state.seq {
+            if !p.pointer.matches_log(&state) {
                 return Err(tampered("the vault log and its pointer don't match"));
             }
         } else if hwm.is_some() {
@@ -437,6 +437,7 @@ impl Vault {
         let pointer = Pointer {
             vault_id: self.id.clone(),
             seq: state.seq,
+            log_head: state.head,
             epoch: self.keys.current_epoch(),
             parent: self.pointer.as_ref().map_or([0; 32], |p| p.pointer.hash()),
             manifest: mf,
