@@ -133,13 +133,8 @@ impl Vault {
                 .members
                 .get(&Signer::Device(p.pointer.device.clone()))
                 .ok_or_else(|| tampered("the pointer is signed by an unknown device"))?;
-            if p.pointer.vault_id != id {
-                return Err(tampered("the pointer belongs to another vault"));
-            }
-            HighWater::accept(hwm, p, signer).map_err(|e| tampered(e.to_string()))?;
-            if !pointer_ok(&p.pointer, &log, &state) {
-                return Err(tampered("the vault log and its pointer don't match"));
-            }
+            HighWater::accept(hwm, p, signer, id, &log, &state)
+                .map_err(|e| tampered(e.to_string()))?;
         } else if hwm.is_some() {
             return Err(tampered("the vault's pointer is missing"));
         }
@@ -447,11 +442,18 @@ impl Vault {
             device: me.device_id.clone(),
         };
         let signed = pointer.sign(&me.signing);
-        let hwm = HighWater::accept(self.hwm, &signed, &me.signing.verifying_key())
-            .map_err(|e| tampered(e.to_string()))?;
+        let hwm = HighWater::accept(
+            self.hwm,
+            &signed,
+            &me.signing.verifying_key(),
+            &self.id,
+            &log,
+            &state,
+        )
+        .map_err(|e| tampered(e.to_string()))?;
 
         // The log goes first: it's the record. If anything after it fails,
-        // `load` accepts a log ahead of its pointer (see `pointer_ok`), and
+        // `load` accepts a log ahead of its pointer (see `Pointer::within_log`), and
         // memory follows the log so the next write repeats the rest.
         let dir = home.state(&self.id);
         home.write(&dir.join("log"), &log_bytes).map_err(io)?;
@@ -732,22 +734,4 @@ pub fn new_vault_state(
     };
     v.commit(home, me, now, vec![], file, History::new())?;
     Ok(id)
-}
-
-/// The pointer names this log, or a point in it: the log may be ahead of
-/// its pointer when a write stopped after the log landed. Every entry is
-/// signed, so a longer log is fine; a shorter one never is.
-fn pointer_ok(p: &Pointer, log: &Log, state: &LogState) -> bool {
-    if p.matches_log(state) {
-        return true;
-    }
-    let Ok(at) = usize::try_from(p.seq) else {
-        return false;
-    };
-    p.seq < state.seq
-        && p.epoch <= state.epoch
-        && log
-            .entries
-            .get(at)
-            .is_some_and(|e| e.entry.seq == p.seq && e.entry.hash(&log.vault_id) == p.log_head)
 }
