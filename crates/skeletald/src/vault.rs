@@ -125,10 +125,7 @@ impl Vault {
             None => None,
             Some(b) => Some(SignedPointer::parse(&b).map_err(|e| tampered(e.to_string()))?),
         };
-        let hwm = home
-            .read(&dir.join("hwm"))
-            .map_err(io)?
-            .and_then(|b| HighWater::parse(&b));
+        let hwm = read_hwm(home, &dir)?;
         if let Some(p) = &pointer {
             let signer = state
                 .members
@@ -660,6 +657,17 @@ fn edit_err(e: EditError) -> RpcError {
 }
 
 /// Finds the `*.skel.kdl` file in the home folder whose id is `id`.
+/// The high-water mark. Only a missing file means no mark: one that
+/// doesn't parse would otherwise switch the rollback check off.
+fn read_hwm(home: &Home, dir: &std::path::Path) -> Result<Option<HighWater>, RpcError> {
+    match home.read(&dir.join("hwm")).map_err(io)? {
+        None => Ok(None),
+        Some(b) => HighWater::parse(&b)
+            .map(Some)
+            .ok_or_else(|| tampered("the vault's high-water mark is damaged")),
+    }
+}
+
 /// The pointer of a commit that may not have finished writing.
 const PENDING: &str = "pending";
 
@@ -712,10 +720,7 @@ fn finish_pending(
     let (_, path, _, _) = find_file(home, id)?;
     home.write(&dir.join("history"), &history).map_err(io)?;
     home.write(&path, &snapshot).map_err(io)?;
-    let hwm = home
-        .read(&dir.join("hwm"))
-        .map_err(io)?
-        .and_then(|b| HighWater::parse(&b));
+    let hwm = read_hwm(home, &dir)?;
     let hwm = HighWater::accept(hwm, &sp, &me.signing.verifying_key(), id, log, state)
         .map_err(|e| tampered(e.to_string()))?;
     home.write(&dir.join("pointer"), &bytes).map_err(io)?;
