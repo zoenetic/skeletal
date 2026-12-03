@@ -5,13 +5,21 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod clipboard;
+mod commands;
 mod files;
+mod service;
 
 /// Exit codes (SPEC-004 section 5).
 pub(crate) mod exit {
     pub const OK: u8 = 0;
     pub const CHECK_FAILED: u8 = 1;
     pub const USAGE: u8 = 2;
+    pub const LOCKED: u8 = 3;
+    pub const REFUSED: u8 = 4;
+    pub const NOT_FOUND: u8 = 5;
+    pub const CONFLICT: u8 = 6;
+    pub const SERVICE: u8 = 10;
 }
 
 #[derive(Parser, Debug)]
@@ -24,12 +32,97 @@ struct Cli {
     /// Less text on stderr.
     #[arg(short, long, global = true)]
     quiet: bool,
+    /// Machine-readable output. Never holds values, except `get --json`.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// First run: device key, recovery words and your first vault.
+    Init {
+        /// Name of the first vault.
+        #[arg(long, default_value = "personal")]
+        vault: String,
+    },
+    /// Unlock with your password.
+    Unlock,
+    /// Lock now: keys leave memory.
+    Lock,
+    /// Lock state, device and vaults. Never values.
+    Status,
+    /// List items: names, types and plain fields. Never values.
+    Ls {
+        /// `vault` or `vault/prefix`.
+        filter: Option<String>,
+    },
+    /// Get a value. At a terminal it's copied; `--reveal` prints it.
+    Get {
+        /// `vault/item` or `vault/item#field`.
+        path: String,
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Create or update an item. Secret values come from a hidden prompt,
+    /// --stdin or --from-file, never the command line.
+    Set {
+        /// `vault/item`.
+        path: String,
+        /// Plain fields as field=value (e.g. url=https://…, username=oz).
+        fields: Vec<String>,
+        #[arg(long = "type", value_name = "TYPE")]
+        item_type: Option<String>,
+        /// Export it as this variable for `skel run`.
+        #[arg(long)]
+        env: Option<String>,
+        /// Which field gets the secret value (default: the type's main one).
+        #[arg(long)]
+        field: Option<String>,
+        #[arg(long, conflicts_with = "from_file")]
+        stdin: bool,
+        #[arg(long, value_name = "FILE")]
+        from_file: Option<PathBuf>,
+        /// Only change plain fields; don't ask for a value.
+        #[arg(long)]
+        no_value: bool,
+    },
+    /// Seal a new generated value: e.g. `32 symbols`, `6 words`.
+    Gen {
+        path: String,
+        recipe: Vec<String>,
+        #[arg(long = "type", value_name = "TYPE")]
+        item_type: Option<String>,
+    },
+    /// A new value: generated if the field has a recipe, else asked for.
+    Rotate { path: String },
+    /// Old versions with date and device.
+    History { path: String },
+    /// Bring back an old version as a new one, or a whole daily backup.
+    Restore {
+        path: Option<String>,
+        version: Option<u32>,
+        /// A backup day (YYYY-MM-DD); then `path` is the vault.
+        #[arg(long, value_name = "DATE")]
+        backup: Option<String>,
+    },
+    /// List daily backups.
+    Backups { vault: Option<String> },
+    /// Delete an item (its values stay in history).
+    Rm {
+        path: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Delete an item's old versions everywhere, backups too.
+    Purge {
+        path: String,
+        #[arg(short, long)]
+        yes: bool,
+    },
+    #[command(name = "__clear-clipboard", hide = true)]
+    ClearClipboard,
     /// Rewrite Skeletal files in the canonical layout.
     Fmt {
         /// Don't write; exit 1 if any file would change.
@@ -58,9 +151,61 @@ fn main() -> ExitCode {
             return ExitCode::from(code);
         }
     };
-    let code = match cli.command {
-        Command::Fmt { check, files } => files::fmt(&files::defaults(files), check, cli.quiet),
-        Command::Check { files } => files::check(&files::defaults(files), cli.quiet),
+    let json = cli.json;
+    let r = match cli.command {
+        Command::Fmt { check, files } => {
+            return ExitCode::from(files::fmt(&files::defaults(files), check, cli.quiet));
+        }
+        Command::Check { files } => {
+            return ExitCode::from(files::check(&files::defaults(files), cli.quiet));
+        }
+        Command::ClearClipboard => return ExitCode::from(clipboard::clear_later()),
+        Command::Init { vault } => commands::init(&vault, json),
+        Command::Unlock => commands::unlock(),
+        Command::Lock => commands::lock(),
+        Command::Status => commands::status(json),
+        Command::Ls { filter } => commands::ls(filter.as_deref(), json),
+        Command::Get { path, reveal } => commands::get(&path, reveal, json),
+        Command::Set {
+            path,
+            fields,
+            item_type,
+            env,
+            field,
+            stdin,
+            from_file,
+            no_value,
+        } => commands::set(
+            &path,
+            item_type,
+            env,
+            field,
+            &fields,
+            stdin,
+            from_file.as_deref(),
+            no_value,
+        ),
+        Command::Gen {
+            path,
+            recipe,
+            item_type,
+        } => commands::generate(&path, &recipe, item_type),
+        Command::Rotate { path } => commands::rotate(&path),
+        Command::History { path } => commands::history(&path, json),
+        Command::Restore {
+            path,
+            version,
+            backup,
+        } => commands::restore(path.as_deref(), version, backup.as_deref()),
+        Command::Backups { vault } => commands::backups(vault.as_deref()),
+        Command::Rm { path, yes } => commands::rm(&path, yes),
+        Command::Purge { path, yes } => commands::purge(&path, yes),
     };
-    ExitCode::from(code)
+    match r {
+        Ok(()) => ExitCode::from(exit::OK),
+        Err(f) => {
+            f.print(json);
+            ExitCode::from(f.code)
+        }
+    }
 }
