@@ -5,7 +5,9 @@ exactly the kind of agent that writes it, so these rules apply to every change
 (security review I6 and I9).
 
 - `main` is protected. Every change is a pull request with Oz's review.
-- CI holds no secrets and runs with a read-only token.
+- CI holds no secrets and runs with a read-only token. The one exception is
+  the Claude review (`review.yml`), which holds only its Claude token, can
+  comment on PRs, and never builds or runs PR code.
 - Every new dependency is listed in the PR description with why it is needed.
   `cargo-deny` runs on every PR; `cargo-vet` follows once the crypto crates land.
 - PRs that touch crypto in `skel-core`, anything in `skel-chip`, policy, or
