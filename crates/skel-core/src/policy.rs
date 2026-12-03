@@ -92,12 +92,20 @@ pub fn is_agent(p: &Proc) -> bool {
         (i < 2 || args.get(i.wrapping_sub(1)).is_some_and(|prev| prev == "-m"))
             && AGENT_NAMES.contains(&base(a))
     };
+    // Paths count only up to the script: `argv[0]`, interpreter flags, and
+    // the first plain argument after them. A later argument is data, so
+    // `skel get aider-chat/key` isn't an agent.
+    let script = args
+        .iter()
+        .skip(1)
+        .position(|a| !a.starts_with('-'))
+        .map_or(args.len(), |i| i + 2);
     p.agent_env
         || AGENT_NAMES.contains(&base(&p.exe))
         || args
             .iter()
             .enumerate()
-            .any(|(i, a)| named(i, a) || AGENT_PATHS.iter().any(|m| a.contains(m)))
+            .any(|(i, a)| named(i, a) || (i < script && AGENT_PATHS.iter().any(|m| a.contains(m))))
 }
 
 /// `caller` is the connecting process, `ancestors` its parents up to init.
@@ -225,5 +233,13 @@ mod tests {
         // A file argument named like an agent is still just a file.
         let cat = p("/usr/bin/cat", &["cat", "-n", "claude.md"]);
         assert_eq!(classify(&skel, &[cat], SKEL, false), Class::Terminal);
+        // Item paths that look like agent packages are data, not a script.
+        for args in [
+            &["skel", "get", "aider-chat/key"][..],
+            &["skel", "set", "work/opencode-ai", "--from-file", "x"],
+        ] {
+            let me = p(SKEL, args);
+            assert_eq!(classify(&me, &[], SKEL, false), Class::Terminal, "{args:?}");
+        }
     }
 }

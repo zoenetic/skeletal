@@ -147,7 +147,8 @@ mod tests {
         assert_eq!(w.len(), 7776);
         assert_eq!((w[0], w[7775]), ("abacus", "zoom"));
         assert_eq!(w.iter().map(|x| x.len()).max(), Some(MAX_WORD));
-        // Pins every word (SHA-256 of the file is in words/README.md).
+        // Pins every word by the file's BLAKE3 hash (words/README.md has it,
+        // and the SHA-256 too).
         assert_eq!(
             blake3::hash(include_bytes!("words/eff-large.txt"))
                 .to_hex()
