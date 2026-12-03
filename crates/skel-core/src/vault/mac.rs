@@ -64,6 +64,11 @@ pub fn item_bytes(item: &Item) -> Vec<u8> {
 }
 
 /// The MAC of `item` in the vault `vault_id`, under that vault's key.
+///
+/// Always the current epoch's key: `Body::Meta` records no epoch, so a
+/// key rotation must re-MAC every item (a `Meta` entry each) in the same
+/// step. Nothing in M1 rotates the vault key; multi-device work that adds
+/// rotation must keep this rule, or bind the epoch here and in `Meta`.
 pub fn item_mac(vault_key: &Key, vault_id: &str, item: &Item) -> [u8; 32] {
     let k = vault_key.derive(CTX, vault_id.as_bytes());
     *blake3::keyed_hash(k.as_bytes(), &item_bytes(item)).as_bytes()

@@ -5,6 +5,9 @@
   `2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda`, the
   well-known hash of the upstream file. Taken from the `bip39` crate 3.0.0
   (CC0-1.0).
+  Its BLAKE3 hash,
+  `43afe08c75f902534cfd2a694bef11db381f4804cd3ef76cd05a8ad0d7199122`, is
+  pinned by a test in `recovery.rs`.
 - `eff-large.txt`: the EFF large wordlist (7,776 words), used for generated
   passphrases (`words=N`, SPEC-001 4.3). By the Electronic Frontier
   Foundation, CC BY 3.0 US

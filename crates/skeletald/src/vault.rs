@@ -133,8 +133,10 @@ impl Vault {
                 .members
                 .get(&Signer::Device(p.pointer.device.clone()))
                 .ok_or_else(|| tampered("the pointer is signed by an unknown device"))?;
-            p.verify(id, signer).map_err(|e| tampered(e.to_string()))?;
-            HighWater::accept(hwm, &p.pointer).map_err(|e| tampered(e.to_string()))?;
+            if p.pointer.vault_id != id {
+                return Err(tampered("the pointer belongs to another vault"));
+            }
+            HighWater::accept(hwm, p, signer).map_err(|e| tampered(e.to_string()))?;
             if !p.pointer.matches_log(&state) {
                 return Err(tampered("the vault log and its pointer don't match"));
             }
@@ -444,8 +446,9 @@ impl Vault {
             format: state.format,
             device: me.device_id.clone(),
         };
-        let hwm = HighWater::accept(self.hwm, &pointer).map_err(|e| tampered(e.to_string()))?;
         let signed = pointer.sign(&me.signing);
+        let hwm = HighWater::accept(self.hwm, &signed, &me.signing.verifying_key())
+            .map_err(|e| tampered(e.to_string()))?;
 
         let dir = home.state(&self.id);
         home.write(&dir.join("log"), &log_bytes).map_err(io)?;

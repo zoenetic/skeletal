@@ -1101,6 +1101,7 @@ name = "skel-store"
 version = "0.0.1"
 dependencies = [
  "blake3",
+ "libc",
 ]
 
 [[package]]

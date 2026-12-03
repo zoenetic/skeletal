@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use crate::{
     Backend, Candidate, Caps, Hash, MAX_OBJECT, StoreError, from_hex, hash, hex, safe_device,
@@ -30,6 +31,12 @@ impl FolderStore {
         let root = root.into();
         make_dir(&root.join("objects").join("b3"))?;
         make_dir(&root.join("pointers"))?;
+        sweep_temps(&root.join("pointers"));
+        if let Ok(rd) = fs::read_dir(root.join("objects").join("b3")) {
+            for d in rd.flatten() {
+                sweep_temps(&d.path());
+            }
+        }
         Ok(FolderStore { root })
     }
 
@@ -52,21 +59,50 @@ pub fn make_dir(p: &Path) -> std::io::Result<()> {
     b.create(p)
 }
 
+/// Removes temporary files a crashed writer left behind (they can hold old
+/// sealed bytes, so "purge means gone" needs them gone too). Only files
+/// over an hour old, so a live writer in another process isn't disturbed.
+pub fn sweep_temps(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let cutoff = SystemTime::now()
+        .checked_sub(Duration::from_secs(3600))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    for f in rd.flatten() {
+        let stale = f
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t < cutoff);
+        if stale && f.file_name().to_string_lossy().starts_with(".tmp-") {
+            let _ = fs::remove_file(f.path());
+        }
+    }
+}
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Writes `bytes` to `path` atomically, mode 0600.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
         .ok_or_else(|| std::io::Error::from(ErrorKind::InvalidInput))?;
     make_dir(dir)?;
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".tmp-{}-{n}", std::process::id()));
     let mut o = fs::OpenOptions::new();
     o.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    // A stale temp from an earlier process with the same pid just means
+    // trying the next name.
+    let mut attempt = 0;
+    let (tmp, mut f) = loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".tmp-{}-{n}", std::process::id()));
+        match o.open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && attempt < 100 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    };
     let result = (|| {
-        let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
@@ -80,12 +116,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// Reads at most `limit` bytes; anything bigger is refused, not truncated.
+/// The store is untrusted: a symlink is not followed, and a FIFO or device
+/// is refused without blocking.
 pub fn read_limited(path: &Path, limit: usize) -> Result<Option<Vec<u8>>, StoreError> {
-    let f = match fs::File::open(path) {
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let f = match o.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
+    if !f.metadata()?.is_file() {
+        return Err(StoreError::Io(std::io::Error::new(
+            ErrorKind::InvalidData,
+            "not a regular file",
+        )));
+    }
     let mut out = Vec::new();
     f.take(limit as u64 + 1).read_to_end(&mut out)?;
     if out.len() > limit {
@@ -186,7 +234,7 @@ impl Backend for FolderStore {
             let Some((device, seq)) = name.rsplit_once('-') else {
                 continue;
             };
-            let (Ok(seq), true) = (seq.parse::<u64>(), safe_device(device)) else {
+            let Some(seq) = canonical_seq(seq).filter(|_| safe_device(device)) else {
                 continue;
             };
             // A candidate the store can't hand back intact is skipped; the
@@ -204,13 +252,16 @@ impl Backend for FolderStore {
     }
 
     fn prune_candidates(&self, seq: u64) -> Result<(), StoreError> {
-        for c in self.candidates()? {
-            if c.seq <= seq {
-                match fs::remove_file(
-                    self.root
-                        .join("pointers")
-                        .join(format!("{}-{}", c.device, c.seq)),
-                ) {
+        // Deletes by the real file name, so what `candidates` read is
+        // exactly what goes.
+        for f in fs::read_dir(self.root.join("pointers"))? {
+            let f = f?;
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Some((device, s)) = name.rsplit_once('-') else {
+                continue;
+            };
+            if safe_device(device) && canonical_seq(s).is_some_and(|s| s <= seq) {
+                match fs::remove_file(f.path()) {
                     Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
                     _ => {}
                 }
@@ -218,6 +269,12 @@ impl Backend for FolderStore {
         }
         Ok(())
     }
+}
+
+/// Only the form `put_candidate` writes: no sign, no leading zeros. So no
+/// two files can claim the same (device, seq).
+fn canonical_seq(s: &str) -> Option<u64> {
+    s.parse::<u64>().ok().filter(|n| n.to_string() == s)
 }
 
 #[cfg(test)]
@@ -300,6 +357,9 @@ pub(crate) mod tests {
         };
         assert!(s.put_candidate(&bad).is_err());
         fs::write(t.0.join("pointers").join("junk"), b"x").unwrap();
+        // Non-canonical numbers would alias dev_a-1.
+        fs::write(t.0.join("pointers").join("dev_a-01"), b"x").unwrap();
+        fs::write(t.0.join("pointers").join("dev_a-+1"), b"x").unwrap();
         let got: Vec<_> = s
             .candidates()
             .unwrap()
@@ -316,5 +376,58 @@ pub(crate) mod tests {
         );
         s.prune_candidates(1).unwrap();
         assert_eq!(s.candidates().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn read_limited_refuses_big_and_odd_files() {
+        let t = TempDir::new("rl");
+        make_dir(&t.0).unwrap();
+        let big = t.0.join("big");
+        fs::write(&big, [0u8; 11]).unwrap();
+        assert!(matches!(read_limited(&big, 10), Err(StoreError::TooLarge)));
+        assert_eq!(read_limited(&big, 11).unwrap().unwrap().len(), 11);
+        assert_eq!(read_limited(&t.0.join("none"), 10).unwrap(), None);
+        // A folder where a file should be is refused.
+        assert!(read_limited(&t.0, 10).is_err());
+        #[cfg(unix)]
+        {
+            // A symlink is not followed, even to a readable file.
+            let link = t.0.join("link");
+            std::os::unix::fs::symlink(&big, &link).unwrap();
+            assert!(read_limited(&link, 100).is_err());
+            // A FIFO is refused at once instead of hanging the reader.
+            let fifo = t.0.join("fifo");
+            let ok = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                assert!(read_limited(&fifo, 100).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn write_atomic_survives_stale_temps_and_cleans_up() {
+        let t = TempDir::new("wa");
+        make_dir(&t.0).unwrap();
+        // Plant temps under the next names this process would try.
+        let next = COUNTER.load(Ordering::Relaxed);
+        for n in next..next + 5 {
+            fs::write(t.0.join(format!(".tmp-{}-{n}", std::process::id())), b"old").unwrap();
+        }
+        write_atomic(&t.0.join("f"), b"new").unwrap();
+        assert_eq!(fs::read(t.0.join("f")).unwrap(), b"new");
+        // A write that can't finish leaves no temp behind.
+        fs::create_dir(t.0.join("dir")).unwrap();
+        fs::write(t.0.join("dir").join("x"), b"x").unwrap();
+        assert!(write_atomic(&t.0.join("dir"), b"y").is_err());
+        let temps = fs::read_dir(&t.0)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().starts_with(".tmp-"))
+            .count();
+        // Only the planted ones (a parallel test may have used some names).
+        assert!(temps <= 5, "{temps}");
     }
 }

@@ -118,13 +118,23 @@ impl Backups {
         Ok(!self.list(vault)?.contains(&today))
     }
 
-    /// Writes (or replaces) the backup for `day`, then keeps the newest 30.
+    /// Writes (or replaces) the backup for `day`, then keeps the newest 30
+    /// plus `day` itself. Never pruning the day just written means a clock
+    /// that runs behind can't make every new backup vanish at once.
     pub fn write(&self, vault: &str, day: Day, sealed: &[u8]) -> Result<(), StoreError> {
         if sealed.len() > MAX_BACKUP {
             return Err(StoreError::TooLarge);
         }
         write_atomic(&self.dir(vault)?.join(day.to_string()), sealed)?;
-        self.prune(vault, KEEP)
+        let others: Vec<Day> = self
+            .list(vault)?
+            .into_iter()
+            .filter(|d| *d != day)
+            .collect();
+        for d in &others[..others.len().saturating_sub(KEEP - 1)] {
+            self.remove(vault, *d)?;
+        }
+        Ok(())
     }
 
     pub fn read(&self, vault: &str, day: Day) -> Result<Option<Vec<u8>>, StoreError> {
@@ -196,5 +206,35 @@ mod tests {
         assert!(!b.due(V, last).unwrap());
         assert_eq!(b.read(V, last).unwrap().unwrap(), [34]);
         assert_eq!(b.read(V, Day::from_unix(start)).unwrap(), None);
+    }
+
+    #[test]
+    fn clock_behind_keeps_the_new_backup() {
+        let t = TempDir::new("bk-clock");
+        let b = Backups::open(&t.0).unwrap();
+        let start = 1_795_824_000;
+        for i in 0..KEEP as i64 {
+            b.write(V, Day::from_unix(start + i * 86_400), &[1])
+                .unwrap();
+        }
+        // The clock jumps back a year: the new backup is the oldest.
+        let past = Day::from_unix(start - 365 * 86_400);
+        b.write(V, past, &[2]).unwrap();
+        assert!(!b.due(V, past).unwrap());
+        assert_eq!(b.read(V, past).unwrap().unwrap(), [2]);
+        assert_eq!(b.list(V).unwrap().len(), KEEP);
+    }
+
+    #[test]
+    fn oversize_and_odd_files() {
+        let t = TempDir::new("bk-odd");
+        let b = Backups::open(&t.0).unwrap();
+        let day = Day::from_unix(1_795_824_000);
+        let big = vec![0u8; MAX_BACKUP + 1];
+        assert!(matches!(b.write(V, day, &big), Err(StoreError::TooLarge)));
+        assert_eq!(b.list(V).unwrap(), []);
+        // A folder named like a day can't be read as a backup.
+        fs::create_dir_all(t.0.join(V).join(day.to_string())).unwrap();
+        assert!(b.read(V, day).is_err());
     }
 }
