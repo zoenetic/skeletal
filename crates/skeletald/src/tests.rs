@@ -599,23 +599,44 @@ fn approvals_are_tied_to_the_folder() {
 }
 
 #[test]
-fn a_write_cut_short_after_the_log_still_opens() {
+fn a_write_cut_short_after_the_log_finishes_on_the_next_start() {
     let home = TempHome::new();
     let kh = keyholder(&home);
     let mut c = connect(&kh, Class::Terminal);
     let id = init(&mut c);
     put(&mut c, "personal/a", None, None, &[("value", "1")]).unwrap();
     let state = home.0.join("state").join(&id);
-    let old_ptr = std::fs::read(state.join("pointer")).unwrap();
-    let old_hwm = std::fs::read(state.join("hwm")).unwrap();
+    let file = home.0.join("personal.skel.kdl");
+    let saved = |n: &str| std::fs::read(state.join(n)).unwrap();
+    let (old_ptr, old_hwm, old_hist) = (saved("pointer"), saved("hwm"), saved("history"));
+    let old_file = std::fs::read(&file).unwrap();
     put(&mut c, "personal/a", None, None, &[("value", "2")]).unwrap();
+    let new_ptr = saved("pointer");
+    assert!(!state.join("pending").exists());
     c.call::<Lock>(&Empty {}, &[]).unwrap();
-    // As if the process died after writing the log, before the pointer.
-    std::fs::write(state.join("pointer"), old_ptr).unwrap();
-    std::fs::write(state.join("hwm"), old_hwm).unwrap();
+    // As if the process died right after writing the log: `pending` is
+    // there and nothing after the log is.
+    std::fs::write(state.join("pending"), &new_ptr).unwrap();
+    std::fs::write(state.join("pointer"), &old_ptr).unwrap();
+    std::fs::write(state.join("hwm"), &old_hwm).unwrap();
+    std::fs::write(state.join("history"), &old_hist).unwrap();
+    std::fs::write(&file, &old_file).unwrap();
     unlock(&mut c, b"correct horse").unwrap();
+    // Finished: the value is there, nothing looks edited outside
+    // Skeletal, and the files match the log again.
     assert_eq!(get(&mut c, "personal/a").unwrap(), "2");
-    // The next write puts a matching pointer back.
+    let (items, _) = c.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
+    assert!(items.iter().all(|i| !i.flagged), "{items:?}");
+    assert_eq!(saved("pointer"), new_ptr);
+    assert!(!state.join("pending").exists());
+    assert_ne!(std::fs::read(&file).unwrap(), old_file);
+
+    // A pending pointer whose log never landed is dropped.
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    std::fs::write(state.join("pending"), &old_ptr).unwrap();
+    unlock(&mut c, b"correct horse").unwrap();
+    assert!(!state.join("pending").exists());
+    assert_eq!(get(&mut c, "personal/a").unwrap(), "2");
     put(&mut c, "personal/a", None, None, &[("value", "3")]).unwrap();
     c.call::<Lock>(&Empty {}, &[]).unwrap();
     unlock(&mut c, b"correct horse").unwrap();
@@ -740,17 +761,38 @@ fn garbage_collection_keeps_live_candidates() {
         },
     )
     .unwrap();
-    c.call::<ItemPurge>(
-        &PathParams {
-            path: "personal/a".into(),
-        },
-        &[],
-    )
-    .unwrap();
+    let purge = |c: &mut Client| {
+        c.call::<ItemPurge>(
+            &PathParams {
+                path: "personal/a".into(),
+            },
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    let r = purge(&mut c);
     let after: Vec<_> = skel_store::Backend::list(&store).unwrap();
-    // Their manifest and the three objects it names survive, next to ours.
+    // Their manifest and the three objects it names survive, next to ours,
+    // and the purge says it isn't finished.
     assert!(after.contains(&theirs.pointer.manifest));
     assert_eq!(after.len(), 8, "{after:?}");
+    assert_eq!(r.store_left, 4);
+    assert_eq!(r.store_error, None);
+
+    // A damaged candidate stops the clean-up; the purge still lands and
+    // says so instead of failing.
+    skel_store::Backend::put_candidate(
+        &store,
+        &skel_store::Candidate {
+            device: "dev_cccccccccccccccccccccccccc".into(),
+            seq: 2_000_000,
+            bytes: b"junk".to_vec(),
+        },
+    )
+    .unwrap();
+    let r = purge(&mut c);
+    assert!(r.store_error.is_some());
 }
 
 #[test]

@@ -116,6 +116,7 @@ impl Vault {
             Some(k) if *k == me.signing.verifying_key() => {}
             _ => return Err(tampered("this device isn't a member of the vault's log")),
         }
+        finish_pending(home, id, me, &keys, &log, &state)?;
         let history = object::open(&keys, Kind::History, &read("history")?)
             .ok()
             .and_then(|b| History::parse(&b).ok())
@@ -452,12 +453,15 @@ impl Vault {
         )
         .map_err(|e| tampered(e.to_string()))?;
 
-        // The log goes first: it's the record. If anything after it fails,
-        // `load` accepts a log ahead of its pointer (see `Pointer::within_log`), and
-        // memory follows the log so the next write repeats the rest.
+        // The new pointer goes down as `pending` first, then the log, which
+        // is the record. If anything after the log fails, memory follows
+        // the log, and `load` finishes the rest from `pending` and the
+        // store (everything it needs was put there above), so the change
+        // is never half there after a restart.
         let dir = home.state(&self.id);
-        home.write(&dir.join("log"), &log_bytes).map_err(io)?;
         let pointer_bytes = signed.to_bytes();
+        home.write(&dir.join(PENDING), &pointer_bytes).map_err(io)?;
+        home.write(&dir.join("log"), &log_bytes).map_err(io)?;
         let seq = signed.pointer.seq;
         self.log = log;
         self.state = state;
@@ -481,9 +485,18 @@ impl Vault {
                 .map_err(std::io::Error::other)?;
             store
                 .prune_candidates(seq.saturating_sub(1))
-                .map_err(std::io::Error::other)
+                .map_err(std::io::Error::other)?;
+            std::fs::remove_file(dir.join(PENDING))
         })();
-        rest.map_err(io)?;
+        // The change is in the log, so it has happened: say so rather than
+        // fail it (a retry would write it twice). `pending` stays, and the
+        // next start finishes the job.
+        if let Err(e) = rest {
+            eprintln!(
+                "skeletald: {} changed, but saving it fully failed ({e}); it will finish on the next start",
+                self.id
+            );
+        }
         // The change has landed; a failed backup mustn't report it as failed
         // (a retry would write a second version).
         if let Err(e) = self.backup_today(home, now) {
@@ -561,17 +574,18 @@ impl Vault {
     /// the current pointer plus every candidate still in the store (another
     /// device's unmerged state among them). If a candidate's manifest can't
     /// be read, nothing is deleted: better a purge that waits than lost data.
-    pub fn collect_garbage(&self, home: &Home) -> Result<u32, RpcError> {
-        let Some(p) = &self.pointer else { return Ok(0) };
+    /// Deletes store objects that no live pointer names. Objects named
+    /// only by another candidate (another device's state not merged yet,
+    /// or a stale one) are kept, since deleting them would lose that
+    /// device's data; the second number counts them, so a purge can say
+    /// it isn't finished. A damaged candidate stops the clean-up: nothing
+    /// is deleted that it might name.
+    pub fn collect_garbage(&self, home: &Home) -> Result<(u32, u32), RpcError> {
+        let Some(p) = &self.pointer else {
+            return Ok((0, 0));
+        };
         let store = FolderStore::open(home.store(&self.id)).map_err(io)?;
-        let mut manifests = vec![p.pointer.manifest];
-        for c in store.candidates().map_err(io)? {
-            let sp = SignedPointer::parse(&c.bytes)
-                .map_err(|_| tampered("a pointer in the store is damaged"))?;
-            manifests.push(sp.pointer.manifest);
-        }
-        let mut keep: BTreeSet<[u8; 32]> = BTreeSet::new();
-        for m in manifests {
+        let objects = |m: [u8; 32]| -> Result<Vec<[u8; 32]>, RpcError> {
             let mf_bytes = store
                 .get(&m)
                 .map_err(io)?
@@ -580,17 +594,27 @@ impl Vault {
                 .ok()
                 .and_then(|b| Manifest::parse(&b).ok())
                 .ok_or_else(|| tampered("a live manifest can't be read"))?;
-            keep.extend([m, mf.snapshot, mf.history, mf.log]);
-            keep.extend(mf.files.iter().copied());
+            let mut v = vec![m, mf.snapshot, mf.history, mf.log];
+            v.extend(mf.files.iter().copied());
+            Ok(v)
+        };
+        let mine: BTreeSet<[u8; 32]> = objects(p.pointer.manifest)?.into_iter().collect();
+        let mut keep = mine.clone();
+        for c in store.candidates().map_err(io)? {
+            let sp = SignedPointer::parse(&c.bytes)
+                .map_err(|_| tampered("a pointer in the store is damaged"))?;
+            keep.extend(objects(sp.pointer.manifest)?);
         }
-        let mut n = 0;
+        let (mut deleted, mut held) = (0, 0);
         for h in store.list().map_err(io)? {
             if !keep.contains(&h) {
                 store.delete(&h).map_err(io)?;
-                n += 1;
+                deleted += 1;
+            } else if !mine.contains(&h) {
+                held += 1;
             }
         }
-        Ok(n)
+        Ok((deleted, held))
     }
 
     pub fn backup_bytes(&self, now: i64) -> Result<Vec<u8>, RpcError> {
@@ -636,6 +660,81 @@ fn edit_err(e: EditError) -> RpcError {
 }
 
 /// Finds the `*.skel.kdl` file in the home folder whose id is `id`.
+/// The pointer of a commit that may not have finished writing.
+const PENDING: &str = "pending";
+
+/// Finishes a commit that stopped after its log landed: the vault file,
+/// history, pointer, mark and candidate are rebuilt from the store, which
+/// got everything before the log was written. A pending pointer whose log
+/// never landed is dropped: that change was reported as failed.
+fn finish_pending(
+    home: &Home,
+    id: &str,
+    me: &Me,
+    keys: &VaultKeys,
+    log: &Log,
+    state: &LogState,
+) -> Result<(), RpcError> {
+    let dir = home.state(id);
+    let Some(bytes) = home.read(&dir.join(PENDING)).map_err(io)? else {
+        return Ok(());
+    };
+    let sp = match SignedPointer::parse(&bytes) {
+        Ok(sp)
+            if sp.verify(id, &me.signing.verifying_key()).is_ok()
+                && sp.pointer.matches_log(state) =>
+        {
+            sp
+        }
+        _ => {
+            std::fs::remove_file(dir.join(PENDING)).map_err(io)?;
+            return Ok(());
+        }
+    };
+    let store = FolderStore::open(home.store(id)).map_err(io)?;
+    let get = |h: &[u8; 32], what: &str| -> Result<Vec<u8>, RpcError> {
+        store
+            .get(h)
+            .map_err(io)?
+            .ok_or_else(|| tampered(format!("an unfinished change is missing its {what}")))
+    };
+    let manifest = object::open(
+        keys,
+        Kind::Manifest,
+        &get(&sp.pointer.manifest, "manifest")?,
+    )
+    .ok()
+    .and_then(|b| Manifest::parse(&b).ok())
+    .ok_or_else(|| tampered("an unfinished change has a damaged manifest"))?;
+    let snapshot = object::open(keys, Kind::Snapshot, &get(&manifest.snapshot, "snapshot")?)
+        .map_err(|_| tampered("an unfinished change has a damaged snapshot"))?;
+    let history = get(&manifest.history, "history")?;
+    let (_, path, _, _) = find_file(home, id)?;
+    home.write(&dir.join("history"), &history).map_err(io)?;
+    home.write(&path, &snapshot).map_err(io)?;
+    let hwm = home
+        .read(&dir.join("hwm"))
+        .map_err(io)?
+        .and_then(|b| HighWater::parse(&b));
+    let hwm = HighWater::accept(hwm, &sp, &me.signing.verifying_key(), id, log, state)
+        .map_err(|e| tampered(e.to_string()))?;
+    home.write(&dir.join("pointer"), &bytes).map_err(io)?;
+    home.write(&dir.join("hwm"), &hwm.to_bytes()).map_err(io)?;
+    store
+        .put_candidate(&Candidate {
+            device: me.device_id.clone(),
+            seq: sp.pointer.seq,
+            bytes: bytes.clone(),
+        })
+        .map_err(io)?;
+    store
+        .prune_candidates(sp.pointer.seq.saturating_sub(1))
+        .map_err(io)?;
+    std::fs::remove_file(dir.join(PENDING)).map_err(io)?;
+    eprintln!("skeletald: finished saving an earlier change to {id}");
+    Ok(())
+}
+
 fn find_file(home: &Home, id: &str) -> Result<(String, PathBuf, Parsed, String), RpcError> {
     let rd = std::fs::read_dir(home.root()).map_err(io)?;
     for e in rd {

@@ -676,6 +676,18 @@ pub fn purge(path: &str, yes: bool) -> Result<()> {
         "Purged {} old versions and cleaned {} backups.",
         r.versions, r.backups
     );
+    if r.store_left > 0 {
+        eprintln!(
+            "warning: {} old copies stay in the store until your other devices catch up; run this again later to finish",
+            r.store_left
+        );
+    }
+    if let Some(e) = &r.store_error {
+        eprintln!(
+            "warning: old copies in the store couldn't be cleaned up ({}); run this again to retry",
+            printable(e)
+        );
+    }
     drop(c);
     if ask_yes(
         "Copies already taken can't be recalled. Rotate this value now?",
