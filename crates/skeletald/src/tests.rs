@@ -595,3 +595,190 @@ fn approvals_are_tied_to_the_folder() {
         "{text}"
     );
 }
+
+#[test]
+fn a_write_cut_short_after_the_log_still_opens() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    put(&mut c, "personal/a", None, None, &[("value", "1")]).unwrap();
+    let state = home.0.join("state").join(&id);
+    let old_ptr = std::fs::read(state.join("pointer")).unwrap();
+    let old_hwm = std::fs::read(state.join("hwm")).unwrap();
+    put(&mut c, "personal/a", None, None, &[("value", "2")]).unwrap();
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    // As if the process died after writing the log, before the pointer.
+    std::fs::write(state.join("pointer"), old_ptr).unwrap();
+    std::fs::write(state.join("hwm"), old_hwm).unwrap();
+    unlock(&mut c, b"correct horse").unwrap();
+    assert_eq!(get(&mut c, "personal/a").unwrap(), "2");
+    // The next write puts a matching pointer back.
+    put(&mut c, "personal/a", None, None, &[("value", "3")]).unwrap();
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    unlock(&mut c, b"correct horse").unwrap();
+    assert_eq!(get(&mut c, "personal/a").unwrap(), "3");
+}
+
+#[test]
+fn restore_keeps_tags_recipes_and_typed_values() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    let g = ItemGenerateParams {
+        path: "personal/db".into(),
+        item_type: Some("login".into()),
+        recipe: Some(RecipeParams {
+            length: Some(30),
+            sets: Some("letters".into()),
+            words: None,
+        }),
+    };
+    c.call::<ItemGenerate>(&g, &[]).unwrap();
+    put(&mut c, "personal/other", None, None, &[("value", "x")]).unwrap();
+    // Add a tag, an integer and a ref by hand, then confirm with a write.
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    let text = text.replacen(
+        "login \"db\" {",
+        "login \"db\" tags=\"prod eu\" {\n    port 5432\n    account (ref)\"personal/other\"",
+        1,
+    );
+    assert!(text.contains("port 5432"), "{text}");
+    std::fs::write(&f, &text).unwrap();
+    let confirm = ItemPutParams {
+        path: "personal/db".into(),
+        plain: [("username".to_owned(), "admin".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    c.call::<ItemPut>(&confirm, &[]).unwrap();
+    let item = |home: &TempHome| {
+        let t = std::fs::read_to_string(home.0.join("personal.skel.kdl")).unwrap();
+        let p = skel_core::format::parse(&t).unwrap();
+        let mut it = crate::vault::vault_file(&p)
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.name == "db")
+            .unwrap()
+            .clone();
+        // Sealed values are re-sealed by a restore; compare the rest.
+        for f in &mut it.fields {
+            f.values
+                .retain(|v| !matches!(v, skel_core::format::Value::Sealed(_)));
+        }
+        it
+    };
+    let before = item(&home);
+    assert_eq!(before.tags, ["prod", "eu"]);
+    assert!(before.fields.iter().any(|f| f.generate.is_some()));
+    let pw = get(&mut c, "personal/db").unwrap();
+
+    let (days, _) = c
+        .call::<BackupList>(
+            &PathParams {
+                path: "personal".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    let dir = home.0.join("backups").join(&id);
+    std::fs::copy(dir.join(&days[0]), dir.join("2026-01-01")).unwrap();
+    c.call::<ItemDelete>(
+        &PathParams {
+            path: "personal/db".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    c.call::<BackupRestore>(
+        &BackupRestoreParams {
+            vault: "personal".into(),
+            day: "2026-01-01".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(item(&home), before);
+    assert_eq!(get(&mut c, "personal/db").unwrap(), pw);
+
+    // Purge rewrites backups with the whole current item, too.
+    c.call::<ItemPurge>(
+        &PathParams {
+            path: "personal/db".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(item(&home), before);
+}
+
+#[test]
+fn garbage_collection_keeps_live_candidates() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    put(&mut c, "personal/a", None, None, &[("value", "1")]).unwrap();
+    let store_dir = home.0.join("store").join(&id);
+    let store = skel_store::FolderStore::open(&store_dir).unwrap();
+    // Another device's newer, unmerged state: its candidate names
+    // today's objects.
+    let cands = skel_store::Backend::candidates(&store).unwrap();
+    let mine = cands.last().unwrap().clone();
+    let theirs = skel_core::vault::SignedPointer::parse(&mine.bytes).unwrap();
+    put(&mut c, "personal/a", None, None, &[("value", "2")]).unwrap();
+    skel_store::Backend::put_candidate(
+        &store,
+        &skel_store::Candidate {
+            device: "dev_bbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            seq: 1_000_000,
+            bytes: mine.bytes,
+        },
+    )
+    .unwrap();
+    c.call::<ItemPurge>(
+        &PathParams {
+            path: "personal/a".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    let after: Vec<_> = skel_store::Backend::list(&store).unwrap();
+    // Their manifest and the three objects it names survive, next to ours.
+    assert!(after.contains(&theirs.pointer.manifest));
+    assert_eq!(after.len(), 8, "{after:?}");
+}
+
+#[test]
+fn who_may_call_what() {
+    use crate::server::allowed;
+    let all = [
+        "hello",
+        "status",
+        "init",
+        "unlock.password",
+        "lock",
+        "vault.list",
+        "item.list",
+        "item.get",
+        "item.put",
+        "item.purge",
+        "item.delete",
+        "backup.restore",
+        "run.prepare",
+    ];
+    for m in all {
+        assert!(allowed(Class::Terminal, false, m), "terminal {m}");
+        let agent = matches!(m, "hello" | "status" | "run.prepare");
+        assert_eq!(allowed(Class::Agent, false, m), agent, "agent {m}");
+        let other = matches!(m, "hello" | "status");
+        assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
+        // V7: root only ever unlocks, whatever it looks like.
+        let root = matches!(m, "hello" | "unlock.password");
+        for class in [Class::Terminal, Class::Agent, Class::Other] {
+            assert_eq!(allowed(class, true, m), root, "root {class:?} {m}");
+        }
+    }
+}

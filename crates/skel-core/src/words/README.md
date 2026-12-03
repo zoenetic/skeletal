@@ -17,3 +17,6 @@
   `6d557f0693958fb5e650b68b5bee585eb82cf4da32965505c789e924743bc522`.
   Extracted from the `eff-wordlist` crate 1.0.3 (eff.org was unreachable
   from the build machine); worth re-checking against eff.org.
+  Its BLAKE3 hash,
+  `af809c5955286a77b5e182b5916ae659e3a675cbbb58f65deb41fc1ed170acb9`, is
+  pinned by a test in `generate.rs`.

@@ -8,7 +8,7 @@
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 
-use rustix::process::{Pid, PidfdFlags, pidfd_open};
+use rustix::process::{PidfdFlags, pidfd_open};
 use skel_core::policy::{self, AGENT_ENV, Class, Proc};
 
 #[derive(Debug)]
@@ -37,34 +37,48 @@ fn stat(pid: i32) -> Option<(i32, u64)> {
 fn read_proc(pid: i32) -> Proc {
     let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let args = std::fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|b| {
-            b.split(|c| *c == 0)
-                .take(2)
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let agent_env = std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| {
+        .ok();
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|b| {
+        b.split(|c| *c == 0)
+            .take(policy::MAX_ARGS)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect::<Vec<_>>()
+    });
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok();
+    let agent_env = env.as_ref().is_some_and(|env| {
         env.split(|c| *c == 0).any(|kv| {
             let (k, v) = kv.split_at(kv.iter().position(|c| *c == b'=').unwrap_or(kv.len()));
             v.len() > 1 && AGENT_ENV.iter().any(|a| a.as_bytes() == k)
         })
     });
+    // Ancestors owned by root (sshd, login) are normally unreadable, so
+    // this only stops the *caller* from being a terminal.
+    let unreadable = exe.is_none() || args.is_none() || env.is_none();
     Proc {
-        exe,
-        args,
+        exe: exe.unwrap_or_default(),
+        args: args.unwrap_or_default(),
         agent_env,
+        unreadable,
     }
+}
+
+/// A parent that adopts orphans: init, or a user service manager.
+fn adopts_orphans(ppid: i32) -> bool {
+    ppid <= 1
+        || std::fs::read_link(format!("/proc/{ppid}/exe"))
+            .is_ok_and(|p| p.file_name().is_some_and(|n| n == "systemd"))
 }
 
 /// Reads the peer of `stream` and decides its class.
 pub fn inspect(stream: &UnixStream, skel_exe: &str) -> std::io::Result<Peer> {
     let cred = rustix::net::sockopt::socket_peercred(stream)?;
     let pid = cred.pid.as_raw_nonzero().get();
+    // Known gap: a pid reused before this pidfd_open can't be caught here.
+    // SO_PEERPIDFD (Linux 6.5) closes it, but needs a raw getsockopt that
+    // rustix doesn't wrap yet and this crate forbids unsafe code.
     let pidfd = pidfd_open(cred.pid, PidfdFlags::empty()).ok();
-    let (_, start) = stat(pid).ok_or_else(|| std::io::Error::other("the caller went away"))?;
+    let (ppid, start) = stat(pid).ok_or_else(|| std::io::Error::other("the caller went away"))?;
+    let orphaned = adopts_orphans(ppid);
     let caller = read_proc(pid);
     let mut ancestors = Vec::new();
     let mut cur = pid;
@@ -80,8 +94,7 @@ pub fn inspect(stream: &UnixStream, skel_exe: &str) -> std::io::Result<Peer> {
     if stat(pid).map(|s| s.1) != Some(start) {
         return Err(std::io::Error::other("the caller went away"));
     }
-    let class = policy::classify(&caller, &ancestors, skel_exe);
-    let _ = Pid::from_raw(pid);
+    let class = policy::classify(&caller, &ancestors, skel_exe, orphaned);
     Ok(Peer {
         uid: cred.uid.as_raw(),
         pid,

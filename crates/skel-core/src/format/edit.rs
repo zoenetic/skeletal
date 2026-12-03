@@ -198,6 +198,33 @@ impl Editor {
         Ok(())
     }
 
+    /// Puts `item` exactly as it is in `src` (tags, title, typed values,
+    /// refs, recipes, comments), replacing any item of that name here.
+    /// Returns false if `src` has no such item.
+    pub fn put_item_from(&mut self, src: &Parsed, item: &str) -> bool {
+        let Some(node) = src
+            .doc
+            .nodes()
+            .iter()
+            .skip(1)
+            .find(|n| arg0(n) == Some(item))
+            .cloned()
+        else {
+            return false;
+        };
+        let at = self
+            .doc
+            .nodes()
+            .iter()
+            .skip(1)
+            .position(|n| arg0(n) == Some(item));
+        match at {
+            Some(i) => self.doc.nodes_mut()[i + 1] = node,
+            None => self.doc.nodes_mut().push(node),
+        }
+        true
+    }
+
     pub fn remove_item(&mut self, item: &str) -> bool {
         let before = self.doc.nodes().len();
         let mut first = true;

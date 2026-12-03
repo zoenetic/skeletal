@@ -63,7 +63,11 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.join("skel")))
         .and_then(|p| std::fs::canonicalize(p).ok())
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_else(|| {
+            // Without it nobody can be a terminal caller: refuse to start
+            // rather than run with an empty match.
+            fail("can't find the skel binary next to skeletald")
+        });
     let keyholder = Arc::new(Mutex::new(Keyholder::new(Config {
         home,
         argon2: Argon2Params::DEFAULT,
