@@ -10,5 +10,8 @@ repository.workspace = true
 [dependencies]
 blake3 = { version = "1.8", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
