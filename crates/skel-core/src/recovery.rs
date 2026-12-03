@@ -29,14 +29,22 @@ pub fn wordlist() -> impl Iterator<Item = &'static str> {
     LIST.lines()
 }
 
+fn words() -> &'static [&'static str] {
+    static WORDS: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    WORDS.get_or_init(|| wordlist().collect())
+}
+
 fn index_of(word: &str) -> Option<u16> {
     // The list is sorted, so binary search works.
-    let words: Vec<&str> = wordlist().collect();
-    words.binary_search(&word).ok().map(|i| i as u16)
+    words()
+        .binary_search(&word)
+        .ok()
+        .and_then(|i| u16::try_from(i).ok())
 }
 
 fn word_at(i: u16) -> &'static str {
-    wordlist().nth(usize::from(i)).unwrap_or("")
+    // `i` is 11 bits and the list has 2048 words (pinned by a test).
+    words()[usize::from(i)]
 }
 
 /// Why typed words were refused. Messages never repeat the words.
@@ -65,8 +73,17 @@ impl std::fmt::Display for WordsError {
 }
 
 /// The recovery secret. Zeroizes on drop; never printed by `Debug`.
-#[derive(Clone, Zeroize, ZeroizeOnDrop, PartialEq, Eq)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Recovery([u8; SEED_LEN]);
+
+/// Compares in constant time.
+impl PartialEq for Recovery {
+    fn eq(&self, other: &Recovery) -> bool {
+        subtle::ConstantTimeEq::ct_eq(&self.0[..], &other.0[..]).into()
+    }
+}
+
+impl Eq for Recovery {}
 
 impl std::fmt::Debug for Recovery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -85,8 +102,8 @@ impl Recovery {
         Ok(Recovery(seed))
     }
 
-    #[doc(hidden)]
-    pub fn from_seed(seed: [u8; SEED_LEN]) -> Recovery {
+    #[cfg(test)]
+    fn from_seed(seed: [u8; SEED_LEN]) -> Recovery {
         Recovery(seed)
     }
 
@@ -161,6 +178,12 @@ mod tests {
         assert_eq!(words.len(), 2048);
         assert_eq!(words[0], "abandon");
         assert_eq!(words[2047], "zoo");
+        // Pins every word: one swapped word would change every phrase.
+        // BLAKE3 of the file; its SHA-256 is in words/README.md.
+        assert_eq!(
+            blake3::hash(LIST.as_bytes()).to_hex().as_str(),
+            "43afe08c75f902534cfd2a694bef11db381f4804cd3ef76cd05a8ad0d7199122"
+        );
         let mut sorted = words.clone();
         sorted.sort_unstable();
         sorted.dedup();
