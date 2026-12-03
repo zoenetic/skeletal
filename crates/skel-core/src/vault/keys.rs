@@ -225,6 +225,10 @@ impl SealedKeys {
         if newest_for_me != Some(start.epoch) {
             return Err(CryptoError::Rejected);
         }
+        // Epochs start at 1; the log never signs a 0, but don't rely on it.
+        if start.epoch == 0 {
+            return Err(CryptoError::Malformed);
+        }
         let raw = xwing::open_from(me, &seal_context(&self.vault_id, start.epoch), blob)?;
         let raw: &[u8; KEY_LEN] = raw[..].try_into().map_err(|_| CryptoError::Malformed)?;
         let mut keys = BTreeMap::new();
@@ -447,11 +451,33 @@ mod tests {
             held_back.open("dev_a", &dev, &log2).unwrap_err(),
             CryptoError::Rejected
         );
-        let mut zero = s1.clone();
-        zero.epochs[0].prev = Some(vec![0; NONCE_LEN + KEY_LEN + TAG_LEN]);
-        assert!(zero.open("dev_a", &dev, &log).is_ok());
+        // A gap in the chain (epoch 3 present, epoch 2 missing) is refused.
+        keys.rotate().unwrap();
+        let s3 = SealedKeys::seal(&keys, Some(&s2), &[("dev_a", &dpk)]).unwrap();
+        let log3 = signed(3, &["dev_a"]);
+        assert!(s3.open("dev_a", &dev, &log3).is_ok());
+        let mut gap = s3.clone();
+        gap.epochs.retain(|e| e.epoch != 2);
+        assert_eq!(
+            gap.open("dev_a", &dev, &log3).unwrap_err(),
+            CryptoError::Malformed
+        );
+    }
+
+    #[test]
+    fn epoch_zero_is_refused() {
+        let dev = xwing::SecretKey::generate().unwrap();
+        let keys = VaultKeys::new(VID).unwrap();
+        let mut zero = SealedKeys::seal(&keys, None, &[("dev_a", &dev.public_key())]).unwrap();
         zero.epochs[0].epoch = 0;
-        assert!(zero.open("dev_a", &dev, &signed(0, &[])).is_err());
+        // A log that (wrongly) signs epoch 0 to this device, so the
+        // recipient checks pass and only the epoch rule can refuse it.
+        let log: BTreeMap<u32, BTreeSet<String>> =
+            [(0, ["dev_a".to_owned()].into())].into_iter().collect();
+        assert_eq!(
+            zero.open("dev_a", &dev, &log).unwrap_err(),
+            CryptoError::Malformed
+        );
     }
 
     #[test]

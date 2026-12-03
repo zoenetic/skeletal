@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use crate::StoreError;
-use crate::folder::{make_dir, read_limited, write_atomic};
+use crate::folder::{make_dir, read_limited, sweep_temps, write_atomic};
 
 pub const KEEP: usize = 30;
 const MAX_BACKUP: usize = 64 * 1024 * 1024;
@@ -125,7 +125,11 @@ impl Backups {
         if sealed.len() > MAX_BACKUP {
             return Err(StoreError::TooLarge);
         }
-        write_atomic(&self.dir(vault)?.join(day.to_string()), sealed)?;
+        let dir = self.dir(vault)?;
+        // A crash mid-backup leaves a temp holding sealed bytes; clear old
+        // ones so purge reaches them too.
+        sweep_temps(&dir);
+        write_atomic(&dir.join(day.to_string()), sealed)?;
         let others: Vec<Day> = self
             .list(vault)?
             .into_iter()
@@ -223,6 +227,29 @@ mod tests {
         assert!(!b.due(V, past).unwrap());
         assert_eq!(b.read(V, past).unwrap().unwrap(), [2]);
         assert_eq!(b.list(V).unwrap().len(), KEEP);
+    }
+
+    #[test]
+    fn write_sweeps_stale_temps() {
+        let t = TempDir::new("bk-temps");
+        let b = Backups::open(&t.0).unwrap();
+        let day = Day::from_unix(1_795_824_000);
+        b.write(V, day, &[1]).unwrap();
+        let dir = t.0.join(V);
+        let stale = dir.join(".tmp-1-1");
+        let fresh = dir.join(".tmp-1-2");
+        fs::write(&stale, b"old sealed bytes").unwrap();
+        fs::write(&fresh, b"a live writer").unwrap();
+        let two_hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(two_hours_ago)
+            .unwrap();
+        b.write(V, day, &[2]).unwrap();
+        assert!(!stale.exists());
+        assert!(fresh.exists());
     }
 
     #[test]
