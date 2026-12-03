@@ -81,12 +81,14 @@ jobs:
       # A dated nightly, so a new one can't break PRs. Bump it on purpose.
       - run: rustup toolchain install nightly-2026-11-01 --profile minimal
       - run: cargo install cargo-fuzz --locked --version 0.13.2
-      - name: Fuzz the parser for 3 minutes
+      - name: Fuzz each target for 2 minutes
         working-directory: fuzz
         run: |
-          mkdir -p corpus/parse
-          cp seeds/parse/* corpus/parse/
-          cargo +nightly-2026-11-01 fuzz run parse corpus/parse -- -max_total_time=180
+          for t in parse open_sealed; do
+            mkdir -p corpus/$t
+            cp seeds/$t/* corpus/$t/
+            cargo +nightly-2026-11-01 fuzz run $t corpus/$t -- -max_total_time=120
+          done
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
