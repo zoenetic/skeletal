@@ -1,0 +1,767 @@
+//! The key holder's state: locked or unlocked, and every method that needs
+//! keys. Policy by caller class runs in [`crate::server`] before anything
+//! here is called.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use skel_chip::{Argon2Params, DeviceKeyFile, SoftwareKey};
+use skel_core::format::{ItemType, NewValue, Recipe, Value};
+use skel_core::generate;
+use skel_core::recovery::Recovery;
+use skel_core::vault::history::Version;
+use skel_proto::methods::{
+    FieldInfo, HistoryEntry, ItemGenerateParams, ItemInfo, ItemListParams, ItemPutParams,
+    PurgeResult, RecipeParams, VaultInfo,
+};
+use skel_proto::{Code, RpcError};
+use skel_store::Backups;
+use skel_store::backups::Day;
+use zeroize::Zeroizing;
+
+use crate::home::Home;
+use crate::vault::{Me, Vault, rpc, split_path};
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub home: Home,
+    /// Argon2id settings for new device keys. Tests use cheap ones.
+    pub argon2: Argon2Params,
+}
+
+#[derive(Debug)]
+struct Unlocked {
+    me: Me,
+    vaults: BTreeMap<String, Vault>,
+}
+
+#[derive(Debug)]
+pub struct Keyholder {
+    cfg: Config,
+    unlocked: Option<Unlocked>,
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn locked() -> RpcError {
+    rpc(Code::Locked, "Skeletal is locked").fix("run `skel unlock`")
+}
+
+fn not_initialised() -> RpcError {
+    rpc(
+        Code::NotInitialised,
+        "Skeletal isn't set up on this device yet",
+    )
+    .fix("run `skel init`")
+}
+
+fn io(e: impl std::fmt::Display) -> RpcError {
+    rpc(Code::Internal, format!("couldn't read or save: {e}"))
+}
+
+fn recipe_from(p: &RecipeParams) -> Result<Recipe, RpcError> {
+    let mut r = Recipe::default();
+    if let Some(l) = p.length {
+        if !(4..=256).contains(&l) {
+            return Err(rpc(Code::Invalid, "length must be 4 to 256"));
+        }
+        r.length = Some(l as u16);
+    }
+    if let Some(w) = p.words {
+        if !(3..=20).contains(&w) {
+            return Err(rpc(Code::Invalid, "words must be 3 to 20"));
+        }
+        r.words = Some(w as u8);
+    }
+    if let Some(s) = &p.sets {
+        let mut sets = Vec::new();
+        for name in s.split_whitespace() {
+            let c = skel_core::format::CharSet::from_name(name).ok_or_else(|| {
+                rpc(
+                    Code::Invalid,
+                    format!("`{name}` isn't a set; use letters, lower, upper, digits, symbols"),
+                )
+            })?;
+            if !sets.contains(&c) {
+                sets.push(c);
+            }
+        }
+        r.sets = Some(sets);
+    }
+    if r.words.is_some() && (r.length.is_some() || r.sets.is_some()) {
+        return Err(rpc(
+            Code::Invalid,
+            "a passphrase (words) can't also have a length or sets",
+        ));
+    }
+    Ok(r)
+}
+
+impl Keyholder {
+    pub fn new(cfg: Config) -> Keyholder {
+        Keyholder {
+            cfg,
+            unlocked: None,
+        }
+    }
+
+    pub fn home(&self) -> &Home {
+        &self.cfg.home
+    }
+
+    pub fn initialised(&self) -> bool {
+        self.cfg.home.device_key().exists()
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.unlocked.is_none()
+    }
+
+    pub fn device(&self) -> Option<String> {
+        let bytes = self.cfg.home.read(&self.cfg.home.device_key()).ok()??;
+        Some(DeviceKeyFile::parse(&bytes).ok()?.public().id.clone())
+    }
+
+    fn me(&mut self) -> Result<&mut Unlocked, RpcError> {
+        if !self.initialised() {
+            return Err(not_initialised());
+        }
+        self.unlocked.as_mut().ok_or_else(locked)
+    }
+
+    /// First run: device key, recovery words and the first home vault.
+    pub fn init(
+        &mut self,
+        vault: &str,
+        password: &[u8],
+    ) -> Result<(String, String, Zeroizing<String>), RpcError> {
+        if self.initialised() {
+            return Err(rpc(
+                Code::AlreadyInitialised,
+                "Skeletal is already set up on this device",
+            ));
+        }
+        if !skel_core::format::is_vault_name(vault) {
+            return Err(rpc(
+                Code::Invalid,
+                "vault names use a-z, 0-9, - and _ (up to 64)",
+            ));
+        }
+        if password.len() < 8 {
+            return Err(rpc(
+                Code::Invalid,
+                "the password needs at least 8 characters",
+            ));
+        }
+        let home = self.cfg.home.clone();
+        home.ensure().map_err(io)?;
+        let made = SoftwareKey::create(password, self.cfg.argon2);
+        let (key, secret) = made.map_err(|e| rpc(Code::Internal, e.to_string()))?;
+        let recovery = Recovery::generate().map_err(|e| rpc(Code::Internal, e.to_string()))?;
+        let me = Me {
+            device_id: key.public().id.clone(),
+            signing: secret.signing(),
+        };
+        let vault_id = crate::vault::new_vault_state(
+            &home,
+            &me,
+            &key.public().xwing,
+            &recovery,
+            vault,
+            now(),
+        )?;
+        // The device key goes last: until it exists, nothing counts as set up.
+        home.write(&home.device_key(), &DeviceKeyFile::Software(key).to_bytes())
+            .map_err(io)?;
+        let words = recovery.words();
+        let device = me.device_id.clone();
+        self.unlock_with(&secret, me)?;
+        Ok((vault_id, device, words))
+    }
+
+    pub fn unlock_password(&mut self, password: &[u8]) -> Result<(), RpcError> {
+        let bytes = self
+            .cfg
+            .home
+            .read(&self.cfg.home.device_key())
+            .map_err(io)?
+            .ok_or_else(not_initialised)?;
+        let key = DeviceKeyFile::parse(&bytes).map_err(|e| rpc(Code::Tampered, e.to_string()))?;
+        let DeviceKeyFile::Software(sk) = key;
+        let secret = sk.unwrap(password).map_err(|e| match e {
+            skel_chip::ChipError::WrongSecret => rpc(Code::BadSecret, "wrong password"),
+            other => rpc(Code::Tampered, other.to_string()),
+        })?;
+        let me = Me {
+            device_id: sk.public().id.clone(),
+            signing: secret.signing(),
+        };
+        self.unlock_with(&secret, me)
+    }
+
+    /// Opens every vault, then drops the device secret (A1).
+    fn unlock_with(&mut self, secret: &skel_chip::DeviceSecret, me: Me) -> Result<(), RpcError> {
+        let xwing = secret.xwing();
+        let mut vaults = BTreeMap::new();
+        for id in self.cfg.home.vault_ids().map_err(io)? {
+            let v = Vault::load(&self.cfg.home, &id, &me, &xwing)?;
+            vaults.insert(id, v);
+        }
+        self.unlocked = Some(Unlocked { me, vaults });
+        Ok(())
+    }
+
+    pub fn lock(&mut self) {
+        self.unlocked = None;
+    }
+
+    pub fn vaults(&mut self) -> Result<Vec<VaultInfo>, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut out = Vec::new();
+        for v in u.vaults.values_mut() {
+            v.refresh(&home)?;
+            out.push(VaultInfo {
+                id: v.id.clone(),
+                name: v.name.clone(),
+                kind: "home".into(),
+                format: v.state.format,
+                read_only: v.read_only(),
+                items: v.items().len() as u32,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Runs `f` on the named vault, refreshed from disk first.
+    fn with_vault<R>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut Vault, &Me, &Home) -> Result<R, RpcError>,
+    ) -> Result<R, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let v = u
+            .vaults
+            .values_mut()
+            .find(|v| v.name == name)
+            .ok_or_else(|| {
+                rpc(Code::NotFound, format!("no vault named `{name}`"))
+                    .fix("`skel ls` lists your vaults")
+            })?;
+        v.refresh(&home)?;
+        f(v, &u.me, &home)
+    }
+
+    pub fn list(&mut self, p: &ItemListParams) -> Result<Vec<ItemInfo>, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut out = Vec::new();
+        for v in u.vaults.values_mut() {
+            if p.vault.as_ref().is_some_and(|n| *n != v.name) {
+                continue;
+            }
+            v.refresh(&home)?;
+            for it in v.items() {
+                if p.item_type.as_ref().is_some_and(|t| t != it.kind.as_str())
+                    || p.query
+                        .as_ref()
+                        .is_some_and(|q| !it.name.to_lowercase().contains(&q.to_lowercase()))
+                {
+                    continue;
+                }
+                let fields = it
+                    .fields
+                    .iter()
+                    .map(|f| {
+                        let sealed = matches!(f.values.first(), Some(Value::Sealed(_)));
+                        FieldInfo {
+                            name: f.name.clone(),
+                            sealed,
+                            plain: (!sealed).then(|| plain_text(&f.values)),
+                            version: v
+                                .state
+                                .versions
+                                .get(&format!("{}#{}", it.name, f.name))
+                                .copied(),
+                            generate: f.generate.is_some(),
+                        }
+                    })
+                    .collect();
+                out.push(ItemInfo {
+                    vault: v.name.clone(),
+                    name: it.name.clone(),
+                    item_type: it.kind.as_str().to_owned(),
+                    env: it.env.clone(),
+                    tags: it.tags.clone(),
+                    fields,
+                    flagged: v.flagged.contains(&it.name),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Resolves `vault/item[#field]` and runs `f` with the field name
+    /// filled in from the item type's main field.
+    fn with_field<R>(
+        &mut self,
+        path: &str,
+        f: impl FnOnce(&mut Vault, &Me, &Home, &str, &str) -> Result<R, RpcError>,
+    ) -> Result<R, RpcError> {
+        let (vname, item, field) = split_path(path)?;
+        self.with_vault(&vname, |v, me, home| {
+            let field = match field {
+                Some(f) => f,
+                None => match v.item(&item) {
+                    Some(it) => it.kind.main_field().to_owned(),
+                    None => {
+                        return Err(rpc(Code::NotFound, format!("no item `{item}` in {vname}")));
+                    }
+                },
+            };
+            f(v, me, home, &item, &field)
+        })
+    }
+
+    pub fn get(&mut self, path: &str) -> Result<Zeroizing<Vec<u8>>, RpcError> {
+        self.with_field(path, |v, _, _, item, field| v.open_field(item, field))
+    }
+
+    pub fn put(
+        &mut self,
+        p: &ItemPutParams,
+        values: Vec<(String, Zeroizing<Vec<u8>>)>,
+    ) -> Result<u32, RpcError> {
+        let (vname, item, field) = split_path(&p.path)?;
+        if field.is_some() {
+            return Err(rpc(
+                Code::Invalid,
+                "give the item (vault/item); fields go in the values",
+            ));
+        }
+        if values.is_empty() && p.plain.is_empty() && p.env.is_none() {
+            return Err(rpc(Code::Invalid, "nothing to set"));
+        }
+        if let Some(env) = &p.env
+            && !skel_core::format::is_env_name(env)
+        {
+            return Err(rpc(Code::Invalid, format!("`{env}` isn't a variable name")));
+        }
+        self.with_vault(&vname, |v, me, home| {
+            let existing = v.item(&item).cloned();
+            if p.create && existing.is_some() {
+                return Err(rpc(
+                    Code::Exists,
+                    format!("`{vname}/{item}` already exists"),
+                ));
+            }
+            let kind = match (&existing, &p.item_type) {
+                (Some(it), Some(t)) if t != it.kind.as_str() => {
+                    return Err(rpc(
+                        Code::Invalid,
+                        format!("`{vname}/{item}` is a {}, not a {t}", it.kind),
+                    ));
+                }
+                (Some(it), _) => it.kind,
+                (None, Some(t)) => ItemType::from_name(t)
+                    .ok_or_else(|| rpc(Code::Invalid, format!("`{t}` isn't an item type")))?,
+                (None, None) => ItemType::Env,
+            };
+            for field in p.plain.keys() {
+                if kind.is_sealed_by_default(field) {
+                    return Err(rpc(
+                        Code::Invalid,
+                        format!("`{field}` is a secret field, so it can't be set in plain text"),
+                    ));
+                }
+            }
+            let mut sealed = Vec::new();
+            for (field, value) in &values {
+                if p.plain.contains_key(field) {
+                    return Err(rpc(Code::Invalid, format!("`{field}` given twice")));
+                }
+                if !skel_core::format::is_field_name(field) {
+                    return Err(rpc(Code::Invalid, format!("`{field}` isn't a field name")));
+                }
+                let (text, version) = v.seal_value(kind, &item, field, value)?;
+                sealed.push((field.clone(), text, version));
+            }
+            let s2 = sealed.clone();
+            v.write(
+                home,
+                me,
+                now(),
+                &item,
+                |e| {
+                    e.add_item(kind.as_str(), &item, p.env.as_deref());
+                    if p.env.is_some() {
+                        e.set_env(&item, p.env.as_deref())?;
+                    }
+                    for (f, text, _) in &s2 {
+                        e.set_field(&item, f, &[NewValue::Sealed(text.clone())])?;
+                    }
+                    for (f, val) in &p.plain {
+                        e.set_field(&item, f, &[NewValue::Plain(val.clone())])?;
+                    }
+                    Ok(())
+                },
+                &sealed,
+            )
+        })
+    }
+
+    /// `skel gen` and `skel rotate`: a new value from the field's recipe,
+    /// or from the one given (which is then kept with the field).
+    pub fn generate(&mut self, p: &ItemGenerateParams) -> Result<u32, RpcError> {
+        let (vname, item, field) = split_path(&p.path)?;
+        let given = p.recipe.as_ref().map(recipe_from).transpose()?;
+        self.with_vault(&vname, |v, me, home| {
+            let existing = v.item(&item).cloned();
+            let kind = match (&existing, &p.item_type) {
+                (Some(it), _) => it.kind,
+                (None, Some(t)) => ItemType::from_name(t)
+                    .ok_or_else(|| rpc(Code::Invalid, format!("`{t}` isn't an item type")))?,
+                (None, None) => ItemType::Env,
+            };
+            let field = field.unwrap_or_else(|| kind.main_field().to_owned());
+            let stored = existing
+                .as_ref()
+                .and_then(|it| it.field(&field))
+                .and_then(|f| f.generate.clone());
+            let recipe = given.clone().or(stored).unwrap_or_default();
+            let value =
+                generate::generate(&recipe).map_err(|e| rpc(Code::Invalid, e.to_string()))?;
+            let (text, version) = v.seal_value(kind, &item, &field, value.as_bytes())?;
+            let sealed = vec![(field.clone(), text.clone(), version)];
+            v.write(
+                home,
+                me,
+                now(),
+                &item,
+                |e| {
+                    e.add_item(kind.as_str(), &item, None);
+                    e.set_field(&item, &field, &[NewValue::Sealed(text.clone())])?;
+                    if let Some(r) = &given {
+                        e.set_recipe(&item, &field, r)?;
+                    }
+                    Ok(())
+                },
+                &sealed,
+            )
+        })
+    }
+
+    pub fn history(&mut self, path: &str) -> Result<Vec<HistoryEntry>, RpcError> {
+        let (vname, item, field) = split_path(path)?;
+        self.with_vault(&vname, |v, _, _| {
+            let it = v.item(&item).cloned();
+            let fields: Vec<String> = match &field {
+                Some(f) => vec![f.clone()],
+                None => {
+                    let mut set: BTreeSet<String> =
+                        v.history.fields_of(&item).map(str::to_owned).collect();
+                    if let Some(it) = &it {
+                        set.extend(
+                            it.fields
+                                .iter()
+                                .filter(|f| matches!(f.values.first(), Some(Value::Sealed(_))))
+                                .map(|f| f.name.clone()),
+                        );
+                    }
+                    set.into_iter().collect()
+                }
+            };
+            let mut out = Vec::new();
+            for f in fields {
+                for h in v.history.versions(&item, &f) {
+                    out.push(HistoryEntry {
+                        field: f.clone(),
+                        version: h.version,
+                        time: h.time,
+                        device: h.device.clone(),
+                        current: false,
+                    });
+                }
+                if let Some(cur) = v.state.versions.get(&format!("{item}#{f}")) {
+                    let (time, device) = v.write_info(&format!("{item}#{f}"), *cur);
+                    out.push(HistoryEntry {
+                        field: f.clone(),
+                        version: *cur,
+                        time,
+                        device,
+                        current: true,
+                    });
+                }
+            }
+            if out.is_empty() && it.is_none() {
+                return Err(rpc(Code::NotFound, format!("no item `{item}` in {vname}")));
+            }
+            Ok(out)
+        })
+    }
+
+    /// Brings an old version back as a new version ("restores forward").
+    pub fn restore(&mut self, path: &str, version: u32) -> Result<u32, RpcError> {
+        self.with_field(path, |v, me, home, item, field| {
+            let it = v
+                .item(item)
+                .cloned()
+                .ok_or_else(|| rpc(Code::NotFound, format!("no item `{item}`")))?;
+            let old = v
+                .history
+                .versions(item, field)
+                .iter()
+                .find(|h| h.version == version)
+                .cloned()
+                .ok_or_else(|| {
+                    rpc(
+                        Code::NotFound,
+                        format!("no version {version} of `{item}#{field}` in history"),
+                    )
+                })?;
+            let plain = v.open_old(it.kind, item, field, &old)?;
+            let (text, newv) = v.seal_value(it.kind, item, field, &plain)?;
+            let sealed = vec![(field.to_owned(), text.clone(), newv)];
+            v.write(
+                home,
+                me,
+                now(),
+                item,
+                |e| e.set_field(item, field, &[NewValue::Sealed(text.clone())]),
+                &sealed,
+            )
+        })
+    }
+
+    /// Deletes an item. Its values stay in history (and backups).
+    pub fn delete(&mut self, path: &str) -> Result<(), RpcError> {
+        let (vname, item, field) = split_path(path)?;
+        if field.is_some() {
+            return Err(rpc(
+                Code::Invalid,
+                "give the item (vault/item), not a field",
+            ));
+        }
+        self.with_vault(&vname, |v, me, home| {
+            let it = v
+                .item(&item)
+                .cloned()
+                .ok_or_else(|| rpc(Code::NotFound, format!("no item `{item}` in {vname}")))?;
+            let t = now();
+            for f in &it.fields {
+                if let Some(Value::Sealed(text)) = f.values.first() {
+                    let version = v
+                        .state
+                        .versions
+                        .get(&format!("{item}#{}", f.name))
+                        .copied()
+                        .unwrap_or(0);
+                    v.history.record(
+                        &item,
+                        &f.name,
+                        Version {
+                            version,
+                            time: t,
+                            device: me.device_id.clone(),
+                            sealed: text.clone(),
+                        },
+                    );
+                }
+            }
+            v.write(
+                home,
+                me,
+                t,
+                &item,
+                |e| {
+                    e.remove_item(&item);
+                    Ok(())
+                },
+                &[],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// I8: removes every old version of an item, from history and from
+    /// every daily backup. The current value stays; rotate it next.
+    pub fn purge(&mut self, path: &str) -> Result<PurgeResult, RpcError> {
+        let (vname, item, field) = split_path(path)?;
+        if field.is_some() {
+            return Err(rpc(
+                Code::Invalid,
+                "purge works on a whole item (vault/item)",
+            ));
+        }
+        self.with_vault(&vname, |v, me, home| {
+            let current = v.item(&item).cloned();
+            let mut history = v.history.clone();
+            let versions = history.purge(&item) as u32;
+            let t = now();
+            // Rewrite backups: drop the item's history, and put the current
+            // item (or nothing, if deleted) in place of older copies.
+            let backups = Backups::open(home.backups()).map_err(io)?;
+            let mut touched = 0;
+            for day in backups.list(&v.id).map_err(io)? {
+                let Some(bytes) = backups.read(&v.id, day).map_err(io)? else {
+                    continue;
+                };
+                let mut b = v.open_backup(&bytes)?;
+                let mut h = skel_core::vault::History::parse(&b.history)
+                    .map_err(|_| rpc(Code::Tampered, "a backup's history is damaged"))?;
+                let mut changed = h.purge(&item) > 0;
+                if let Ok(parsed) = skel_core::format::parse(&b.file)
+                    && let Some(vf) = crate::vault::vault_file(&parsed)
+                    && let Some(old) = vf.items.iter().find(|i| i.name == item)
+                    && Some(old) != current.as_ref()
+                {
+                    let mut e = parsed
+                        .edit()
+                        .map_err(|e| rpc(Code::Internal, e.to_string()))?;
+                    e.remove_item(&item);
+                    if current.is_some() {
+                        // The whole item as it is now: tags, recipes and
+                        // typed values included.
+                        e.put_item_from(&v.file, &item);
+                    }
+                    b.file = e
+                        .finish()
+                        .map_err(|e| rpc(Code::Internal, e.to_string()))?
+                        .canonical();
+                    changed = true;
+                }
+                if changed {
+                    b.history = h.to_bytes();
+                    let sealed = skel_core::vault::object::seal(
+                        &v.keys,
+                        skel_core::vault::object::Kind::Backup,
+                        &b.to_bytes(),
+                    )
+                    .map_err(|e| rpc(Code::Internal, e.to_string()))?;
+                    backups.write(&v.id, day, &sealed).map_err(io)?;
+                    touched += 1;
+                }
+            }
+            let body = skel_core::vault::Body::Purge {
+                path: item.clone(),
+                through_version: v.max_version(&item),
+            };
+            let file = v.file.clone();
+            v.commit(home, me, t, vec![body], file, history)?;
+            // The purge is recorded; a clean-up that can't finish is
+            // reported rather than failing it, and purging again retries
+            // the clean-up.
+            let (store_left, store_error) = match v.collect_garbage(home) {
+                Ok((_, held)) => (held, None),
+                Err(e) => (0, Some(e.data.message)),
+            };
+            Ok(PurgeResult {
+                versions,
+                backups: touched,
+                store_left,
+                store_error,
+            })
+        })
+    }
+
+    pub fn backup_list(&mut self, vault: &str) -> Result<Vec<String>, RpcError> {
+        self.with_vault(vault, |v, _, home| {
+            let backups = Backups::open(home.backups()).map_err(io)?;
+            Ok(backups
+                .list(&v.id)
+                .map_err(io)?
+                .iter()
+                .map(Day::to_string)
+                .collect())
+        })
+    }
+
+    /// Restores a daily backup forward (Y6): its items come back as new
+    /// versions on top of today's state, so history and the log stay whole.
+    pub fn backup_restore(&mut self, vault: &str, day: &str) -> Result<u32, RpcError> {
+        let day =
+            Day::parse(day).ok_or_else(|| rpc(Code::Invalid, "give the day as YYYY-MM-DD"))?;
+        self.with_vault(vault, |v, me, home| {
+            let backups = Backups::open(home.backups()).map_err(io)?;
+            let bytes = backups
+                .read(&v.id, day)
+                .map_err(io)?
+                .ok_or_else(|| rpc(Code::NotFound, format!("no backup for {day}")))?;
+            let b = v.open_backup(&bytes)?;
+            let parsed = skel_core::format::parse(&b.file)
+                .map_err(|_| rpc(Code::Tampered, "the backup's vault file is damaged"))?;
+            let vf = crate::vault::vault_file(&parsed)
+                .ok_or_else(|| rpc(Code::Tampered, "the backup isn't a vault"))?
+                .clone();
+            let mut newest = 0;
+            for it in &vf.items {
+                // Re-seal each value at a new version.
+                let mut sealed = Vec::new();
+                for f in &it.fields {
+                    if let Some(Value::Sealed(text)) = f.values.first() {
+                        {
+                            let path = skel_core::crypto::seal::ValuePath {
+                                vault_id: &v.id,
+                                item_type: it.kind.as_str(),
+                                item_name: &it.name,
+                                field: &f.name,
+                            };
+                            let opened =
+                                skel_core::crypto::seal::open(|e| v.keys.get(e), path, b"", text)
+                                    .map_err(|_| {
+                                    rpc(
+                                        Code::Tampered,
+                                        format!(
+                                            "`{}#{}` in the backup doesn't open",
+                                            it.name, f.name
+                                        ),
+                                    )
+                                })?;
+                            let (t, ver) =
+                                v.seal_value(it.kind, &it.name, &f.name, &opened.plaintext)?;
+                            sealed.push((f.name.clone(), t, ver));
+                        }
+                    }
+                }
+                let s2 = sealed.clone();
+                let item = it.clone();
+                newest = newest.max(v.write(
+                    home,
+                    me,
+                    now(),
+                    &it.name,
+                    |e| {
+                        // The item as the backup had it (tags, recipes,
+                        // typed values), with each secret re-sealed.
+                        e.put_item_from(&parsed, &item.name);
+                        for (f, t, _) in &s2 {
+                            e.set_field(&item.name, f, &[NewValue::Sealed(t.clone())])?;
+                        }
+                        Ok(())
+                    },
+                    &sealed,
+                )?);
+            }
+            Ok(newest)
+        })
+    }
+}
+
+fn plain_text(values: &[Value]) -> String {
+    values
+        .iter()
+        .map(|v| match v {
+            Value::String(s) => s.clone(),
+            Value::Integer(n) => n.to_string(),
+            Value::Float(x) => x.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Ref(r) => r.to_string(),
+            Value::Sealed(_) => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}

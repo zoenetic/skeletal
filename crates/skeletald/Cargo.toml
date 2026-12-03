@@ -7,5 +7,26 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "skeletald"
+path = "src/main.rs"
+
+[dependencies]
+blake3 = { version = "1.8.8", default-features = false }
+rustix = { version = "1.1.6", features = ["net", "fs", "process", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+skel-chip = { version = "0.0.1", path = "../skel-chip" }
+skel-core = { version = "0.0.1", path = "../skel-core" }
+skel-proto = { version = "0.0.1", path = "../skel-proto" }
+skel-store = { version = "0.0.1", path = "../skel-store" }
+zeroize = "1.9.2"
+
 [lints]
 workspace = true
+
+[dev-dependencies]
+skel-chip = { version = "0.0.1", path = "../skel-chip", features = ["test-support"] }

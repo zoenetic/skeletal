@@ -1,0 +1,676 @@
+//! End-to-end tests over a real socket pair: client, framing, fds, policy,
+//! key holder and files on disk.
+
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use skel_chip::Argon2Params;
+use skel_core::policy::Class;
+use skel_proto::methods::*;
+use skel_proto::{Client, Code, secret};
+
+use crate::home::Home;
+use crate::keyholder::{Config, Keyholder};
+use crate::server::Server;
+
+struct TempHome(PathBuf);
+
+impl TempHome {
+    fn new() -> TempHome {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "skeletald-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        TempHome(p)
+    }
+}
+
+impl Drop for TempHome {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn keyholder(home: &TempHome) -> Arc<Mutex<Keyholder>> {
+    Arc::new(Mutex::new(Keyholder::new(Config {
+        home: Home::new(&home.0),
+        argon2: Argon2Params::INSECURE_TEST,
+    })))
+}
+
+fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
+    let (a, b) = UnixStream::pair().unwrap();
+    let server = Server {
+        keyholder: kh.clone(),
+        skel_exe: String::new(),
+        uid: rustix::process::getuid().as_raw(),
+        force_class: Some(class),
+    };
+    std::thread::spawn(move || server.connection(b));
+    let mut c = Client::from_stream(a);
+    c.hello("test", "0").unwrap();
+    c
+}
+
+fn code(e: skel_proto::RpcError) -> Code {
+    e.kind().unwrap()
+}
+
+fn init(c: &mut Client) -> String {
+    let pw = secret::to_fd(b"correct horse").unwrap();
+    let (r, fds) = c
+        .call::<Init>(
+            &InitParams {
+                vault: "personal".into(),
+                password: 0,
+            },
+            &[pw.as_fd()],
+        )
+        .unwrap();
+    let words = secret::from_fd(&fds[0]).unwrap();
+    assert_eq!(std::str::from_utf8(&words).unwrap().split(' ').count(), 12);
+    r.vault_id
+}
+
+fn put(
+    c: &mut Client,
+    path: &str,
+    ty: Option<&str>,
+    env: Option<&str>,
+    values: &[(&str, &str)],
+) -> Result<u32, skel_proto::RpcError> {
+    let enc = secret::encode_pairs(values.iter().map(|(k, v)| (*k, v.as_bytes()))).unwrap();
+    let fd = secret::to_fd(&enc).unwrap();
+    let p = ItemPutParams {
+        path: path.into(),
+        item_type: ty.map(Into::into),
+        env: env.map(Into::into),
+        values: Some(0),
+        ..ItemPutParams::default()
+    };
+    c.call::<ItemPut>(&p, &[fd.as_fd()]).map(|(r, _)| r.version)
+}
+
+fn get(c: &mut Client, path: &str) -> Result<String, skel_proto::RpcError> {
+    let (_, fds) = c.call::<ItemGet>(&PathParams { path: path.into() }, &[])?;
+    Ok(String::from_utf8(secret::from_fd(&fds[0]).unwrap().to_vec()).unwrap())
+}
+
+fn unlock(c: &mut Client, pw: &[u8]) -> Result<(), skel_proto::RpcError> {
+    let fd = secret::to_fd(pw).unwrap();
+    c.call::<UnlockPassword>(&UnlockPasswordParams { password: 0 }, &[fd.as_fd()])
+        .map(|_| ())
+}
+
+#[test]
+fn whole_flow() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    assert_eq!(
+        c.hello.as_ref().unwrap().caller_class,
+        CallerClass::Terminal
+    );
+
+    let (s, _) = c.call::<Status>(&Empty {}, &[]).unwrap();
+    assert!(!s.initialised);
+    assert_eq!(
+        code(
+            c.call::<ItemList>(&ItemListParams::default(), &[])
+                .unwrap_err()
+        ),
+        Code::NotInitialised
+    );
+
+    let vault_id = init(&mut c);
+    assert_eq!(
+        code(
+            c.call::<Init>(
+                &InitParams {
+                    vault: "x".into(),
+                    password: 0
+                },
+                &[secret::to_fd(b"12345678").unwrap().as_fd()]
+            )
+            .unwrap_err()
+        ),
+        Code::AlreadyInitialised
+    );
+    let (s, _) = c.call::<Status>(&Empty {}, &[]).unwrap();
+    assert!(s.initialised && !s.locked);
+    assert_eq!(s.vaults[0].id, vault_id);
+
+    // Set, get, list.
+    assert_eq!(
+        put(
+            &mut c,
+            "personal/openai",
+            Some("api-key"),
+            Some("OPENAI_API_KEY"),
+            &[("value", "sk-123")]
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(get(&mut c, "personal/openai").unwrap(), "sk-123");
+    let (items, _) = c.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].env.as_deref(), Some("OPENAI_API_KEY"));
+    assert!(items[0].fields[0].sealed && items[0].fields[0].plain.is_none());
+    let text = std::fs::read_to_string(home.0.join("personal.skel.kdl")).unwrap();
+    assert!(
+        !text.contains("sk-123") && text.contains("(sealed)\"skeletal:v1:"),
+        "{text}"
+    );
+
+    // A new value; the old one goes to history; restore brings it forward.
+    assert_eq!(
+        put(
+            &mut c,
+            "personal/openai",
+            None,
+            None,
+            &[("value", "sk-456")]
+        )
+        .unwrap(),
+        2
+    );
+    let (h, _) = c
+        .call::<ItemHistory>(
+            &PathParams {
+                path: "personal/openai".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        h.iter().map(|e| (e.version, e.current)).collect::<Vec<_>>(),
+        [(1, false), (2, true)]
+    );
+    let (r, _) = c
+        .call::<ItemRestore>(
+            &ItemRestoreParams {
+                path: "personal/openai".into(),
+                version: 1,
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(r.version, 3);
+    assert_eq!(get(&mut c, "personal/openai#value").unwrap(), "sk-123");
+
+    // Generate and keep the recipe.
+    let g = ItemGenerateParams {
+        path: "personal/db".into(),
+        item_type: None,
+        recipe: Some(RecipeParams {
+            length: Some(40),
+            sets: Some("letters digits".into()),
+            words: None,
+        }),
+    };
+    c.call::<ItemGenerate>(&g, &[]).unwrap();
+    let pw = get(&mut c, "personal/db").unwrap();
+    assert_eq!(pw.len(), 40);
+    // Rotate: same recipe, new value.
+    let g = ItemGenerateParams {
+        path: "personal/db".into(),
+        item_type: None,
+        recipe: None,
+    };
+    c.call::<ItemGenerate>(&g, &[]).unwrap();
+    let pw2 = get(&mut c, "personal/db").unwrap();
+    assert_eq!(pw2.len(), 40);
+    assert_ne!(pw, pw2);
+
+    // Plain text for a secret field is refused.
+    let p = ItemPutParams {
+        path: "personal/x".into(),
+        plain: [("value".to_owned(), "oops".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    assert_eq!(code(c.call::<ItemPut>(&p, &[]).unwrap_err()), Code::Invalid);
+
+    // Lock, then unlock from disk: every check runs again.
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    assert_eq!(
+        code(get(&mut c, "personal/openai").unwrap_err()),
+        Code::Locked
+    );
+    assert_eq!(
+        code(unlock(&mut c, b"wrong password").unwrap_err()),
+        Code::BadSecret
+    );
+    unlock(&mut c, b"correct horse").unwrap();
+    assert_eq!(get(&mut c, "personal/openai").unwrap(), "sk-123");
+
+    // Today's backup exists; purge removes history and rewrites it.
+    let (days, _) = c
+        .call::<BackupList>(
+            &PathParams {
+                path: "personal".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(days.len(), 1);
+    let (pr, _) = c
+        .call::<ItemPurge>(
+            &PathParams {
+                path: "personal/openai".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(pr.versions, 2);
+    // Old snapshots are gone from the store: only the current four remain.
+    let objects = skel_store::Backend::list(
+        &skel_store::FolderStore::open(home.0.join("store").join(&vault_id)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(objects.len(), 4);
+    let (h, _) = c
+        .call::<ItemHistory>(
+            &PathParams {
+                path: "personal/openai".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(h.iter().all(|e| e.current));
+    assert_eq!(get(&mut c, "personal/openai").unwrap(), "sk-123");
+
+    // Delete, then bring it back from an earlier day's backup.
+    let dir = home.0.join("backups").join(&vault_id);
+    std::fs::copy(dir.join(&days[0]), dir.join("2026-01-01")).unwrap();
+    c.call::<ItemDelete>(
+        &PathParams {
+            path: "personal/openai".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        code(get(&mut c, "personal/openai").unwrap_err()),
+        Code::NotFound
+    );
+    c.call::<BackupRestore>(
+        &BackupRestoreParams {
+            vault: "personal".into(),
+            day: "2026-01-01".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(get(&mut c, "personal/openai").unwrap(), "sk-123");
+}
+
+#[test]
+fn outside_edits_are_flagged() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    init(&mut c);
+    put(
+        &mut c,
+        "personal/bank",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let p = ItemPutParams {
+        path: "personal/bank".into(),
+        plain: [("url".to_owned(), "https://bank.example".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    c.call::<ItemPut>(&p, &[]).unwrap();
+    // Someone swaps the url for a look-alike behind Skeletal's back.
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("bank.example", "bank-example.evil")).unwrap();
+    let (items, _) = c.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
+    assert!(items[0].flagged);
+    assert_eq!(
+        code(get(&mut c, "personal/bank").unwrap_err()),
+        Code::Tampered
+    );
+    // Confirming with a write re-MACs it.
+    c.call::<ItemPut>(&p, &[]).unwrap();
+    assert_eq!(get(&mut c, "personal/bank").unwrap(), "hunter2");
+}
+
+#[test]
+fn rollback_is_refused() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    put(&mut c, "personal/a", None, None, &[("value", "1")]).unwrap();
+    let state = home.0.join("state").join(&id);
+    let old_log = std::fs::read(state.join("log")).unwrap();
+    let old_ptr = std::fs::read(state.join("pointer")).unwrap();
+    put(&mut c, "personal/a", None, None, &[("value", "2")]).unwrap();
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    // Put back the older log and pointer: the high-water mark refuses it.
+    std::fs::write(state.join("log"), old_log).unwrap();
+    std::fs::write(state.join("pointer"), old_ptr).unwrap();
+    assert_eq!(
+        code(unlock(&mut c, b"correct horse").unwrap_err()),
+        Code::Tampered
+    );
+    // Cutting the mark short doesn't switch the check off either.
+    std::fs::write(state.join("hwm"), b"short").unwrap();
+    assert_eq!(
+        code(unlock(&mut c, b"correct horse").unwrap_err()),
+        Code::Tampered
+    );
+}
+
+#[test]
+fn agents_and_others_get_no_values() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(&mut t, "personal/a", None, None, &[("value", "1")]).unwrap();
+    for class in [Class::Agent, Class::Other] {
+        let mut c = connect(&kh, class);
+        assert_eq!(code(get(&mut c, "personal/a").unwrap_err()), Code::Refused);
+        assert_eq!(
+            code(
+                c.call::<ItemList>(&ItemListParams::default(), &[])
+                    .unwrap_err()
+            ),
+            Code::Refused
+        );
+        assert_eq!(
+            code(put(&mut c, "personal/b", None, None, &[("value", "1")]).unwrap_err()),
+            Code::Refused
+        );
+        let (s, _) = c.call::<Status>(&Empty {}, &[]).unwrap();
+        assert!(!s.locked);
+    }
+}
+
+#[test]
+fn hello_comes_first_and_schema_is_strict() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let (a, b) = UnixStream::pair().unwrap();
+    let server = Server {
+        keyholder: kh,
+        skel_exe: String::new(),
+        uid: rustix::process::getuid().as_raw(),
+        force_class: Some(Class::Terminal),
+    };
+    std::thread::spawn(move || server.connection(b));
+    let mut c = Client::from_stream(a);
+    assert_eq!(
+        code(c.call::<Status>(&Empty {}, &[]).unwrap_err()),
+        Code::NoHello
+    );
+    c.hello("test", "0").unwrap();
+    // A value smuggled into JSON is an unknown field, so it's refused.
+    #[derive(serde::Serialize)]
+    struct Sneaky {
+        path: String,
+        value: String,
+    }
+    enum Bad {}
+    impl Method for Bad {
+        const NAME: &'static str = "item.put";
+        type Params = Sneaky;
+        type Result = WriteResult;
+    }
+    impl<'de> serde::Deserialize<'de> for Sneaky {
+        fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+            Err(serde::de::Error::custom("unused"))
+        }
+    }
+    let e = c
+        .call::<Bad>(
+            &Sneaky {
+                path: "personal/x".into(),
+                value: "hunter2".into(),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(e), Code::Invalid);
+}
+
+#[test]
+fn a_write_cut_short_after_the_log_finishes_on_the_next_start() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    put(&mut c, "personal/a", None, None, &[("value", "1")]).unwrap();
+    let state = home.0.join("state").join(&id);
+    let file = home.0.join("personal.skel.kdl");
+    let saved = |n: &str| std::fs::read(state.join(n)).unwrap();
+    let (old_ptr, old_hwm, old_hist) = (saved("pointer"), saved("hwm"), saved("history"));
+    let old_file = std::fs::read(&file).unwrap();
+    put(&mut c, "personal/a", None, None, &[("value", "2")]).unwrap();
+    let new_ptr = saved("pointer");
+    assert!(!state.join("pending").exists());
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    // As if the process died right after writing the log: `pending` is
+    // there and nothing after the log is.
+    std::fs::write(state.join("pending"), &new_ptr).unwrap();
+    std::fs::write(state.join("pointer"), &old_ptr).unwrap();
+    std::fs::write(state.join("hwm"), &old_hwm).unwrap();
+    std::fs::write(state.join("history"), &old_hist).unwrap();
+    std::fs::write(&file, &old_file).unwrap();
+    unlock(&mut c, b"correct horse").unwrap();
+    // Finished: the value is there, nothing looks edited outside
+    // Skeletal, and the files match the log again.
+    assert_eq!(get(&mut c, "personal/a").unwrap(), "2");
+    let (items, _) = c.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
+    assert!(items.iter().all(|i| !i.flagged), "{items:?}");
+    assert_eq!(saved("pointer"), new_ptr);
+    assert!(!state.join("pending").exists());
+    assert_ne!(std::fs::read(&file).unwrap(), old_file);
+
+    // A pending pointer whose log never landed is dropped.
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    std::fs::write(state.join("pending"), &old_ptr).unwrap();
+    unlock(&mut c, b"correct horse").unwrap();
+    assert!(!state.join("pending").exists());
+    assert_eq!(get(&mut c, "personal/a").unwrap(), "2");
+    put(&mut c, "personal/a", None, None, &[("value", "3")]).unwrap();
+    c.call::<Lock>(&Empty {}, &[]).unwrap();
+    unlock(&mut c, b"correct horse").unwrap();
+    assert_eq!(get(&mut c, "personal/a").unwrap(), "3");
+}
+
+#[test]
+fn restore_keeps_tags_recipes_and_typed_values() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    let g = ItemGenerateParams {
+        path: "personal/db".into(),
+        item_type: Some("login".into()),
+        recipe: Some(RecipeParams {
+            length: Some(30),
+            sets: Some("letters".into()),
+            words: None,
+        }),
+    };
+    c.call::<ItemGenerate>(&g, &[]).unwrap();
+    put(&mut c, "personal/other", None, None, &[("value", "x")]).unwrap();
+    // Add a tag, an integer and a ref by hand, then confirm with a write.
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    let text = text.replacen(
+        "login \"db\" {",
+        "login \"db\" tags=\"prod eu\" {\n    port 5432\n    account (ref)\"personal/other\"",
+        1,
+    );
+    assert!(text.contains("port 5432"), "{text}");
+    std::fs::write(&f, &text).unwrap();
+    let confirm = ItemPutParams {
+        path: "personal/db".into(),
+        plain: [("username".to_owned(), "admin".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    c.call::<ItemPut>(&confirm, &[]).unwrap();
+    let item = |home: &TempHome| {
+        let t = std::fs::read_to_string(home.0.join("personal.skel.kdl")).unwrap();
+        let p = skel_core::format::parse(&t).unwrap();
+        let mut it = crate::vault::vault_file(&p)
+            .unwrap()
+            .items
+            .iter()
+            .find(|i| i.name == "db")
+            .unwrap()
+            .clone();
+        // Sealed values are re-sealed by a restore; compare the rest.
+        for f in &mut it.fields {
+            f.values
+                .retain(|v| !matches!(v, skel_core::format::Value::Sealed(_)));
+        }
+        it
+    };
+    let before = item(&home);
+    assert_eq!(before.tags, ["prod", "eu"]);
+    assert!(before.fields.iter().any(|f| f.generate.is_some()));
+    let pw = get(&mut c, "personal/db").unwrap();
+
+    let (days, _) = c
+        .call::<BackupList>(
+            &PathParams {
+                path: "personal".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    let dir = home.0.join("backups").join(&id);
+    std::fs::copy(dir.join(&days[0]), dir.join("2026-01-01")).unwrap();
+    c.call::<ItemDelete>(
+        &PathParams {
+            path: "personal/db".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    c.call::<BackupRestore>(
+        &BackupRestoreParams {
+            vault: "personal".into(),
+            day: "2026-01-01".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(item(&home), before);
+    assert_eq!(get(&mut c, "personal/db").unwrap(), pw);
+
+    // Purge rewrites backups with the whole current item, too.
+    c.call::<ItemPurge>(
+        &PathParams {
+            path: "personal/db".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(item(&home), before);
+}
+
+#[test]
+fn garbage_collection_keeps_live_candidates() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    let id = init(&mut c);
+    put(&mut c, "personal/a", None, None, &[("value", "1")]).unwrap();
+    let store_dir = home.0.join("store").join(&id);
+    let store = skel_store::FolderStore::open(&store_dir).unwrap();
+    // Another device's newer, unmerged state: its candidate names
+    // today's objects.
+    let cands = skel_store::Backend::candidates(&store).unwrap();
+    let mine = cands.last().unwrap().clone();
+    let theirs = skel_core::vault::SignedPointer::parse(&mine.bytes).unwrap();
+    put(&mut c, "personal/a", None, None, &[("value", "2")]).unwrap();
+    skel_store::Backend::put_candidate(
+        &store,
+        &skel_store::Candidate {
+            device: "dev_bbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            seq: 1_000_000,
+            bytes: mine.bytes,
+        },
+    )
+    .unwrap();
+    let purge = |c: &mut Client| {
+        c.call::<ItemPurge>(
+            &PathParams {
+                path: "personal/a".into(),
+            },
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    let r = purge(&mut c);
+    let after: Vec<_> = skel_store::Backend::list(&store).unwrap();
+    // Their manifest and the three objects it names survive, next to ours,
+    // and the purge says it isn't finished.
+    assert!(after.contains(&theirs.pointer.manifest));
+    assert_eq!(after.len(), 8, "{after:?}");
+    assert_eq!(r.store_left, 4);
+    assert_eq!(r.store_error, None);
+
+    // A damaged candidate stops the clean-up; the purge still lands and
+    // says so instead of failing.
+    skel_store::Backend::put_candidate(
+        &store,
+        &skel_store::Candidate {
+            device: "dev_cccccccccccccccccccccccccc".into(),
+            seq: 2_000_000,
+            bytes: b"junk".to_vec(),
+        },
+    )
+    .unwrap();
+    let r = purge(&mut c);
+    assert!(r.store_error.is_some());
+}
+
+#[test]
+fn who_may_call_what() {
+    use crate::server::allowed;
+    let all = [
+        "hello",
+        "status",
+        "init",
+        "unlock.password",
+        "lock",
+        "vault.list",
+        "item.list",
+        "item.get",
+        "item.put",
+        "item.purge",
+        "item.delete",
+        "backup.restore",
+        "run.prepare",
+    ];
+    for m in all {
+        assert!(allowed(Class::Terminal, false, m), "terminal {m}");
+        let agent = matches!(m, "hello" | "status" | "run.prepare");
+        assert_eq!(allowed(Class::Agent, false, m), agent, "agent {m}");
+        let other = matches!(m, "hello" | "status");
+        assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
+        // V7: root only ever unlocks, whatever it looks like.
+        let root = matches!(m, "hello" | "unlock.password");
+        for class in [Class::Terminal, Class::Agent, Class::Other] {
+            assert_eq!(allowed(class, true, m), root, "root {class:?} {m}");
+        }
+    }
+}
