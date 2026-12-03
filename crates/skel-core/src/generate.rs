@@ -14,6 +14,9 @@ pub const DEFAULT_WORDS: u8 = 6;
 
 static EFF: &str = include_str!("words/eff-large.txt");
 
+/// The longest word in the EFF list.
+const MAX_WORD: usize = 9;
+
 pub fn eff_words() -> impl Iterator<Item = &'static str> {
     EFF.lines()
 }
@@ -102,7 +105,11 @@ pub fn generate(r: &Recipe) -> Result<Zeroizing<String>, GenError> {
     if let Some(n) = r.words {
         let words: Vec<&str> = eff_words().collect();
         let sep = r.separator.as_deref().unwrap_or("-");
-        let mut out = Zeroizing::new(String::new());
+        // Reserved up front so the buffer never regrows and leaves a
+        // partial passphrase behind (the longest word has 9 letters,
+        // pinned by `eff_list`).
+        let n_words = usize::from(n);
+        let mut out = Zeroizing::new(String::with_capacity(n_words * (MAX_WORD + sep.len())));
         for i in 0..n {
             if i > 0 {
                 out.push_str(sep);
@@ -139,6 +146,28 @@ mod tests {
         let w: Vec<_> = eff_words().collect();
         assert_eq!(w.len(), 7776);
         assert_eq!((w[0], w[7775]), ("abacus", "zoom"));
+        assert_eq!(w.iter().map(|x| x.len()).max(), Some(MAX_WORD));
+        // Pins every word (SHA-256 of the file is in words/README.md).
+        assert_eq!(
+            blake3::hash(include_bytes!("words/eff-large.txt"))
+                .to_hex()
+                .as_str(),
+            "af809c5955286a77b5e182b5916ae659e3a675cbbb58f65deb41fc1ed170acb9"
+        );
+    }
+
+    #[test]
+    fn passphrase_buffer_never_regrows() {
+        for sep in ["-", " ", "::"] {
+            let r = Recipe {
+                words: Some(12),
+                separator: Some(sep.into()),
+                ..Recipe::default()
+            };
+            let p = generate(&r).unwrap();
+            assert!(p.capacity() >= p.len());
+            assert_eq!(p.capacity(), 12 * (MAX_WORD + sep.len()));
+        }
     }
 
     #[test]

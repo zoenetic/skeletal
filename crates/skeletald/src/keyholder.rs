@@ -623,8 +623,10 @@ impl Keyholder {
                         .edit()
                         .map_err(|e| rpc(Code::Internal, e.to_string()))?;
                     e.remove_item(&item);
-                    if let Some(cur) = &current {
-                        replace_item(&mut e, cur)?;
+                    if current.is_some() {
+                        // The whole item as it is now: tags, recipes and
+                        // typed values included.
+                        e.put_item_from(&v.file, &item);
                     }
                     b.file = e
                         .finish()
@@ -691,10 +693,9 @@ impl Keyholder {
             for it in &vf.items {
                 // Re-seal each value at a new version.
                 let mut sealed = Vec::new();
-                let mut plain_fields = Vec::new();
                 for f in &it.fields {
-                    match f.values.first() {
-                        Some(Value::Sealed(text)) => {
+                    if let Some(Value::Sealed(text)) = f.values.first() {
+                        {
                             let path = skel_core::crypto::seal::ValuePath {
                                 vault_id: &v.id,
                                 item_type: it.kind.as_str(),
@@ -716,7 +717,6 @@ impl Keyholder {
                                 v.seal_value(it.kind, &it.name, &f.name, &opened.plaintext)?;
                             sealed.push((f.name.clone(), t, ver));
                         }
-                        _ => plain_fields.push(f.clone()),
                     }
                 }
                 let s2 = sealed.clone();
@@ -727,18 +727,11 @@ impl Keyholder {
                     now(),
                     &it.name,
                     |e| {
-                        e.remove_item(&item.name);
-                        e.add_item(item.kind.as_str(), &item.name, item.env.as_deref());
+                        // The item as the backup had it (tags, recipes,
+                        // typed values), with each secret re-sealed.
+                        e.put_item_from(&parsed, &item.name);
                         for (f, t, _) in &s2 {
                             e.set_field(&item.name, f, &[NewValue::Sealed(t.clone())])?;
-                        }
-                        for f in &plain_fields {
-                            let vals: Vec<NewValue> = f
-                                .values
-                                .iter()
-                                .map(|x| NewValue::Plain(plain_text(std::slice::from_ref(x))))
-                                .collect();
-                            e.set_field(&item.name, &f.name, &vals)?;
                         }
                         Ok(())
                     },
@@ -748,30 +741,6 @@ impl Keyholder {
             Ok(newest)
         })
     }
-}
-
-/// Writes `it` back into an editor (used when purging backups).
-fn replace_item(
-    e: &mut skel_core::format::Editor,
-    it: &skel_core::format::Item,
-) -> Result<(), RpcError> {
-    let err = |x: skel_core::format::EditError| rpc(Code::Internal, x.to_string());
-    e.add_item(it.kind.as_str(), &it.name, it.env.as_deref());
-    for f in &it.fields {
-        let vals: Vec<NewValue> = f
-            .values
-            .iter()
-            .map(|x| match x {
-                Value::Sealed(t) => NewValue::Sealed(t.clone()),
-                other => NewValue::Plain(plain_text(std::slice::from_ref(other))),
-            })
-            .collect();
-        e.set_field(&it.name, &f.name, &vals).map_err(err)?;
-        if let Some(r) = &f.generate {
-            e.set_recipe(&it.name, &f.name, r).map_err(err)?;
-        }
-    }
-    Ok(())
 }
 
 fn plain_text(values: &[Value]) -> String {

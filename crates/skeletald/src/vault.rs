@@ -137,7 +137,7 @@ impl Vault {
                 return Err(tampered("the pointer belongs to another vault"));
             }
             HighWater::accept(hwm, p, signer).map_err(|e| tampered(e.to_string()))?;
-            if !p.pointer.matches_log(&state) {
+            if !pointer_ok(&p.pointer, &log, &state) {
                 return Err(tampered("the vault log and its pointer don't match"));
             }
         } else if hwm.is_some() {
@@ -450,24 +450,13 @@ impl Vault {
         let hwm = HighWater::accept(self.hwm, &signed, &me.signing.verifying_key())
             .map_err(|e| tampered(e.to_string()))?;
 
+        // The log goes first: it's the record. If anything after it fails,
+        // `load` accepts a log ahead of its pointer (see `pointer_ok`), and
+        // memory follows the log so the next write repeats the rest.
         let dir = home.state(&self.id);
         home.write(&dir.join("log"), &log_bytes).map_err(io)?;
-        home.write(&dir.join("history"), &hist).map_err(io)?;
-        home.write(&self.path, text.as_bytes()).map_err(io)?;
-        home.write(&dir.join("pointer"), &signed.to_bytes())
-            .map_err(io)?;
-        home.write(&dir.join("hwm"), &hwm.to_bytes()).map_err(io)?;
-        store
-            .put_candidate(&Candidate {
-                device: me.device_id.clone(),
-                seq: signed.pointer.seq,
-                bytes: signed.to_bytes(),
-            })
-            .map_err(io)?;
-        store
-            .prune_candidates(signed.pointer.seq.saturating_sub(1))
-            .map_err(io)?;
-
+        let pointer_bytes = signed.to_bytes();
+        let seq = signed.pointer.seq;
         self.log = log;
         self.state = state;
         self.history = history;
@@ -476,7 +465,31 @@ impl Vault {
         self.pointer = Some(signed);
         self.hwm = Some(hwm);
         self.check_macs();
-        self.backup_today(home, now)?;
+        let rest = (|| {
+            home.write(&dir.join("history"), &hist)?;
+            home.write(&self.path, self.file_text.as_bytes())?;
+            home.write(&dir.join("pointer"), &pointer_bytes)?;
+            home.write(&dir.join("hwm"), &hwm.to_bytes())?;
+            store
+                .put_candidate(&Candidate {
+                    device: me.device_id.clone(),
+                    seq,
+                    bytes: pointer_bytes.clone(),
+                })
+                .map_err(std::io::Error::other)?;
+            store
+                .prune_candidates(seq.saturating_sub(1))
+                .map_err(std::io::Error::other)
+        })();
+        rest.map_err(io)?;
+        // The change has landed; a failed backup mustn't report it as failed
+        // (a retry would write a second version).
+        if let Err(e) = self.backup_today(home, now) {
+            eprintln!(
+                "skeletald: today's backup of {} failed: {}",
+                self.id, e.data.message
+            );
+        }
         Ok(())
     }
 
@@ -541,23 +554,33 @@ impl Vault {
         Ok(opened.plaintext)
     }
 
-    /// Deletes every store object the current manifest doesn't name, so
-    /// old snapshots holding purged values are gone (purge, STORE-4).
+    /// Deletes every store object that no live pointer names, so old
+    /// snapshots holding purged values are gone (purge, STORE-4). Live means
+    /// the current pointer plus every candidate still in the store (another
+    /// device's unmerged state among them). If a candidate's manifest can't
+    /// be read, nothing is deleted: better a purge that waits than lost data.
     pub fn collect_garbage(&self, home: &Home) -> Result<u32, RpcError> {
         let Some(p) = &self.pointer else { return Ok(0) };
         let store = FolderStore::open(home.store(&self.id)).map_err(io)?;
-        let mf_bytes = store
-            .get(&p.pointer.manifest)
-            .map_err(io)?
-            .ok_or_else(|| tampered("the current manifest is missing"))?;
-        let mf = object::open(&self.keys, Kind::Manifest, &mf_bytes)
-            .ok()
-            .and_then(|b| Manifest::parse(&b).ok())
-            .ok_or_else(|| tampered("the current manifest is damaged"))?;
-        let mut keep: BTreeSet<[u8; 32]> = [p.pointer.manifest, mf.snapshot, mf.history, mf.log]
-            .into_iter()
-            .collect();
-        keep.extend(mf.files.iter().copied());
+        let mut manifests = vec![p.pointer.manifest];
+        for c in store.candidates().map_err(io)? {
+            let sp = SignedPointer::parse(&c.bytes)
+                .map_err(|_| tampered("a pointer in the store is damaged"))?;
+            manifests.push(sp.pointer.manifest);
+        }
+        let mut keep: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for m in manifests {
+            let mf_bytes = store
+                .get(&m)
+                .map_err(io)?
+                .ok_or_else(|| tampered("a live manifest is missing"))?;
+            let mf = object::open(&self.keys, Kind::Manifest, &mf_bytes)
+                .ok()
+                .and_then(|b| Manifest::parse(&b).ok())
+                .ok_or_else(|| tampered("a live manifest can't be read"))?;
+            keep.extend([m, mf.snapshot, mf.history, mf.log]);
+            keep.extend(mf.files.iter().copied());
+        }
         let mut n = 0;
         for h in store.list().map_err(io)? {
             if !keep.contains(&h) {
@@ -709,4 +732,22 @@ pub fn new_vault_state(
     };
     v.commit(home, me, now, vec![], file, History::new())?;
     Ok(id)
+}
+
+/// The pointer names this log, or a point in it: the log may be ahead of
+/// its pointer when a write stopped after the log landed. Every entry is
+/// signed, so a longer log is fine; a shorter one never is.
+fn pointer_ok(p: &Pointer, log: &Log, state: &LogState) -> bool {
+    if p.matches_log(state) {
+        return true;
+    }
+    let Ok(at) = usize::try_from(p.seq) else {
+        return false;
+    };
+    p.seq < state.seq
+        && p.epoch <= state.epoch
+        && log
+            .entries
+            .get(at)
+            .is_some_and(|e| e.entry.seq == p.seq && e.entry.hash(&log.vault_id) == p.log_head)
 }
