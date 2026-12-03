@@ -61,24 +61,39 @@ impl Argon2Params {
         p_cost: 1,
     };
 
-    /// Cheap settings for tests only. Never accepted by [`SoftwareKey::create`].
-    #[doc(hidden)]
+    /// Cheap settings for tests only. Exists only in test builds (the
+    /// `test-support` feature), so shipped code can't pick it.
+    #[cfg(any(test, feature = "test-support"))]
     pub const INSECURE_TEST: Argon2Params = Argon2Params {
         m_cost: 64,
         t_cost: 1,
         p_cost: 1,
     };
 
-    /// Upper limits when reading a file, so a tampered file can't make
-    /// unlock hang or eat all memory.
+    /// The strongest settings a key may use: 4x [`Self::DEFAULT`]. The file
+    /// is only authenticated after Argon2 runs, so this caps what a
+    /// tampered file can make unlock spend (1 GiB, 12 passes, 4 lanes).
+    pub const MAX: Argon2Params = Argon2Params {
+        m_cost: 1024 * 1024,
+        t_cost: 12,
+        p_cost: 4,
+    };
+
+    /// Upper limits when reading a file.
     fn readable(&self) -> bool {
-        (8..=4 * 1024 * 1024).contains(&self.m_cost)
-            && (1..=20).contains(&self.t_cost)
-            && (1..=16).contains(&self.p_cost)
+        (8..=Self::MAX.m_cost).contains(&self.m_cost)
+            && (1..=Self::MAX.t_cost).contains(&self.t_cost)
+            && (1..=Self::MAX.p_cost).contains(&self.p_cost)
     }
 
-    fn strong_enough(&self) -> bool {
-        self.m_cost >= Self::MIN.m_cost && self.t_cost >= Self::MIN.t_cost
+    /// Settings a new key or a new password may use: at least [`Self::MIN`]
+    /// and readable again on the next unlock.
+    fn allowed(&self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if *self == Self::INSECURE_TEST {
+            return true;
+        }
+        self.readable() && self.m_cost >= Self::MIN.m_cost && self.t_cost >= Self::MIN.t_cost
     }
 
     fn kek(&self, password: &[u8], salt: &[u8; SALT_LEN]) -> Result<Key, ChipError> {
@@ -110,17 +125,9 @@ impl SoftwareKey {
         password: &[u8],
         params: Argon2Params,
     ) -> Result<(SoftwareKey, DeviceSecret), ChipError> {
-        if !params.strong_enough() {
+        if !params.allowed() {
             return Err(ChipError::BadParams);
         }
-        Self::create_unchecked(password, params)
-    }
-
-    #[doc(hidden)]
-    pub fn create_unchecked(
-        password: &[u8],
-        params: Argon2Params,
-    ) -> Result<(SoftwareKey, DeviceSecret), ChipError> {
         let secret = DeviceSecret::generate()?;
         let id = skel_core::ids::new_device_id()?;
         let key = Self::wrap(&secret, &id, password, params)?;
@@ -137,17 +144,19 @@ impl SoftwareKey {
         fill_random(&mut salt)?;
         let mut nonce = [0u8; NONCE_LEN];
         fill_random(&mut nonce)?;
+        let kek = params.kek(password, &salt)?;
         let mut k = SoftwareKey {
             public: secret.public(id, ChipKind::Software),
             params,
             salt,
             nonce,
-            wrapped: *secret.as_bytes(),
+            wrapped: [0; 32],
             tag: [0; TAG_LEN],
         };
-        let kek = params.kek(password, &salt)?;
-        let ad = k.header();
-        k.tag = aead_seal(&kek, &k.nonce, &ad, &mut k.wrapped)?;
+        // Seal in a wiped buffer; only ciphertext ever enters the struct.
+        let mut buf = Zeroizing::new(*secret.as_bytes());
+        k.tag = aead_seal(&kek, &k.nonce, &k.header(), &mut buf[..])?;
+        k.wrapped = *buf;
         Ok(k)
     }
 
@@ -182,18 +191,11 @@ impl SoftwareKey {
         new: &[u8],
         params: Argon2Params,
     ) -> Result<SoftwareKey, ChipError> {
+        if !params.allowed() {
+            return Err(ChipError::BadParams);
+        }
         let secret = self.unwrap(old)?;
-        Self::rewrap(&secret, &self.public.id, new, params)
-    }
-
-    #[doc(hidden)]
-    pub fn rewrap(
-        secret: &DeviceSecret,
-        id: &str,
-        new: &[u8],
-        params: Argon2Params,
-    ) -> Result<SoftwareKey, ChipError> {
-        Self::wrap(secret, id, new, params)
+        Self::wrap(&secret, &self.public.id, new, params)
     }
 
     fn header(&self) -> Vec<u8> {
@@ -289,7 +291,7 @@ mod tests {
 
     #[test]
     fn create_unwrap_round_trip() {
-        let (key, secret) = SoftwareKey::create_unchecked(b"correct horse", P).unwrap();
+        let (key, secret) = SoftwareKey::create(b"correct horse", P).unwrap();
         let bytes = key.to_bytes();
         assert_eq!(bytes.len(), FILE_LEN);
         let parsed = SoftwareKey::parse(&bytes).unwrap();
@@ -300,16 +302,35 @@ mod tests {
     }
 
     #[test]
-    fn create_refuses_weak_settings() {
-        assert_eq!(
-            SoftwareKey::create(b"pw", P).unwrap_err(),
-            ChipError::BadParams
-        );
+    fn create_and_change_refuse_weak_or_unreadable_settings() {
+        let weak = Argon2Params {
+            m_cost: 1024,
+            ..Argon2Params::MIN
+        };
+        let huge = Argon2Params {
+            m_cost: Argon2Params::MAX.m_cost + 1,
+            ..Argon2Params::MIN
+        };
+        let lanes = Argon2Params {
+            p_cost: Argon2Params::MAX.p_cost + 1,
+            ..Argon2Params::MIN
+        };
+        let (key, _) = SoftwareKey::create(b"pw", P).unwrap();
+        for bad in [weak, huge, lanes] {
+            assert_eq!(
+                SoftwareKey::create(b"pw", bad).unwrap_err(),
+                ChipError::BadParams
+            );
+            assert_eq!(
+                key.change_password(b"pw", b"new", bad).unwrap_err(),
+                ChipError::BadParams
+            );
+        }
     }
 
     #[test]
     fn change_password() {
-        let (key, secret) = SoftwareKey::create_unchecked(b"old", P).unwrap();
+        let (key, secret) = SoftwareKey::create(b"old", P).unwrap();
         let new = key.change_password(b"old", b"new", P).unwrap();
         assert_eq!(new.public(), key.public());
         assert_eq!(new.unwrap(b"new").unwrap().as_bytes(), secret.as_bytes());
@@ -323,7 +344,7 @@ mod tests {
 
     #[test]
     fn every_byte_is_protected() {
-        let (key, _) = SoftwareKey::create_unchecked(b"pw", P).unwrap();
+        let (key, _) = SoftwareKey::create(b"pw", P).unwrap();
         let bytes = key.to_bytes();
         // Flip one bit in each region; each must fail to parse or open.
         let probes = [
@@ -353,12 +374,56 @@ mod tests {
     }
 
     #[test]
+    fn header_is_bound_to_the_secret() {
+        let (key, _) = SoftwareKey::create(b"pw", P).unwrap();
+        // Another valid device id, same length: parses, must not open.
+        let mut moved = key.clone();
+        moved.public.id = skel_core::ids::new_device_id().unwrap();
+        let reparsed = SoftwareKey::parse(&moved.to_bytes()).unwrap();
+        assert_eq!(reparsed.unwrap(b"pw").unwrap_err(), ChipError::WrongSecret);
+        // In-range settings change with everything else kept: must not open.
+        let mut b = key.to_bytes();
+        b[39..43].copy_from_slice(&2u32.to_be_bytes());
+        let reparsed = SoftwareKey::parse(&b).unwrap();
+        assert!(reparsed.unwrap(b"pw").is_err());
+    }
+
+    #[test]
+    fn stored_public_keys_must_match_the_secret() {
+        // Sealed correctly (so the AEAD passes) but naming another
+        // device's public keys: the match check alone must refuse it.
+        let secret = DeviceSecret::generate().unwrap();
+        let other = DeviceSecret::generate().unwrap();
+        let id = skel_core::ids::new_device_id().unwrap();
+        let mut key = SoftwareKey::wrap(&secret, &id, b"pw", P).unwrap();
+        key.public = other.public(&id, ChipKind::Software);
+        let kek = P.kek(b"pw", &key.salt).unwrap();
+        let mut buf = Zeroizing::new(*secret.as_bytes());
+        key.tag = aead_seal(&kek, &key.nonce, &key.header(), &mut buf[..]).unwrap();
+        key.wrapped = *buf;
+        assert_eq!(key.unwrap(b"pw").unwrap_err(), ChipError::Malformed);
+    }
+
+    #[test]
+    fn create_output_always_parses() {
+        let (key, _) = SoftwareKey::create(b"pw", P).unwrap();
+        assert!(SoftwareKey::parse(&key.to_bytes()).is_ok());
+        let max = Argon2Params::MAX;
+        assert!(max.readable() && max.allowed());
+    }
+
+    #[test]
     fn tampered_settings_are_refused() {
-        let (key, _) = SoftwareKey::create_unchecked(b"pw", P).unwrap();
+        let (key, _) = SoftwareKey::create(b"pw", P).unwrap();
         let mut b = key.to_bytes();
         // m_cost = u32::MAX would make unlock eat all memory.
         b[35..39].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(SoftwareKey::parse(&b).unwrap_err(), ChipError::BadParams);
+        // Just over the cap is refused too; the cap itself is fine.
+        b[35..39].copy_from_slice(&(Argon2Params::MAX.m_cost + 1).to_be_bytes());
+        assert_eq!(SoftwareKey::parse(&b).unwrap_err(), ChipError::BadParams);
+        b[35..39].copy_from_slice(&Argon2Params::MAX.m_cost.to_be_bytes());
+        assert!(SoftwareKey::parse(&b).is_ok());
     }
 
     #[test]
