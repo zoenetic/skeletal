@@ -65,13 +65,15 @@ impl History {
     }
 
     /// Drops versions beyond the last 10 that are also older than 90 days.
+    /// A time in the future counts as expired, so a bad clock or a
+    /// tampered time can't keep an old value forever.
     pub fn prune(&mut self, now: i64) {
         for list in self.fields.values_mut() {
             let cut = list.len().saturating_sub(KEEP_VERSIONS);
             let mut i = 0;
             list.retain(|v| {
                 i += 1;
-                i > cut || now - v.time < KEEP_SECS
+                i > cut || (v.time <= now && now.saturating_sub(v.time) < KEEP_SECS)
             });
         }
         self.fields.retain(|_, l| !l.is_empty());
@@ -186,6 +188,23 @@ mod tests {
         }
         h.prune(now);
         assert_eq!(h.versions("a", "value").len(), 15);
+    }
+
+    #[test]
+    fn extreme_and_future_times_are_pruned() {
+        let now = 1000 * DAY;
+        let mut h = History::new();
+        h.record("a", "value", v(1, i64::MIN));
+        h.record("a", "value", v(2, i64::MAX));
+        h.record("a", "value", v(3, now + DAY));
+        for i in 4..14 {
+            h.record("a", "value", v(i, now - DAY));
+        }
+        h.prune(now);
+        h.prune(i64::MIN);
+        h.prune(i64::MAX);
+        let kept: Vec<u32> = h.versions("a", "value").iter().map(|x| x.version).collect();
+        assert_eq!(kept, (4..14).collect::<Vec<_>>());
     }
 
     #[test]
