@@ -8,9 +8,16 @@
 //! agent, never less of one. `Terminal` is the installed `skel` binary.
 //! Everything else is `Other`.
 //!
-//! Known limit (documented, T7): an agent that launches a process outside
-//! its own tree (e.g. through a systemd user unit) and strips its markers
-//! isn't seen as an agent. The sandbox in M2 closes that.
+//! `Terminal` also needs positive evidence: the caller's `/proc` entries
+//! were readable, it is the installed `skel` (never an empty path), and it
+//! still has a parent other than init or a user service manager (a double
+//! fork or `setsid` leaves it orphaned, and that makes it `Other`).
+//!
+//! Known limit (documented, T7; Oz chose the honest label, security review
+//! H4): a same-user agent that deliberately escapes its own process tree
+//! and strips its markers (a systemd user unit, or a new session under a
+//! fresh pty such as `script`) can still look like a terminal. Detection
+//! keeps careless agents out; the sandbox rung is the real wall.
 
 /// What the key holder read about one process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -21,6 +28,9 @@ pub struct Proc {
     pub args: Vec<String>,
     /// The environment had an agent marker (see [`AGENT_ENV`]).
     pub agent_env: bool,
+    /// `exe`, `cmdline` or `environ` couldn't be read (say, the process
+    /// made itself non-dumpable). Such a caller is never `Terminal`.
+    pub unreadable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,20 +80,32 @@ fn base(path: &str) -> &str {
     b.split_once('.').map_or(b, |(stem, _)| stem)
 }
 
+/// How many `cmdline` arguments are looked at (interpreter flags can push
+/// the agent's script well past `argv[1]`).
+pub const MAX_ARGS: usize = 8;
+
 pub fn is_agent(p: &Proc) -> bool {
+    let args = &p.args[..p.args.len().min(MAX_ARGS)];
+    // Names count as the program (`argv[0]`, `argv[1]`) or a module after
+    // `-m`; a later plain argument named `claude.md` is just a file.
+    let named = |i: usize, a: &String| {
+        (i < 2 || args.get(i.wrapping_sub(1)).is_some_and(|prev| prev == "-m"))
+            && AGENT_NAMES.contains(&base(a))
+    };
     p.agent_env
         || AGENT_NAMES.contains(&base(&p.exe))
-        || p.args
+        || args
             .iter()
-            .take(2)
-            .any(|a| AGENT_NAMES.contains(&base(a)) || AGENT_PATHS.iter().any(|m| a.contains(m)))
+            .enumerate()
+            .any(|(i, a)| named(i, a) || AGENT_PATHS.iter().any(|m| a.contains(m)))
 }
 
 /// `caller` is the connecting process, `ancestors` its parents up to init.
-pub fn classify(caller: &Proc, ancestors: &[Proc], skel_exe: &str) -> Class {
+/// `orphaned`: the caller's parent is init or a user service manager.
+pub fn classify(caller: &Proc, ancestors: &[Proc], skel_exe: &str, orphaned: bool) -> Class {
     if is_agent(caller) || ancestors.iter().any(is_agent) {
         Class::Agent
-    } else if caller.exe == skel_exe {
+    } else if !skel_exe.is_empty() && caller.exe == skel_exe && !caller.unreadable && !orphaned {
         Class::Terminal
     } else {
         Class::Other
@@ -99,6 +121,7 @@ mod tests {
             exe: exe.into(),
             args: args.iter().map(|s| (*s).into()).collect(),
             agent_env: false,
+            unreadable: false,
         }
     }
 
@@ -109,14 +132,15 @@ mod tests {
         let shell = p("/usr/bin/bash", &["bash"]);
         let skel = p(SKEL, &["skel", "get", "x"]);
         assert_eq!(
-            classify(&skel, std::slice::from_ref(&shell), SKEL),
+            classify(&skel, std::slice::from_ref(&shell), SKEL, false),
             Class::Terminal
         );
         assert_eq!(
             classify(
                 &p("/usr/bin/python3", &["python3", "x.py"]),
                 std::slice::from_ref(&shell),
-                SKEL
+                SKEL,
+                false
             ),
             Class::Other
         );
@@ -130,30 +154,76 @@ mod tests {
             ],
         );
         assert_eq!(
-            classify(&skel, &[shell.clone(), claude, shell.clone()], SKEL),
+            classify(&skel, &[shell.clone(), claude, shell.clone()], SKEL, false),
             Class::Agent
         );
         // A native agent binary.
         assert_eq!(
-            classify(&skel, &[p("/home/oz/.local/bin/claude", &["claude"])], SKEL),
+            classify(
+                &skel,
+                &[p("/home/oz/.local/bin/claude", &["claude"])],
+                SKEL,
+                false
+            ),
             Class::Agent
         );
         assert_eq!(
-            classify(&skel, &[p("/usr/bin/aider", &["aider"])], SKEL),
+            classify(&skel, &[p("/usr/bin/aider", &["aider"])], SKEL, false),
             Class::Agent
         );
         // The marker in the environment.
         let mut marked = shell.clone();
         marked.agent_env = true;
-        assert_eq!(classify(&skel, &[marked], SKEL), Class::Agent);
+        assert_eq!(classify(&skel, &[marked], SKEL, false), Class::Agent);
         // A program merely named like a file doesn't count.
         assert_eq!(
             classify(
                 &p("/usr/bin/vim", &["vim", "notes/claude-ideas.md"]),
                 &[],
-                SKEL
+                SKEL,
+                false
             ),
             Class::Other
         );
+    }
+
+    #[test]
+    fn terminal_needs_positive_evidence() {
+        let shell = p("/usr/bin/bash", &["bash"]);
+        let skel = p(SKEL, &["skel", "get", "x"]);
+        let up = std::slice::from_ref(&shell);
+        // Orphaned (double fork, setsid): not a terminal.
+        assert_eq!(classify(&skel, &[], SKEL, true), Class::Other);
+        // Unreadable caller: not a terminal.
+        let hidden = Proc {
+            unreadable: true,
+            ..skel.clone()
+        };
+        assert_eq!(classify(&hidden, up, SKEL, false), Class::Other);
+        // skel not found next to skeletald: nobody is a terminal, and an
+        // unreadable exe ("") never matches.
+        let blank = p("", &[]);
+        assert_eq!(classify(&blank, up, "", false), Class::Other);
+        assert_eq!(classify(&skel, up, "", false), Class::Other);
+    }
+
+    #[test]
+    fn agents_behind_interpreter_flags() {
+        let skel = p(SKEL, &["skel", "get", "x"]);
+        let node = p(
+            "/usr/bin/node",
+            &[
+                "node",
+                "--enable-source-maps",
+                "--max-old-space-size=4096",
+                "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+            ],
+        );
+        assert_eq!(classify(&skel, &[node], SKEL, false), Class::Agent);
+        let py = p("/usr/bin/python3", &["python3", "-u", "-m", "aider"]);
+        assert_eq!(classify(&skel, &[py], SKEL, false), Class::Agent);
+        // A file argument named like an agent is still just a file.
+        let cat = p("/usr/bin/cat", &["cat", "-n", "claude.md"]);
+        assert_eq!(classify(&skel, &[cat], SKEL, false), Class::Terminal);
     }
 }

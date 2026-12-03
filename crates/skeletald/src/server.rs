@@ -18,6 +18,11 @@ use crate::peer::{self, Peer};
 use crate::vault::rpc;
 
 const MAX_CONNECTIONS: usize = 64;
+/// Callers that aren't `skel` share at most half the slots, so a flood of
+/// idle connections from other programs can't lock `skel` out.
+const MAX_NOT_TERMINAL: usize = MAX_CONNECTIONS / 2;
+/// A connection must say hello quickly; after that it may idle longer.
+const BEFORE_HELLO: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone)]
@@ -32,6 +37,37 @@ pub struct Server {
 }
 
 static OPEN: AtomicUsize = AtomicUsize::new(0);
+static OPEN_NOT_TERMINAL: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells the caller why it's being turned away, instead of a silent close.
+fn turn_away(stream: UnixStream, why: &str) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let mut conn = Conn::new(stream);
+    let resp = Response::err(
+        0,
+        rpc(Code::Refused, why).fix("close some connections and try again"),
+    );
+    let _ = send(&mut conn, &resp, vec![]);
+}
+
+/// Holds one connection slot of a class; frees it when dropped.
+struct Slot(&'static AtomicUsize);
+
+impl Slot {
+    fn take(counter: &'static AtomicUsize, max: usize) -> Option<Slot> {
+        if counter.fetch_add(1, Ordering::SeqCst) >= max {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Slot(counter))
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 fn class_of(c: Class) -> CallerClass {
     match c {
@@ -66,14 +102,14 @@ impl Server {
                     continue;
                 }
             };
-            if OPEN.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-                OPEN.fetch_sub(1, Ordering::SeqCst);
+            let Some(slot) = Slot::take(&OPEN, MAX_CONNECTIONS) else {
+                turn_away(stream, "skeletald has too many connections open");
                 continue;
-            }
+            };
             let me = self.clone();
             std::thread::spawn(move || {
+                let _slot = slot;
                 me.connection(stream);
-                OPEN.fetch_sub(1, Ordering::SeqCst);
             });
         }
         Ok(())
@@ -93,7 +129,19 @@ impl Server {
         if peer.uid != self.uid && peer.uid != 0 {
             return;
         }
-        let _ = stream.set_read_timeout(Some(IDLE));
+        let _not_terminal = if peer.class == Class::Terminal {
+            None
+        } else {
+            match Slot::take(&OPEN_NOT_TERMINAL, MAX_NOT_TERMINAL) {
+                Some(s) => Some(s),
+                None => {
+                    turn_away(stream, "too many connections from programs other than skel");
+                    return;
+                }
+            }
+        };
+        let _ = stream.set_read_timeout(Some(BEFORE_HELLO));
+        let timeouts = stream.try_clone().ok();
         let mut conn = Conn::new(stream);
         let mut said_hello = false;
         loop {
@@ -138,8 +186,11 @@ impl Server {
                     Err(e) => (Response::err(req.id, e), vec![]),
                 }
             };
-            if req.method == "hello" && resp.error.is_none() {
+            if req.method == "hello" && resp.error.is_none() && !said_hello {
                 said_hello = true;
+                if let Some(s) = &timeouts {
+                    let _ = s.set_read_timeout(Some(IDLE));
+                }
             }
             audit(&peer, &req.method, resp.error.as_ref());
             if send(&mut conn, &resp, out).is_err() {
