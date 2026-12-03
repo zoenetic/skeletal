@@ -196,7 +196,7 @@ pub fn seal_to(
     let (ss, ct) = recipient.encapsulate()?;
     let mut nonce = [0u8; NONCE_LEN];
     fill_random(&mut nonce)?;
-    let key = Key::from_bytes(*ss).derive(ctx::RECIPIENT_SEAL, &[]);
+    let key = Key::from_secret(&ss).derive(ctx::RECIPIENT_SEAL, &[]);
     let ad = super::lp(&[RECIPIENT_TYPE.as_bytes(), context, &recipient.fingerprint()]);
     let mut buf = Zeroizing::new(secret.to_vec());
     let tag = aead_seal(&key, &nonce, &ad, &mut buf)?;
@@ -220,7 +220,7 @@ pub fn open_from(me: &SecretKey, context: &[u8], blob: &[u8]) -> Result<Secret, 
     let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| CryptoError::Malformed)?;
     let tag: [u8; TAG_LEN] = tag.try_into().map_err(|_| CryptoError::Malformed)?;
     let ss = me.decapsulate(ct);
-    let key = Key::from_bytes(*ss).derive(ctx::RECIPIENT_SEAL, &[]);
+    let key = Key::from_secret(&ss).derive(ctx::RECIPIENT_SEAL, &[]);
     let ad = super::lp(&[
         RECIPIENT_TYPE.as_bytes(),
         context,
