@@ -99,6 +99,14 @@ impl Key {
         Key(bytes)
     }
 
+    /// Copies a key out of a buffer the caller wipes (such as a
+    /// `Zeroizing` array), without leaving another copy behind.
+    pub fn from_secret(bytes: &[u8; KEY_LEN]) -> Key {
+        let mut k = Key([0; KEY_LEN]);
+        k.0.copy_from_slice(bytes);
+        k
+    }
+
     /// A fresh random key from the OS.
     pub fn random() -> Result<Key, CryptoError> {
         let mut k = [0u8; KEY_LEN];
