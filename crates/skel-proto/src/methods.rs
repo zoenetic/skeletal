@@ -310,6 +310,13 @@ method!(ItemDelete, "item.delete", PathParams, Empty);
 pub struct PurgeResult {
     pub versions: u32,
     pub backups: u32,
+    /// Old store objects that couldn't go yet: another device's unmerged
+    /// state still names them, or the clean-up failed. Purging again later
+    /// finishes the job.
+    #[serde(default)]
+    pub store_left: u32,
+    #[serde(default)]
+    pub store_error: Option<String>,
 }
 
 method!(ItemPurge, "item.purge", PathParams, PurgeResult);
