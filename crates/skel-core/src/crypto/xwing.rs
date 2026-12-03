@@ -103,7 +103,7 @@ impl SecretKey {
 
     /// Recovers the shared secret. ML-KEM rejects implicitly: a tampered
     /// ciphertext yields an unrelated secret, which then fails the AEAD.
-    pub fn decapsulate(&self, ct: &[u8; CIPHERTEXT_LEN]) -> [u8; 32] {
+    pub fn decapsulate(&self, ct: &[u8; CIPHERTEXT_LEN]) -> Zeroizing<[u8; 32]> {
         let e = self.expand();
         let mut ct_m = [0u8; MLKEM_CT_LEN];
         ct_m.copy_from_slice(&ct[..MLKEM_CT_LEN]);
@@ -115,14 +115,19 @@ impl SecretKey {
     }
 }
 
-fn combine(ss_m: &[u8; 32], ss_x: &[u8; 32], ct_x: &[u8; 32], pk_x: &[u8; 32]) -> [u8; 32] {
+fn combine(
+    ss_m: &[u8; 32],
+    ss_x: &[u8; 32],
+    ct_x: &[u8; 32],
+    pk_x: &[u8; 32],
+) -> Zeroizing<[u8; 32]> {
     let mut input = Zeroizing::new([0u8; 32 * 4 + 6]);
     input[..32].copy_from_slice(ss_m);
     input[32..64].copy_from_slice(ss_x);
     input[64..96].copy_from_slice(ct_x);
     input[96..128].copy_from_slice(pk_x);
     input[128..].copy_from_slice(LABEL);
-    libcrux_sha3::sha256(&input[..])
+    Zeroizing::new(libcrux_sha3::sha256(&input[..]))
 }
 
 impl PublicKey {
@@ -146,15 +151,15 @@ impl PublicKey {
         *blake3::hash(&self.0).as_bytes()
     }
 
-    pub fn encapsulate(&self) -> Result<([u8; 32], [u8; CIPHERTEXT_LEN]), CryptoError> {
+    pub fn encapsulate(&self) -> Result<(Zeroizing<[u8; 32]>, [u8; CIPHERTEXT_LEN]), CryptoError> {
         let mut eseed = Zeroizing::new([0u8; 64]);
         fill_random(&mut eseed[..])?;
         Ok(self.encapsulate_derand(&eseed))
     }
 
-    /// Deterministic encapsulation, for test vectors only.
-    #[doc(hidden)]
-    pub fn encapsulate_derand(&self, eseed: &[u8; 64]) -> ([u8; 32], [u8; CIPHERTEXT_LEN]) {
+    /// Deterministic encapsulation. Private so no caller can reuse the
+    /// randomness; the draft vectors test it from inside this module.
+    fn encapsulate_derand(&self, eseed: &[u8; 64]) -> (Zeroizing<[u8; 32]>, [u8; CIPHERTEXT_LEN]) {
         let mut pk_m = [0u8; MLKEM_PK_LEN];
         pk_m.copy_from_slice(&self.0[..MLKEM_PK_LEN]);
         let mut pk_x = [0u8; 32];
@@ -191,7 +196,7 @@ pub fn seal_to(
     let (ss, ct) = recipient.encapsulate()?;
     let mut nonce = [0u8; NONCE_LEN];
     fill_random(&mut nonce)?;
-    let key = Key::from_bytes(ss).derive(ctx::RECIPIENT_SEAL, &[]);
+    let key = Key::from_secret(&ss).derive(ctx::RECIPIENT_SEAL, &[]);
     let ad = super::lp(&[RECIPIENT_TYPE.as_bytes(), context, &recipient.fingerprint()]);
     let mut buf = Zeroizing::new(secret.to_vec());
     let tag = aead_seal(&key, &nonce, &ad, &mut buf)?;
@@ -214,8 +219,8 @@ pub fn open_from(me: &SecretKey, context: &[u8], blob: &[u8]) -> Result<Secret, 
     let ct: &[u8; CIPHERTEXT_LEN] = ct.try_into().map_err(|_| CryptoError::Malformed)?;
     let nonce: [u8; NONCE_LEN] = nonce.try_into().map_err(|_| CryptoError::Malformed)?;
     let tag: [u8; TAG_LEN] = tag.try_into().map_err(|_| CryptoError::Malformed)?;
-    let ss = Zeroizing::new(me.decapsulate(ct));
-    let key = Key::from_bytes(*ss).derive(ctx::RECIPIENT_SEAL, &[]);
+    let ss = me.decapsulate(ct);
+    let key = Key::from_secret(&ss).derive(ctx::RECIPIENT_SEAL, &[]);
     let ad = super::lp(&[
         RECIPIENT_TYPE.as_bytes(),
         context,
