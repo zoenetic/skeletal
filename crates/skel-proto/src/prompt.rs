@@ -25,6 +25,16 @@ pub const SHOWN_CONTEXT: &str = "skeletal/prompt-shown/v1";
 /// Most choices a prompt may offer.
 pub const MAX_CHOICES: usize = 4;
 
+/// Longest text of each kind, in bytes. A prompt this long is a bug or an
+/// attempt to push what matters off screen; either way it isn't drawn.
+pub const MAX_TITLE: usize = 120;
+pub const MAX_DETAIL: usize = 300;
+pub const MAX_COMMAND: usize = 400;
+pub const MAX_FROM: usize = 120;
+pub const MAX_LABEL: usize = 32;
+pub const MAX_NAMES: usize = 16;
+pub const MAX_NAME: usize = 128;
+
 /// Which window shape to draw (mockups, canvas row "Milestone 2").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -43,8 +53,9 @@ pub struct Choice {
     pub id: String,
     /// Button text.
     pub label: String,
-    /// The default button (drawn as the primary one). Never the risky
-    /// choice: focus starts on the first choice, which is the safe one.
+    /// Drawn as the suggested button. Only a colour: keyboard focus always
+    /// starts on the first choice, which must be the safe one. Never on a
+    /// `danger` choice.
     #[serde(default)]
     pub primary: bool,
     /// Drawn as destructive (purge, delete).
@@ -64,7 +75,8 @@ pub struct Show {
     /// A second line, e.g. the folder it's asking from.
     #[serde(default)]
     pub detail: Option<String>,
-    /// The command it will run, shown as code.
+    /// The command it will run, shown as code, verbatim, with any escape
+    /// drawn visibly. The only field that may hold newlines.
     #[serde(default)]
     pub command: Option<String>,
     /// Variable names or item paths involved. Never values.
@@ -72,7 +84,8 @@ pub struct Show {
     pub names: Vec<String>,
     /// Who is asking, as skeletald decided it (never what the client says).
     pub from: String,
-    /// The safe choice first.
+    /// The safe choice first: it has focus when the window opens, so Enter
+    /// on a prompt you didn't expect does nothing harmful.
     pub choices: Vec<Choice>,
 }
 
@@ -89,8 +102,11 @@ pub struct Answer {
 }
 
 impl Show {
-    /// Checks a show is drawable: right version, 1 to [`MAX_CHOICES`]
-    /// choices with distinct ids, at most one primary.
+    /// Checks a show is drawable: right version; 1 to [`MAX_CHOICES`]
+    /// choices with distinct ids, the first not `danger`, at most one
+    /// primary and never a `danger` one; every text within its limit and
+    /// free of control, bidi and invisible format characters (newlines
+    /// only in `command`), so what you approve reads as what runs.
     pub fn check(&self) -> Result<(), &'static str> {
         if self.version != VERSION {
             return Err("unknown prompt version");
@@ -99,15 +115,72 @@ impl Show {
             return Err("a prompt needs 1 to 4 choices");
         }
         for (i, c) in self.choices.iter().enumerate() {
-            if c.id.is_empty() || self.choices[..i].iter().any(|d| d.id == c.id) {
-                return Err("choice ids must be distinct and not empty");
+            if c.id.is_empty()
+                || c.id.len() > MAX_LABEL
+                || self.choices[..i].iter().any(|d| d.id == c.id)
+            {
+                return Err("choice ids must be distinct, short and not empty");
             }
+            text(&c.id, MAX_LABEL, false)?;
+            text(&c.label, MAX_LABEL, false)?;
+            if c.label.is_empty() {
+                return Err("a choice needs a label");
+            }
+            if c.primary && c.danger {
+                return Err("a risky choice is never the primary one");
+            }
+        }
+        if self.choices[0].danger {
+            return Err("the first choice must be the safe one");
         }
         if self.choices.iter().filter(|c| c.primary).count() > 1 {
             return Err("at most one primary choice");
         }
+        text(&self.id, MAX_LABEL, false)?;
+        text(&self.title, MAX_TITLE, false)?;
+        if self.title.is_empty() {
+            return Err("a prompt needs a title");
+        }
+        if let Some(d) = &self.detail {
+            text(d, MAX_DETAIL, false)?;
+        }
+        if let Some(c) = &self.command {
+            text(c, MAX_COMMAND, true)?;
+        }
+        text(&self.from, MAX_FROM, false)?;
+        if self.names.len() > MAX_NAMES {
+            return Err("too many names to show");
+        }
+        for n in &self.names {
+            text(n, MAX_NAME, false)?;
+        }
         Ok(())
     }
+}
+
+/// Checks one piece of text is short and draws as what it says.
+fn text(s: &str, max: usize, newlines: bool) -> Result<(), &'static str> {
+    if s.len() > max {
+        return Err("text too long to show");
+    }
+    if s.chars().any(|c| !(newlines && c == '\n') && hidden(c)) {
+        return Err("text has control or invisible characters");
+    }
+    Ok(())
+}
+
+/// Characters that don't draw as themselves: controls, bidi overrides and
+/// isolates, zero-width and other format characters.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{061C}' | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}')
 }
 
 /// The hash of exactly what a prompt was asked to draw: BLAKE3 of its JSON
@@ -210,6 +283,67 @@ mod tests {
         assert!(s.check().is_err());
         let mut s = sample();
         s.version = 2;
+        assert!(s.check().is_err());
+    }
+
+    #[test]
+    fn the_safe_choice_comes_first() {
+        let mut s = sample();
+        s.choices[0].danger = true;
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.choices[1].danger = true;
+        assert!(s.check().is_err(), "primary and danger together");
+        s.choices[1].primary = false;
+        assert_eq!(s.check(), Ok(()));
+    }
+
+    #[test]
+    fn text_draws_as_what_it_says() {
+        let bad = [
+            "python deploy.py\u{202E}yp.ecnalab",
+            "ok\rrm -rf ~",
+            "a\u{200B}b",
+            "a\u{2066}b\u{2069}",
+            "esc\x1b[2Jx",
+            "tag\u{E0041}",
+        ];
+        for t in bad {
+            let mut s = sample();
+            s.command = Some(t.into());
+            assert!(s.check().is_err(), "command {t:?}");
+            let mut s = sample();
+            s.title = t.into();
+            assert!(s.check().is_err(), "title {t:?}");
+        }
+        // Newlines only in the command.
+        let mut s = sample();
+        s.command = Some("set -e\npython deploy.py".into());
+        assert_eq!(s.check(), Ok(()));
+        s.detail = Some("a\nb".into());
+        assert!(s.check().is_err());
+        // Every field has a limit.
+        let long = |n| "x".repeat(n + 1);
+        let mut s = sample();
+        s.command = Some(long(MAX_COMMAND));
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.title = long(MAX_TITLE);
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.detail = Some(long(MAX_DETAIL));
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.from = long(MAX_FROM);
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.choices[0].label = long(MAX_LABEL);
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.names = vec!["A".into(); MAX_NAMES + 1];
+        assert!(s.check().is_err());
+        let mut s = sample();
+        s.names = vec![long(MAX_NAME)];
         assert!(s.check().is_err());
     }
 
