@@ -31,6 +31,8 @@ pub struct Server {
     pub keyholder: Arc<Mutex<Keyholder>>,
     /// Every call is written here before it's answered (KH-8).
     pub audit: Arc<AuditLog>,
+    /// Draws Skeletal's own prompts (K1). Used by gestures and approvals.
+    pub prompter: Arc<dyn crate::prompt::Prompter>,
     /// Set when logind asked for the keys to go while a request held them
     /// (see [`crate::session::drop_keys`]).
     pub drop_pending: Arc<std::sync::atomic::AtomicBool>,

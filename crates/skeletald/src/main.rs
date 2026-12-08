@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use skel_chip::Argon2Params;
 use skeletald::home::Home;
 use skeletald::keyholder::{Config, Keyholder};
+use skeletald::prompt::{NoPrompter, ProcessPrompter, Prompter};
 use skeletald::server::Server;
 use skeletald::session;
 
@@ -98,9 +99,21 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("can't open the audit log: {e}")));
     let drop_pending = Arc::new(AtomicBool::new(false));
     watch_session(Arc::clone(&keyholder), Arc::clone(&drop_pending));
+    // Skeletal's own prompts come from skel-prompt, installed next to us.
+    let prompter: Arc<dyn Prompter> = match std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("skel-prompt")))
+        .filter(|p| p.exists())
+    {
+        Some(p) => Arc::new(ProcessPrompter::new(p)),
+        None => Arc::new(NoPrompter(
+            "skel-prompt isn't installed next to skeletald".into(),
+        )),
+    };
     let server = Server {
         keyholder,
         audit,
+        prompter,
         drop_pending,
         skel_exe,
         uid: rustix::process::getuid().as_raw(),

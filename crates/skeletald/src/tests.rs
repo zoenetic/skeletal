@@ -49,6 +49,7 @@ fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
     let server = Server {
         drop_pending: Default::default(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
+        prompter: Arc::new(crate::prompt::NoPrompter("no desktop in tests".into())),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -409,6 +410,7 @@ fn hello_comes_first_and_schema_is_strict() {
     let server = Server {
         drop_pending: Default::default(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
+        prompter: Arc::new(crate::prompt::NoPrompter("no desktop in tests".into())),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -848,6 +850,7 @@ fn a_drop_during_a_request_happens_before_the_next_one() {
     let server = Server {
         drop_pending: pending.clone(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
+        prompter: Arc::new(crate::prompt::NoPrompter("no desktop in tests".into())),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),

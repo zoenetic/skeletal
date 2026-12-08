@@ -1449,6 +1449,7 @@ dependencies = [
 name = "skel-proto"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "rustix",
  "serde",
  "serde_json",
