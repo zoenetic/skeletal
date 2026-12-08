@@ -137,22 +137,43 @@ pub fn verify(chain: &[Linked]) -> Result<(), Break> {
     Ok(())
 }
 
-/// What the log keeps of a command line: the program's file name and its
-/// first few arguments, each cut short. These come from the caller's own
-/// argv (already visible in `ps`); Skeletal's values travel in the
-/// environment, never in argv. Control characters become `?`.
+/// What the log keeps of a command line: the program's file name, then
+/// at most [`MAX_ARGS`] leading arguments that look like a subcommand
+/// (`test`, `github-mcp`) or a script (`fetch.py`, `bin/serve`), stopping
+/// at the first one that doesn't. Flags, `key=value`, anything with a
+/// digit, capital or `_` outside a script name, and anything long never
+/// get in, so a secret passed as an
+/// argument (`-pPASS`, `--token=…`, `Bearer …`) stays out of the log.
 pub fn short_command(argv: &[String]) -> Option<String> {
     let prog = argv.first()?;
     let prog = prog.rsplit('/').next().unwrap_or(prog);
     let mut out = clean(prog, MAX_ARG);
     for a in argv.iter().skip(1).take(MAX_ARGS) {
+        if !plain_arg(a) {
+            break;
+        }
         out.push(' ');
-        out.push_str(&clean(a, MAX_ARG));
-    }
-    if argv.len() > MAX_ARGS + 1 {
-        out.push_str(" …");
+        out.push_str(a);
     }
     Some(cut(&out, MAX_COMMAND))
+}
+
+/// Script extensions an argument may end in.
+const SCRIPTS: &[&str] = &[
+    ".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".rb", ".pl", ".lua", ".php",
+];
+
+fn plain_arg(a: &str) -> bool {
+    if a.is_empty() || a.len() > 32 || a.starts_with('-') {
+        return false;
+    }
+    // Subcommands: lowercase words joined by `-`. No `_`, digits or
+    // capitals, which is what most tokens are made of.
+    let word = a.len() <= 20 && a.chars().all(|c| c.is_ascii_lowercase() || c == '-');
+    let script = SCRIPTS.iter().any(|e| a.ends_with(e))
+        && a.chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | '.' | '/'));
+    word || script
 }
 
 fn clean(s: &str, max: usize) -> String {
@@ -261,17 +282,35 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
+        assert_eq!(short_command(&argv).as_deref(), Some("python3 fetch.py"));
+        let v = |a: &[&str]| -> Vec<String> { a.iter().map(|s| s.to_string()).collect() };
         assert_eq!(
-            short_command(&argv).as_deref(),
-            Some("python3 fetch.py --since 7d")
+            short_command(&v(&["npx", "github-mcp"])).as_deref(),
+            Some("npx github-mcp")
         );
-        let many: Vec<String> = (0..10).map(|i| format!("a{i}")).collect();
-        assert_eq!(short_command(&many).as_deref(), Some("a0 a1 a2 a3 a4 …"));
-        let long = vec!["x".into(), "y".repeat(500)];
-        let c = short_command(&long).unwrap();
-        assert!(c.len() <= MAX_COMMAND && c.ends_with('…'));
-        let ctl = vec!["echo".into(), "a\x1b[31mb\nc".into()];
-        assert_eq!(short_command(&ctl).as_deref(), Some("echo a?[31mb?c"));
+        assert_eq!(
+            short_command(&v(&["cargo", "test", "-p", "x"])).as_deref(),
+            Some("cargo test")
+        );
+        let many: Vec<String> = std::iter::once("x".to_string())
+            .chain((0..10).map(|_| "a".to_string()))
+            .collect();
+        assert_eq!(short_command(&many).as_deref(), Some("x a a a a"));
+        // Secrets passed as arguments never get in.
+        for secret in [
+            v(&["curl", "-H", "Authorization: Bearer abc123"]),
+            v(&["mysql", "-pHunter2"]),
+            v(&["tool", "--token=sk_live_42"]),
+            v(&["tool", "sk_live_abcdef"]),
+            v(&["tool", "ghp_abcdefghijklmnopqrstuvwxyzABCD"]),
+            v(&["tool", "TOKEN=abc"]),
+            v(&["tool", "hunter2"]),
+        ] {
+            let c = short_command(&secret).unwrap();
+            assert_eq!(c, secret[0], "{secret:?}");
+        }
+        let ctl = vec!["ec\x1bho".into(), "a\nb".into()];
+        assert_eq!(short_command(&ctl).as_deref(), Some("ec?ho"));
         assert_eq!(short_command(&[]), None);
         let wide = vec!["é".repeat(100)];
         assert!(short_command(&wide).unwrap().len() <= MAX_ARG);

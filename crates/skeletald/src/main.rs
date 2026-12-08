@@ -114,6 +114,7 @@ fn main() {
         keyholder,
         audit,
         prompter,
+        refusals: Default::default(),
         drop_pending,
         skel_exe,
         uid: rustix::process::getuid().as_raw(),

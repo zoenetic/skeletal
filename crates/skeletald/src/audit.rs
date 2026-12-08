@@ -5,8 +5,11 @@
 //! If the line can't be written, a call that would hand out a value is
 //! refused instead (fail closed). Names and callers only, never values.
 //!
-//! At 8 MiB the file moves to `audit.log.1` (replacing the older one) and
-//! the chain carries on in a new file, so the last 8 to 16 MiB are kept.
+//! At 8 MiB the file moves to `audit.log.1` (older ones shift to `.2` and
+//! `.3`) and the chain carries on in a new file. When `.3` has to go, the
+//! new file starts with an `audit.dropped` entry naming what went, and
+//! `audit.head` records where the kept chain now starts, so entries
+//! removed any other way show up as a break.
 
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -21,7 +24,10 @@ use skel_store::{from_hex, hex};
 use crate::home::Home;
 
 const FILE: &str = "audit.log";
-const OLD: &str = "audit.log.1";
+/// Older files, newest first.
+const OLD: [&str; 3] = ["audit.log.1", "audit.log.2", "audit.log.3"];
+/// `<seq> <prev hash>` of the oldest entry kept.
+const HEAD: &str = "audit.head";
 const ROTATE_AT: u64 = 8 * 1024 * 1024;
 /// Never read more than this of one file (the cap plus a margin).
 const MAX_READ: usize = 32 * 1024 * 1024;
@@ -102,11 +108,20 @@ struct Tail {
     prev: [u8; 32],
 }
 
+/// Raw bytes of every kept file, oldest first, plus the head record.
+struct Files {
+    head: Option<Vec<u8>>,
+    files: Vec<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub struct AuditLog {
     dir: PathBuf,
     rotate_at: u64,
     tail: Mutex<Tail>,
+    /// Tests only: make every write fail.
+    #[cfg(test)]
+    pub(crate) fail_writes: std::sync::atomic::AtomicBool,
 }
 
 impl AuditLog {
@@ -126,6 +141,8 @@ impl AuditLog {
                 seq: 0,
                 prev: GENESIS,
             }),
+            #[cfg(test)]
+            fail_writes: Default::default(),
         };
         let r = log.read()?;
         if let Some(seq) = r.broken_at {
@@ -149,8 +166,22 @@ impl AuditLog {
 
     /// Appends one entry; `seq` is filled in here. Returns the error if
     /// the line couldn't be written, so the caller can fail closed.
-    pub fn record(&self, mut e: Entry) -> std::io::Result<u64> {
+    pub fn record(&self, e: Entry) -> std::io::Result<u64> {
         let mut t = self.lock();
+        let seq = self.append(&mut t, e)?;
+        let len = std::fs::metadata(self.path()).map_or(0, |m| m.len());
+        if len >= self.rotate_at
+            && let Err(e) = self.rotate(&mut t)
+        {
+            eprintln!("skeletald: couldn't rotate the audit log: {e}");
+        }
+        Ok(seq)
+    }
+
+    /// Writes one line. A line left cut short by a crash is ended first,
+    /// and a failed write is cut back off, so one bad write never glues
+    /// itself to the next entry.
+    fn append(&self, t: &mut Tail, mut e: Entry) -> std::io::Result<u64> {
         e.seq = t.seq + 1;
         let hash = e.hash(&t.prev);
         let linked = Linked {
@@ -160,42 +191,112 @@ impl AuditLog {
         };
         let mut line = serde_json::to_vec(&Line::from(&linked)).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let path = self.path();
         let mut f = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
-            .open(&path)?;
-        // One write per line, so a crash can only cut the last line short.
-        f.write_all(&line)?;
+            .open(self.path())?;
+        let before = f.metadata()?.len();
+        if before > 0 && !ends_with_newline(&f, before)? {
+            line.insert(0, b'\n');
+        }
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("test: writes fail"));
+        }
+        // One write per line.
+        if let Err(err) = f.write_all(&line) {
+            let _ = f.set_len(before);
+            return Err(err);
+        }
         t.seq = linked.entry.seq;
         t.prev = hash;
-        if f.metadata().map(|m| m.len()).unwrap_or(0) >= self.rotate_at {
-            drop(f);
-            if let Err(e) = std::fs::rename(&path, self.dir.join(OLD)) {
-                eprintln!("skeletald: couldn't rotate the audit log: {e}");
-            }
-        }
         Ok(linked.entry.seq)
     }
 
-    /// Everything kept, oldest first, checked as one chain.
-    pub fn read(&self) -> std::io::Result<Read> {
-        let _t = self.lock();
-        let mut out = Read::default();
-        let mut lines = Vec::new();
-        for name in [OLD, FILE] {
-            if let Some(bytes) = read_file(&self.dir.join(name))? {
-                lines.extend(
-                    bytes
-                        .split(|b| *b == b'\n')
-                        .filter(|l| !l.is_empty())
-                        .map(<[u8]>::to_vec),
-                );
+    /// Shifts the files along. If the oldest has to go, the new file
+    /// starts with an entry saying which entries went, and the head record
+    /// moves to the oldest entry still kept.
+    fn rotate(&self, t: &mut Tail) -> std::io::Result<()> {
+        let oldest = self.dir.join(OLD[OLD.len() - 1]);
+        let dropped = match read_file(&oldest)? {
+            Some(bytes) => last_seq(&bytes),
+            None => None,
+        };
+        for w in (1..OLD.len()).rev() {
+            let from = self.dir.join(OLD[w - 1]);
+            if from.exists() {
+                std::fs::rename(&from, self.dir.join(OLD[w]))?;
             }
         }
+        std::fs::rename(self.path(), self.dir.join(OLD[0]))?;
+        if let Some(upto) = dropped {
+            // The oldest file kept now starts the chain.
+            if let Some(bytes) = read_file(&oldest)?
+                && let Some(first) = bytes
+                    .split(|b| *b == b'\n')
+                    .find(|l| !l.is_empty())
+                    .and_then(|l| serde_json::from_slice::<Line>(l).ok())
+            {
+                let head = format!("{} {}\n", first.seq, first.prev);
+                skel_store::folder::write_atomic(&self.dir.join(HEAD), head.as_bytes())?;
+            }
+            self.append(
+                t,
+                Entry {
+                    time: crate::keyholder::now(),
+                    class: "skeletald".into(),
+                    pid: std::process::id() as i32,
+                    method: "audit.dropped".into(),
+                    target: Some(format!("entries up to {upto}")),
+                    outcome: "ok".into(),
+                    ..Entry::default()
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Whether a line could be written now: the file opens for appending.
+    pub fn writable(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("test: writes fail"));
+        }
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(self.path())
+            .map(|_| ())
+    }
+
+    /// Raw bytes, read under the lock so a rotation can't happen halfway.
+    fn files(&self) -> std::io::Result<Files> {
+        let _t = self.lock();
+        let head = read_file(&self.dir.join(HEAD))?;
+        let mut files = Vec::new();
+        for name in OLD.iter().rev().chain([&FILE]) {
+            if let Some(bytes) = read_file(&self.dir.join(name))? {
+                files.push(bytes);
+            }
+        }
+        Ok(Files { head, files })
+    }
+
+    /// Everything kept, oldest first, checked as one chain. The first
+    /// entry must be entry 1, or the one `audit.head` names.
+    pub fn read(&self) -> std::io::Result<Read> {
+        let raw = self.files()?;
+        let mut out = Read::default();
+        let lines = raw
+            .files
+            .iter()
+            .flat_map(|b| b.split(|c| *c == b'\n'))
+            .filter(|l| !l.is_empty());
         for l in lines {
-            match serde_json::from_slice::<Line>(&l)
+            match serde_json::from_slice::<Line>(l)
                 .ok()
                 .and_then(Line::into_linked)
             {
@@ -206,12 +307,43 @@ impl AuditLog {
                 }
             }
         }
+        if let Some(first) = out.entries.first() {
+            let (seq, prev) = match raw.head.as_deref().and_then(parse_head) {
+                Some(h) => h,
+                None => (1, GENESIS),
+            };
+            if first.entry.seq != seq || first.prev != prev {
+                out.broken_at = Some(first.entry.seq);
+            }
+        }
         if let Err(b) = audit::verify(&out.entries) {
             let seq = b.seq();
             out.broken_at = Some(out.broken_at.map_or(seq, |s| s.min(seq)));
         }
         Ok(out)
     }
+}
+
+fn parse_head(b: &[u8]) -> Option<(u64, [u8; 32])> {
+    let s = std::str::from_utf8(b).ok()?.trim_end();
+    let (seq, prev) = s.split_once(' ')?;
+    Some((seq.parse().ok()?, from_hex(prev)?))
+}
+
+/// The `seq` of the last whole entry in a file.
+fn last_seq(bytes: &[u8]) -> Option<u64> {
+    bytes
+        .split(|b| *b == b'\n')
+        .rev()
+        .find_map(|l| serde_json::from_slice::<Line>(l).ok())
+        .map(|l| l.seq)
+}
+
+fn ends_with_newline(f: &std::fs::File, len: u64) -> std::io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut b = [0u8; 1];
+    f.read_exact_at(&mut b, len - 1)?;
+    Ok(b[0] == b'\n')
 }
 
 fn read_file(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -296,21 +428,65 @@ mod tests {
     }
 
     #[test]
-    fn rotation_keeps_the_chain() {
+    fn rotation_keeps_the_chain_and_says_what_went() {
         let d = tmp();
         let mut log = AuditLog::open_in(d.clone()).unwrap();
         log.rotate_at = 600;
-        for m in ["one", "two", "three", "four", "five"] {
-            log.record(entry(m)).unwrap();
+        for i in 0..40 {
+            log.record(entry(&format!("m{i}"))).unwrap();
         }
-        assert!(d.join(OLD).exists());
+        for f in OLD {
+            assert!(d.join(f).exists(), "{f}");
+        }
         let r = log.read().unwrap();
         assert_eq!(r.broken_at, None);
-        assert_eq!(r.entries.last().unwrap().entry.method, "five");
+        assert!(r.entries.first().unwrap().entry.seq > 1);
+        assert!(
+            r.entries.iter().any(|e| e.entry.method == "audit.dropped"),
+            "dropping old entries is itself logged"
+        );
         // Reopening picks up where the newest file ends.
+        let last = r.entries.last().unwrap().entry.seq;
         drop(log);
         let log = AuditLog::open_in(d.clone()).unwrap();
-        assert_eq!(log.record(entry("six")).unwrap(), 6);
+        assert_eq!(log.record(entry("after")).unwrap(), last + 1);
+        // Removing the oldest file any other way is a break.
+        std::fs::remove_file(d.join(OLD[2])).unwrap();
+        assert!(log.read().unwrap().broken_at.is_some());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_cut_off_line_doesnt_swallow_the_next_entry() {
+        let d = tmp();
+        let log = AuditLog::open_in(d.clone()).unwrap();
+        log.record(entry("a")).unwrap();
+        let mut f = OpenOptions::new().append(true).open(d.join(FILE)).unwrap();
+        f.write_all(b"{\"seq\":2,").unwrap();
+        drop(f);
+        let log = AuditLog::open_in(d.clone()).unwrap();
+        log.record(entry("b")).unwrap();
+        let r = log.read().unwrap();
+        let methods: Vec<_> = r.entries.iter().map(|e| e.entry.method.as_str()).collect();
+        assert_eq!(methods, ["a", "b"]);
+        // The junk line is still reported.
+        assert_eq!(r.broken_at, Some(2));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_behind() {
+        let d = tmp();
+        let log = AuditLog::open_in(d.clone()).unwrap();
+        log.record(entry("a")).unwrap();
+        log.fail_writes
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(log.record(entry("b")).is_err());
+        log.fail_writes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(log.record(entry("c")).unwrap(), 2);
+        let r = log.read().unwrap();
+        assert_eq!(r.broken_at, None);
         let _ = std::fs::remove_dir_all(d);
     }
 }
