@@ -31,7 +31,7 @@ pub struct Server {
     pub keyholder: Arc<Mutex<Keyholder>>,
     /// Every call is written here before it's answered (KH-8).
     pub audit: Arc<AuditLog>,
-    /// Holds back floods of refusals from one caller (see [`Refusals`]).
+    /// Holds back floods of failed calls (see [`Refusals`]).
     pub refusals: Arc<Refusals>,
     /// Set when logind asked for the keys to go while a request held them
     /// (see [`crate::session::drop_keys`]).
@@ -524,47 +524,54 @@ fn secret_names(buf: &[u8]) -> Vec<String> {
 /// Most variable names one call may name.
 const MAX_NAMES: usize = 64;
 
-/// Refusals logged per caller per minute; past that they're counted and
-/// summed up in one entry, so a loop of refused calls can't flood the log
-/// and push older entries out.
+/// Failed calls logged per caller kind per minute. Past that they're
+/// counted, and one entry sums them up when the minute ends, so a loop of
+/// refused calls (from one process or many) can't flood the log and push
+/// older entries out. Terminal callers are never held back: a wrong
+/// passphrase is always logged.
 const REFUSALS_PER_MINUTE: u32 = 30;
 const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Per-pid refusal counts: window start, logged, held back.
-#[derive(Debug, Default)]
-pub struct Refusals(Mutex<std::collections::HashMap<i32, (std::time::Instant, u32, u32)>>);
+/// Who a budget belongs to: user and caller kind.
+type Caller = (u32, &'static str);
 
-/// What to do with one refusal.
-enum Throttle {
-    /// Log it, after first logging how many were held back before it.
-    Log {
-        held_back: u32,
-    },
-    Skip,
-}
+/// Per-caller failure counts: window start, logged, held back.
+#[derive(Debug, Default)]
+pub struct Refusals(Mutex<std::collections::HashMap<Caller, (std::time::Instant, u32, u32)>>);
 
 impl Refusals {
-    fn check(&self, pid: i32) -> Throttle {
-        let now = std::time::Instant::now();
+    /// Whether to log this failure (false: it's counted instead).
+    fn admit(&self, who: Caller, now: std::time::Instant) -> bool {
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if m.len() > 4096 {
-            m.retain(|_, (start, _, held)| {
-                now.duration_since(*start) < REFUSAL_WINDOW || *held > 0
-            });
-        }
-        let e = m.entry(pid).or_insert((now, 0, 0));
-        let mut held_back = 0;
+        let e = m.entry(who).or_insert((now, 0, 0));
         if now.duration_since(e.0) >= REFUSAL_WINDOW {
-            held_back = e.2;
+            // `due` writes the count before this runs.
             *e = (now, 0, 0);
         }
         if e.1 < REFUSALS_PER_MINUTE {
             e.1 += 1;
-            Throttle::Log { held_back }
+            true
         } else {
             e.2 += 1;
-            Throttle::Skip
+            false
         }
+    }
+
+    /// Callers whose minute has ended with failures held back, and how
+    /// many; their windows close.
+    fn due(&self, now: std::time::Instant) -> Vec<(Caller, u32)> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        m.retain(|who, (start, _, held)| {
+            if now.duration_since(*start) < REFUSAL_WINDOW {
+                return true;
+            }
+            if *held > 0 {
+                out.push((*who, *held));
+            }
+            false
+        });
+        out
     }
 }
 
@@ -592,23 +599,23 @@ impl Server {
         if err.is_none() && quiet(method) {
             return Ok(());
         }
-        if err.is_some() {
-            match self.refusals.check(peer.pid) {
-                Throttle::Skip => return Ok(()),
-                Throttle::Log { held_back: 0 } => {}
-                Throttle::Log { held_back } => {
-                    self.audit.record(skel_core::audit::Entry {
-                        time: crate::keyholder::now(),
-                        class: class.to_owned(),
-                        pid: peer.pid,
-                        exe: peer.exe.clone(),
-                        method: "refusals".into(),
-                        command: Some(format!("{held_back} more refusals not logged")),
-                        outcome: "SKEL-E320".into(),
-                        ..skel_core::audit::Entry::default()
-                    })?;
-                }
-            }
+        let now = std::time::Instant::now();
+        for ((uid, class), held) in self.refusals.due(now) {
+            self.audit.record(skel_core::audit::Entry {
+                time: crate::keyholder::now(),
+                class: class.to_owned(),
+                method: "refusals".into(),
+                target: Some(format!("uid {uid}")),
+                command: Some(format!("{held} more failed calls not logged")),
+                outcome: "SKEL-E320".into(),
+                ..skel_core::audit::Entry::default()
+            })?;
+        }
+        if err.is_some()
+            && peer.class != Class::Terminal
+            && !self.refusals.admit((peer.uid, class), now)
+        {
+            return Ok(());
         }
         self.audit
             .record(skel_core::audit::Entry {
@@ -629,7 +636,9 @@ impl Server {
     /// Refuses up front when the audit log can't be written, so a change
     /// isn't made unlogged. Routine reads skip the check.
     fn audit_ready(&self, method: &str) -> Result<(), RpcError> {
-        if quiet(method) {
+        // Reading the log changes nothing, and is how you'd find out why
+        // it can't be written.
+        if quiet(method) || method == "audit.list" {
             return Ok(());
         }
         self.audit.writable().map_err(|e| {
@@ -637,7 +646,7 @@ impl Server {
                 Code::Internal,
                 format!("can't write the audit log ({e}), so nothing was done"),
             )
-            .fix("check the disk isn't full, then try again")
+            .fix("check ~/.skeletal/state can be written, then try again")
         })
     }
 
@@ -679,5 +688,29 @@ impl Server {
             entries,
             broken_at: r.broken_at,
         })
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_budget_is_per_caller_kind_and_sums_up_when_the_minute_ends() {
+        let r = Refusals::default();
+        let t0 = Instant::now();
+        let agent = (1000, "agent");
+        let logged = (0..40).filter(|_| r.admit(agent, t0)).count();
+        assert_eq!(logged, REFUSALS_PER_MINUTE as usize);
+        // Another kind of caller has its own budget.
+        assert!(r.admit((1000, "other"), t0));
+        // Nothing is due until the minute ends.
+        assert!(r.due(t0 + Duration::from_secs(30)).is_empty());
+        let later = t0 + REFUSAL_WINDOW;
+        assert_eq!(r.due(later), vec![(agent, 10)]);
+        // The window starts afresh, and nothing is summed twice.
+        assert!(r.admit(agent, later));
+        assert!(r.due(later).is_empty());
     }
 }

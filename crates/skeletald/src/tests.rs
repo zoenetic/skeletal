@@ -45,11 +45,20 @@ fn keyholder(home: &TempHome) -> Arc<Mutex<Keyholder>> {
 }
 
 fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
+    connect_with(kh, class, Default::default())
+}
+
+/// Like [`connect`], sharing the server-wide refusal budget.
+fn connect_with(
+    kh: &Arc<Mutex<Keyholder>>,
+    class: Class,
+    refusals: Arc<crate::server::Refusals>,
+) -> Client {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
         drop_pending: Default::default(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
-        refusals: Default::default(),
+        refusals,
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -1006,7 +1015,8 @@ fn a_flood_of_refusals_is_summed_up() {
     let kh = keyholder(&home);
     let mut t = connect(&kh, Class::Terminal);
     init(&mut t);
-    let mut agent = connect(&kh, Class::Agent);
+    let budget = Arc::<crate::server::Refusals>::default();
+    let mut agent = connect_with(&kh, Class::Agent, budget.clone());
     for _ in 0..200 {
         let _ = agent.call::<ItemGet>(
             &PathParams {
@@ -1024,4 +1034,51 @@ fn a_flood_of_refusals_is_summed_up() {
         .filter(|e| e.class == "agent" && e.method == "item.get")
         .count();
     assert!(refused <= 30, "{refused}");
+    // New processes don't get a new budget.
+    let mut again = connect_with(&kh, Class::Agent, budget);
+    for _ in 0..10 {
+        let _ = again.call::<ItemGet>(
+            &PathParams {
+                path: "personal/x".into(),
+            },
+            &[],
+        );
+    }
+    let (r, _) = t
+        .call::<AuditList>(&AuditListParams::default(), &[])
+        .unwrap();
+    let refused = r
+        .entries
+        .iter()
+        .filter(|e| e.class == "agent" && e.method == "item.get")
+        .count();
+    assert!(refused <= 30, "{refused}");
+}
+
+/// A terminal's failures are never held back: wrong passphrases stay
+/// visible however many there are.
+#[test]
+fn a_terminals_failures_are_all_logged() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    for _ in 0..40 {
+        assert!(get(&mut t, "personal/missing").is_err());
+    }
+    let (r, _) = t
+        .call::<AuditList>(
+            &AuditListParams {
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    let failed = r
+        .entries
+        .iter()
+        .filter(|e| e.class == "terminal" && e.method == "item.get" && e.outcome != "ok")
+        .count();
+    assert_eq!(failed, 40);
 }

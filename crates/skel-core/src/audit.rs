@@ -138,42 +138,78 @@ pub fn verify(chain: &[Linked]) -> Result<(), Break> {
 }
 
 /// What the log keeps of a command line: the program's file name, then
-/// at most [`MAX_ARGS`] leading arguments that look like a subcommand
-/// (`test`, `github-mcp`) or a script (`fetch.py`, `bin/serve`), stopping
-/// at the first one that doesn't. Flags, `key=value`, anything with a
-/// digit, capital or `_` outside a script name, and anything long never
-/// get in, so a secret passed as an
-/// argument (`-pPASS`, `--token=…`, `Bearer …`) stays out of the log.
+/// a script it runs (`python3 fetch.py`), or, for tools from [`SUBCOMMANDS`]
+/// only, up to [`MAX_ARGS`] lowercase subcommand words (`cargo test`,
+/// `npx github-mcp`), stopping at the first argument that isn't one. No
+/// other argument is ever kept, so a secret passed as one (`-pPASS`,
+/// `--token=…`, `Bearer …`, or a plain word like `letmein`) stays out of
+/// the log.
 pub fn short_command(argv: &[String]) -> Option<String> {
     let prog = argv.first()?;
     let prog = prog.rsplit('/').next().unwrap_or(prog);
     let mut out = clean(prog, MAX_ARG);
-    for a in argv.iter().skip(1).take(MAX_ARGS) {
-        if !plain_arg(a) {
-            break;
-        }
+    let args = argv.iter().skip(1);
+    if let Some(first) = argv.get(1)
+        && script(first)
+    {
         out.push(' ');
-        out.push_str(a);
+        out.push_str(first);
+    } else if SUBCOMMANDS.contains(&prog) {
+        for a in args.take(MAX_ARGS).take_while(|a| word(a)) {
+            out.push(' ');
+            out.push_str(a);
+        }
     }
     Some(cut(&out, MAX_COMMAND))
 }
+
+/// Tools whose leading words name what they do, not data.
+pub const SUBCOMMANDS: &[&str] = &[
+    "cargo",
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "docker",
+    "podman",
+    "kubectl",
+    "helm",
+    "go",
+    "make",
+    "just",
+    "uv",
+    "poetry",
+    "gh",
+    "terraform",
+    "npx",
+    "pnpx",
+    "bunx",
+    "uvx",
+];
 
 /// Script extensions an argument may end in.
 const SCRIPTS: &[&str] = &[
     ".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".rb", ".pl", ".lua", ".php",
 ];
 
-fn plain_arg(a: &str) -> bool {
-    if a.is_empty() || a.len() > 32 || a.starts_with('-') {
-        return false;
-    }
-    // Subcommands: lowercase words joined by `-`. No `_`, digits or
-    // capitals, which is what most tokens are made of.
-    let word = a.len() <= 20 && a.chars().all(|c| c.is_ascii_lowercase() || c == '-');
-    let script = SCRIPTS.iter().any(|e| a.ends_with(e))
+/// A subcommand: lowercase words joined by `-`. No `_`, digits or
+/// capitals, which is what most tokens are made of.
+fn word(a: &str) -> bool {
+    !a.is_empty()
+        && a.len() <= 20
+        && !a.starts_with('-')
+        && a.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+}
+
+/// A script file name, such as `fetch.py` or `bin/serve.sh`.
+fn script(a: &str) -> bool {
+    a.len() <= 32
+        && !a.starts_with('-')
+        && SCRIPTS.iter().any(|e| a.ends_with(e))
         && a.chars()
-            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | '.' | '/'));
-    word || script
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | '.' | '/'))
 }
 
 fn clean(s: &str, max: usize) -> String {
@@ -292,10 +328,10 @@ mod tests {
             short_command(&v(&["cargo", "test", "-p", "x"])).as_deref(),
             Some("cargo test")
         );
-        let many: Vec<String> = std::iter::once("x".to_string())
+        let many: Vec<String> = std::iter::once("git".to_string())
             .chain((0..10).map(|_| "a".to_string()))
             .collect();
-        assert_eq!(short_command(&many).as_deref(), Some("x a a a a"));
+        assert_eq!(short_command(&many).as_deref(), Some("git a a a a"));
         // Secrets passed as arguments never get in.
         for secret in [
             v(&["curl", "-H", "Authorization: Bearer abc123"]),
@@ -305,6 +341,9 @@ mod tests {
             v(&["tool", "ghp_abcdefghijklmnopqrstuvwxyzABCD"]),
             v(&["tool", "TOKEN=abc"]),
             v(&["tool", "hunter2"]),
+            v(&["mysql", "letmein"]),
+            v(&["tool", "correcthorse"]),
+            v(&["login", "hunter"]),
         ] {
             let c = short_command(&secret).unwrap();
             assert_eq!(c, secret[0], "{secret:?}");

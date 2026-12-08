@@ -106,6 +106,9 @@ pub struct Read {
 struct Tail {
     seq: u64,
     prev: [u8; 32],
+    /// Entries dropped by a rotation whose `audit.dropped` entry isn't
+    /// written yet.
+    dropped: Option<u64>,
 }
 
 /// Raw bytes of every kept file, oldest first, plus the head record.
@@ -140,6 +143,7 @@ impl AuditLog {
             tail: Mutex::new(Tail {
                 seq: 0,
                 prev: GENESIS,
+                dropped: None,
             }),
             #[cfg(test)]
             fail_writes: Default::default(),
@@ -215,33 +219,45 @@ impl AuditLog {
         Ok(linked.entry.seq)
     }
 
-    /// Shifts the files along. If the oldest has to go, the new file
-    /// starts with an entry saying which entries went, and the head record
-    /// moves to the oldest entry still kept.
+    /// Shifts the files along. If the oldest has to go, `audit.head` moves
+    /// to the oldest entry still kept, and the new file starts with an
+    /// entry saying which entries went.
+    ///
+    /// Safe to cut short at any step. The head is written before anything
+    /// moves, and entries older than it are ignored when reading, so a
+    /// crash before the drop loses nothing kept. A shift cut short leaves
+    /// a free slot, and the next rotation fills that slot instead of
+    /// dropping another file.
     fn rotate(&self, t: &mut Tail) -> std::io::Result<()> {
-        let oldest = self.dir.join(OLD[OLD.len() - 1]);
-        let dropped = match read_file(&oldest)? {
-            Some(bytes) => last_seq(&bytes),
-            None => None,
+        let slot = |i: usize| self.dir.join(OLD[i]);
+        let last = OLD.len() - 1;
+        let top = match (0..OLD.len()).find(|&i| !slot(i).exists()) {
+            Some(free) => free,
+            None => {
+                // The first whole entry after the file that goes.
+                let mut head = None;
+                for p in (0..last).rev().map(slot).chain([self.path()]) {
+                    if let Some(bytes) = read_file(&p)?
+                        && let Some(l) = first_line(&bytes)
+                    {
+                        head = Some((l.seq, l.prev));
+                        break;
+                    }
+                }
+                let Some((seq, prev)) = head else {
+                    return Err(std::io::Error::other("no whole entry to keep"));
+                };
+                let rec = format!("{seq} {prev}\n");
+                skel_store::folder::write_atomic(&self.dir.join(HEAD), rec.as_bytes())?;
+                t.dropped = Some(seq.saturating_sub(1));
+                last
+            }
         };
-        for w in (1..OLD.len()).rev() {
-            let from = self.dir.join(OLD[w - 1]);
-            if from.exists() {
-                std::fs::rename(&from, self.dir.join(OLD[w]))?;
-            }
+        for w in (1..=top).rev() {
+            std::fs::rename(slot(w - 1), slot(w))?;
         }
-        std::fs::rename(self.path(), self.dir.join(OLD[0]))?;
-        if let Some(upto) = dropped {
-            // The oldest file kept now starts the chain.
-            if let Some(bytes) = read_file(&oldest)?
-                && let Some(first) = bytes
-                    .split(|b| *b == b'\n')
-                    .find(|l| !l.is_empty())
-                    .and_then(|l| serde_json::from_slice::<Line>(l).ok())
-            {
-                let head = format!("{} {}\n", first.seq, first.prev);
-                skel_store::folder::write_atomic(&self.dir.join(HEAD), head.as_bytes())?;
-            }
+        std::fs::rename(self.path(), slot(0))?;
+        if let Some(upto) = t.dropped.take() {
             self.append(
                 t,
                 Entry {
@@ -258,7 +274,10 @@ impl AuditLog {
         Ok(())
     }
 
-    /// Whether a line could be written now: the file opens for appending.
+    /// Best-effort check that a line could be written now: the file opens
+    /// for appending. It catches a missing folder or wrong permissions, not
+    /// a full disk, which only shows when the write itself fails; a value
+    /// is still held back then (see `Server::record`).
     pub fn writable(&self) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
@@ -307,14 +326,19 @@ impl AuditLog {
                 }
             }
         }
-        if let Some(first) = out.entries.first() {
-            let (seq, prev) = match raw.head.as_deref().and_then(parse_head) {
-                Some(h) => h,
-                None => (1, GENESIS),
-            };
-            if first.entry.seq != seq || first.prev != prev {
-                out.broken_at = Some(first.entry.seq);
-            }
+        let (seq, prev) = match raw.head.as_deref().and_then(parse_head) {
+            Some(h) => h,
+            None => (1, GENESIS),
+        };
+        // Left over from a rotation cut short after the head moved.
+        out.entries.retain(|e| e.entry.seq >= seq);
+        if out.broken_at.is_some_and(|b| b < seq) {
+            out.broken_at = None;
+        }
+        if let Some(first) = out.entries.first()
+            && (first.entry.seq != seq || first.prev != prev)
+        {
+            out.broken_at = Some(first.entry.seq);
         }
         if let Err(b) = audit::verify(&out.entries) {
             let seq = b.seq();
@@ -330,13 +354,11 @@ fn parse_head(b: &[u8]) -> Option<(u64, [u8; 32])> {
     Some((seq.parse().ok()?, from_hex(prev)?))
 }
 
-/// The `seq` of the last whole entry in a file.
-fn last_seq(bytes: &[u8]) -> Option<u64> {
+/// The first whole entry in a file.
+fn first_line(bytes: &[u8]) -> Option<Line> {
     bytes
         .split(|b| *b == b'\n')
-        .rev()
         .find_map(|l| serde_json::from_slice::<Line>(l).ok())
-        .map(|l| l.seq)
 }
 
 fn ends_with_newline(f: &std::fs::File, len: u64) -> std::io::Result<bool> {
@@ -453,6 +475,44 @@ mod tests {
         // Removing the oldest file any other way is a break.
         std::fs::remove_file(d.join(OLD[2])).unwrap();
         assert!(log.read().unwrap().broken_at.is_some());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_rotation_cut_short_loses_nothing_kept() {
+        let d = tmp();
+        let mut log = AuditLog::open_in(d.clone()).unwrap();
+        log.rotate_at = 600;
+        while !d.join(OLD[2]).exists() {
+            log.record(entry("m")).unwrap();
+        }
+        // Cut short after moving the head: the oldest file is still there,
+        // its entries are just older than the head now.
+        let first = first_line(&std::fs::read(d.join(OLD[1])).unwrap()).unwrap();
+        std::fs::write(d.join(HEAD), format!("{} {}\n", first.seq, first.prev)).unwrap();
+        let r = log.read().unwrap();
+        assert_eq!(r.broken_at, None);
+        assert_eq!(r.entries.first().unwrap().entry.seq, first.seq);
+        // Cut short after the first shift: a slot is free.
+        std::fs::rename(d.join(OLD[1]), d.join(OLD[2])).unwrap();
+        assert_eq!(log.read().unwrap().broken_at, None);
+        let dropped = |log: &AuditLog| {
+            log.read()
+                .unwrap()
+                .entries
+                .iter()
+                .filter(|e| e.entry.method == "audit.dropped")
+                .count()
+        };
+        let before = dropped(&log);
+        // The next rotation fills the free slot instead of dropping more.
+        while !d.join(OLD[1]).exists() {
+            log.record(entry("m")).unwrap();
+        }
+        let r = log.read().unwrap();
+        assert_eq!(r.broken_at, None);
+        assert_eq!(r.entries.first().unwrap().entry.seq, first.seq);
+        assert_eq!(dropped(&log), before);
         let _ = std::fs::remove_dir_all(d);
     }
 
