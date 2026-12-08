@@ -123,8 +123,17 @@ fn main() {
             }
         });
     }
+    // The panel applet, installed next to us, may see state and lock.
+    let helper_exes: Vec<String> = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("skel-applet")))
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.display().to_string())
+        .into_iter()
+        .collect();
     let server = Server {
         keyholder,
+        helper_exes,
         audit,
         prompter,
         refusals,

@@ -40,6 +40,8 @@ pub struct Server {
     pub drop_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The installed `skel` binary: callers running it are `terminal`.
     pub skel_exe: String,
+    /// Installed paths of Skeletal's desktop helpers (the panel applet).
+    pub helper_exes: Vec<String>,
     pub uid: u32,
     /// Tests only: pretend every caller is this class.
     #[cfg(test)]
@@ -83,6 +85,7 @@ fn class_of(c: Class) -> CallerClass {
     match c {
         Class::Terminal => CallerClass::Terminal,
         Class::Agent => CallerClass::Agent,
+        Class::Helper => CallerClass::Helper,
         Class::Other => CallerClass::Other,
     }
 }
@@ -98,6 +101,8 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         // I1: agents get `run` only (run.prepare lands with `skel run`).
         Class::Agent => matches!(method, "hello" | "status" | "run.prepare"),
         // A-Q1 asks once per program; until prompts exist, refuse.
+        // The panel applet: state and the Lock button, never values.
+        Class::Helper => matches!(method, "hello" | "status" | "lock" | "applet.state"),
         Class::Other => matches!(method, "hello" | "status"),
     }
 }
@@ -127,7 +132,7 @@ impl Server {
 
     pub fn connection(&self, stream: UnixStream) {
         #[allow(unused_mut)]
-        let mut peer = match peer::inspect(&stream, &self.skel_exe) {
+        let mut peer = match peer::inspect(&stream, &self.skel_exe, &self.helper_exes) {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -455,6 +460,12 @@ impl Server {
                 drop(kh);
                 ok(id, &self.audit_list(&p)?)
             }
+            AppletStateGet::NAME => {
+                let _: Empty = req.params()?;
+                let (initialised, locked) = (kh.initialised(), kh.is_locked());
+                drop(kh);
+                ok(id, &self.applet_state(initialised, locked)?)
+            }
             other => Err(rpc(Code::Invalid, format!("unknown method `{other}`"))),
         }
     }
@@ -522,6 +533,9 @@ fn secret_names(buf: &[u8]) -> Vec<String> {
         })
         .collect()
 }
+
+/// Most agent rows the applet is sent.
+const MAX_APPLET_AGENTS: usize = 20;
 
 /// Most variable names one call may name.
 const MAX_NAMES: usize = 64;
@@ -679,6 +693,53 @@ impl Server {
                 format!("can't write the audit log ({e}), so nothing was done"),
             )
             .fix("check ~/.skeletal/state can be written, then try again")
+        })
+    }
+
+    /// Agent activity in the last 24 hours, read from the audit log.
+    fn applet_state(&self, initialised: bool, locked: bool) -> Result<AppletState, RpcError> {
+        let r = self
+            .audit
+            .read()
+            .map_err(|e| rpc(Code::Internal, format!("couldn't read the audit log: {e}")))?;
+        let since = crate::keyholder::now() - 24 * 60 * 60;
+        let mut agents: Vec<AgentActivity> = Vec::new();
+        let mut runs_today = 0u32;
+        for e in r.entries.iter().map(|l| &l.entry) {
+            if e.time < since
+                || e.class != "agent"
+                || e.method != "run.prepare"
+                || e.outcome != "ok"
+            {
+                continue;
+            }
+            runs_today = runs_today.saturating_add(1);
+            let agent = e.exe.rsplit('/').next().unwrap_or(&e.exe).to_owned();
+            let folder = e.target.clone().unwrap_or_default();
+            match agents
+                .iter_mut()
+                .find(|a| a.agent == agent && a.folder == folder)
+            {
+                Some(a) => {
+                    a.runs = a.runs.saturating_add(1);
+                    a.last = a.last.max(e.time);
+                }
+                None => agents.push(AgentActivity {
+                    agent,
+                    folder,
+                    runs: 1,
+                    last: e.time,
+                }),
+            }
+        }
+        agents.sort_by_key(|a| std::cmp::Reverse(a.last));
+        agents.truncate(MAX_APPLET_AGENTS);
+        Ok(AppletState {
+            initialised,
+            locked,
+            agents,
+            runs_today,
+            log_broken: r.broken_at.is_some(),
         })
     }
 

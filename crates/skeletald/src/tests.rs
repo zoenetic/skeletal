@@ -62,6 +62,7 @@ fn connect_with(
         refusals,
         keyholder: kh.clone(),
         skel_exe: String::new(),
+        helper_exes: vec![],
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(class),
     };
@@ -424,6 +425,7 @@ fn hello_comes_first_and_schema_is_strict() {
         refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
+        helper_exes: vec![],
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(Class::Terminal),
     };
@@ -865,6 +867,7 @@ fn a_drop_during_a_request_happens_before_the_next_one() {
         refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
+        helper_exes: vec![],
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(Class::Terminal),
     };
@@ -1084,4 +1087,71 @@ fn a_terminals_failures_are_all_logged() {
         .filter(|e| e.class == "terminal" && e.method == "item.get" && e.outcome != "ok")
         .count();
     assert_eq!(failed, 40);
+}
+
+/// The panel applet sees state and today's agent runs, can lock, and
+/// nothing else.
+#[test]
+fn the_applet_sees_state_and_can_lock() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    let log = kh.lock().unwrap().audit_log().unwrap();
+    let now = crate::keyholder::now();
+    let run = |exe: &str, folder: &str, time: i64| skel_core::audit::Entry {
+        time,
+        class: "agent".into(),
+        exe: exe.into(),
+        method: "run.prepare".into(),
+        target: Some(folder.into()),
+        outcome: "ok".into(),
+        ..Default::default()
+    };
+    log.record(run("/usr/bin/claude", "/home/oz/rnd/scrape", now - 60))
+        .unwrap();
+    log.record(run("/usr/bin/claude", "/home/oz/rnd/scrape", now - 30))
+        .unwrap();
+    log.record(run("/usr/bin/codex", "/home/oz/blog", now - 120))
+        .unwrap();
+    // Older than a day: not shown.
+    log.record(run("/usr/bin/claude", "/home/oz/old", now - 2 * 86_400))
+        .unwrap();
+
+    let mut applet = connect(&kh, Class::Helper);
+    let (s, _) = applet.call::<AppletStateGet>(&Empty {}, &[]).unwrap();
+    assert!(s.initialised && !s.locked && !s.log_broken);
+    assert_eq!(s.runs_today, 3);
+    assert_eq!(s.agents.len(), 2);
+    assert_eq!(
+        (s.agents[0].agent.as_str(), s.agents[0].runs),
+        ("claude", 2),
+        "most recent first"
+    );
+    assert_eq!(s.agents[1].folder, "/home/oz/blog");
+    // Never values, never the log itself.
+    for refused in [
+        applet
+            .call::<ItemGet>(
+                &PathParams {
+                    path: "personal/x".into(),
+                },
+                &[],
+            )
+            .unwrap_err(),
+        applet
+            .call::<AuditList>(&AuditListParams::default(), &[])
+            .unwrap_err(),
+    ] {
+        assert_eq!(code(refused), Code::Refused);
+    }
+    applet.call::<Lock>(&Empty {}, &[]).unwrap();
+    let (s, _) = applet.call::<AppletStateGet>(&Empty {}, &[]).unwrap();
+    assert!(s.locked);
+    // Agents can't read it.
+    let mut agent = connect(&kh, Class::Agent);
+    assert_eq!(
+        code(agent.call::<AppletStateGet>(&Empty {}, &[]).unwrap_err()),
+        Code::Refused
+    );
 }
