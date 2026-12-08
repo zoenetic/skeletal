@@ -153,6 +153,11 @@ impl cosmic::Application for Prompt {
                     .width(Length::Fill)
                     .class(cosmic::theme::Container::Card),
             );
+            // Look-alike letters (Cyrillic `а` for `a`) draw like the real
+            // ones; say so when there are any.
+            if !cmd.is_ascii() {
+                col = col.push(text::caption("Contains non-ASCII characters"));
+            }
         }
         if !s.names.is_empty() {
             col = col.push(text::monotext(s.names.join("  ")));
