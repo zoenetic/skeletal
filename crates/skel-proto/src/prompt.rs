@@ -158,29 +158,39 @@ impl Show {
     }
 }
 
-/// Checks one piece of text is short and draws as what it says.
-fn text(s: &str, max: usize, newlines: bool) -> Result<(), &'static str> {
+/// Checks one piece of text is short and draws as what it says. `code`
+/// (the command) may also hold newlines and tabs.
+fn text(s: &str, max: usize, code: bool) -> Result<(), &'static str> {
     if s.len() > max {
         return Err("text too long to show");
     }
-    if s.chars().any(|c| !(newlines && c == '\n') && hidden(c)) {
+    if s.chars()
+        .any(|c| !(code && matches!(c, '\n' | '\t')) && hidden(c))
+    {
         return Err("text has control or invisible characters");
     }
     Ok(())
 }
 
 /// Characters that don't draw as themselves: controls, bidi overrides and
-/// isolates, zero-width and other format characters.
+/// isolates, zero-width and other format characters, variation selectors,
+/// blank fillers and spaces other than the plain one. Look-alike letters
+/// (Cyrillic `а`) do draw, and the window marks non-ASCII in a command.
 fn hidden(c: char) -> bool {
     c.is_control()
+        || (c.is_whitespace() && c != ' ' && c != '\n')
         || matches!(c,
-            '\u{00AD}' | '\u{061C}' | '\u{180E}'
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
+            | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{206F}'
-            | '\u{FEFF}'
+            | '\u{2800}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}' | '\u{FFA0}'
             | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{E0000}'..='\u{E007F}')
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// The hash of exactly what a prompt was asked to draw: BLAKE3 of its JSON
@@ -307,6 +317,15 @@ mod tests {
             "a\u{2066}b\u{2069}",
             "esc\x1b[2Jx",
             "tag\u{E0041}",
+            "vs\u{FE0F}x",
+            "vs\u{E0100}x",
+            "fill\u{3164}x",
+            "fill\u{115F}x",
+            "cgj\u{034F}x",
+            "khmer\u{17B4}x",
+            "braille\u{2800}x",
+            "nbsp\u{00A0}x",
+            "em\u{2003}x",
         ];
         for t in bad {
             let mut s = sample();
@@ -318,7 +337,7 @@ mod tests {
         }
         // Newlines only in the command.
         let mut s = sample();
-        s.command = Some("set -e\npython deploy.py".into());
+        s.command = Some("set -e\npython deploy.py\t--now".into());
         assert_eq!(s.check(), Ok(()));
         s.detail = Some("a\nb".into());
         assert!(s.check().is_err());
