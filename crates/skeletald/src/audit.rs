@@ -6,8 +6,8 @@
 //! refused instead (fail closed). Names and callers only, never values.
 //!
 //! At 8 MiB the file moves to `audit.log.1` (older ones shift to `.2` and
-//! `.3`) and the chain carries on in a new file. When `.3` has to go, the
-//! new file starts with an `audit.dropped` entry naming what went, and
+//! `.3`) and the chain carries on in a new file. When `.3` has to go, an
+//! `audit.dropped` entry naming what goes is written first, and
 //! `audit.head` records where the kept chain now starts, so entries
 //! removed any other way show up as a break.
 
@@ -29,6 +29,8 @@ const OLD: [&str; 3] = ["audit.log.1", "audit.log.2", "audit.log.3"];
 /// `<seq> <prev hash>` of the oldest entry kept.
 const HEAD: &str = "audit.head";
 const ROTATE_AT: u64 = 8 * 1024 * 1024;
+/// Free space needed before a change is made (see [`AuditLog::writable`]).
+const MIN_FREE: u64 = 1024 * 1024;
 /// Never read more than this of one file (the cap plus a margin).
 const MAX_READ: usize = 32 * 1024 * 1024;
 
@@ -106,9 +108,6 @@ pub struct Read {
 struct Tail {
     seq: u64,
     prev: [u8; 32],
-    /// Entries dropped by a rotation whose `audit.dropped` entry isn't
-    /// written yet.
-    dropped: Option<u64>,
 }
 
 /// Raw bytes of every kept file, oldest first, plus the head record.
@@ -143,7 +142,6 @@ impl AuditLog {
             tail: Mutex::new(Tail {
                 seq: 0,
                 prev: GENESIS,
-                dropped: None,
             }),
             #[cfg(test)]
             fail_writes: Default::default(),
@@ -219,15 +217,15 @@ impl AuditLog {
         Ok(linked.entry.seq)
     }
 
-    /// Shifts the files along. If the oldest has to go, `audit.head` moves
-    /// to the oldest entry still kept, and the new file starts with an
-    /// entry saying which entries went.
+    /// Shifts the files along. If the oldest has to go, an entry saying
+    /// which entries go is written first, then `audit.head` moves to the
+    /// oldest entry still kept, then the files move.
     ///
-    /// Safe to cut short at any step. The head is written before anything
-    /// moves, and entries older than it are ignored when reading, so a
-    /// crash before the drop loses nothing kept. A shift cut short leaves
-    /// a free slot, and the next rotation fills that slot instead of
-    /// dropping another file.
+    /// Safe to cut short at any step. The `audit.dropped` entry is on disk
+    /// before anything is lost (a retry may write it twice, never zero
+    /// times). Entries older than the head are ignored when reading, so a
+    /// crash before the drop loses nothing kept. A shift cut short leaves a
+    /// free slot, and the next rotation fills it instead of dropping again.
     fn rotate(&self, t: &mut Tail) -> std::io::Result<()> {
         let slot = |i: usize| self.dir.join(OLD[i]);
         let last = OLD.len() - 1;
@@ -247,37 +245,33 @@ impl AuditLog {
                 let Some((seq, prev)) = head else {
                     return Err(std::io::Error::other("no whole entry to keep"));
                 };
+                self.append(
+                    t,
+                    Entry {
+                        time: crate::keyholder::now(),
+                        class: "skeletald".into(),
+                        pid: std::process::id() as i32,
+                        method: "audit.dropped".into(),
+                        target: Some(format!("entries up to {}", seq.saturating_sub(1))),
+                        outcome: "ok".into(),
+                        ..Entry::default()
+                    },
+                )?;
                 let rec = format!("{seq} {prev}\n");
                 skel_store::folder::write_atomic(&self.dir.join(HEAD), rec.as_bytes())?;
-                t.dropped = Some(seq.saturating_sub(1));
                 last
             }
         };
         for w in (1..=top).rev() {
             std::fs::rename(slot(w - 1), slot(w))?;
         }
-        std::fs::rename(self.path(), slot(0))?;
-        if let Some(upto) = t.dropped.take() {
-            self.append(
-                t,
-                Entry {
-                    time: crate::keyholder::now(),
-                    class: "skeletald".into(),
-                    pid: std::process::id() as i32,
-                    method: "audit.dropped".into(),
-                    target: Some(format!("entries up to {upto}")),
-                    outcome: "ok".into(),
-                    ..Entry::default()
-                },
-            )?;
-        }
-        Ok(())
+        std::fs::rename(self.path(), slot(0))
     }
 
-    /// Best-effort check that a line could be written now: the file opens
-    /// for appending. It catches a missing folder or wrong permissions, not
-    /// a full disk, which only shows when the write itself fails; a value
-    /// is still held back then (see `Server::record`).
+    /// Checks a line could be written now: the file opens for appending
+    /// and its filesystem has at least [`MIN_FREE`] free. Best effort: space
+    /// can still run out between this check and the write, and a value is
+    /// held back then (see `Server::record`).
     pub fn writable(&self) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
@@ -287,8 +281,12 @@ impl AuditLog {
             .create(true)
             .append(true)
             .mode(0o600)
-            .open(self.path())
-            .map(|_| ())
+            .open(self.path())?;
+        let st = rustix::fs::statvfs(&self.dir)?;
+        if st.f_bavail.saturating_mul(st.f_frsize) < MIN_FREE {
+            return Err(std::io::Error::other("its disk is nearly full"));
+        }
+        Ok(())
     }
 
     /// Raw bytes, read under the lock so a rotation can't happen halfway.
