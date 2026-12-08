@@ -29,46 +29,47 @@ allow = [
 ]
 
 # Crates from libcosmic's repositories that name no licence in their
-# manifest: the repository's licence file covers them.
+# manifest: the repository's licence file covers them. Hashes are CRC-32
+# of that file at the pinned revision; recheck them when bumping it.
 [[licenses.clarify]]
 crate = "libcosmic"
 expression = "MPL-2.0"
-license-files = [{ path = "LICENSE", hash = 0 }]
+license-files = [{ path = "LICENSE", hash = 0x03306991 }]
 
 [[licenses.clarify]]
 crate = "cosmic-config"
 expression = "MPL-2.0"
-license-files = [{ path = "../LICENSE", hash = 0 }]
+license-files = [{ path = "../LICENSE", hash = 0x03306991 }]
 
 [[licenses.clarify]]
 crate = "cosmic-config-derive"
 expression = "MPL-2.0"
-license-files = [{ path = "../LICENSE", hash = 0 }]
+license-files = [{ path = "../LICENSE", hash = 0x03306991 }]
 
 [[licenses.clarify]]
 crate = "cosmic-theme"
 expression = "MPL-2.0"
-license-files = [{ path = "../LICENSE", hash = 0 }]
+license-files = [{ path = "../LICENSE", hash = 0x03306991 }]
 
 [[licenses.clarify]]
 crate = "iced_accessibility"
 expression = "MIT"
-license-files = [{ path = "../LICENSE", hash = 0 }]
+license-files = [{ path = "../LICENSE", hash = 0x41c25c64 }]
 
 [[licenses.clarify]]
 crate = "dnd@0.1.0"
 expression = "MIT"
-license-files = [{ path = "../LICENSE", hash = 0 }]
+license-files = [{ path = "../LICENSE", hash = 0xceea8e4d }]
 
 [[licenses.clarify]]
 crate = "mime@0.1.0"
 expression = "MIT"
-license-files = [{ path = "../LICENSE", hash = 0 }]
+license-files = [{ path = "../LICENSE", hash = 0xceea8e4d }]
 
 [[licenses.clarify]]
 crate = "apply"
 expression = "Unlicense"
-license-files = [{ path = "License.md", hash = 0 }]
+license-files = [{ path = "License.md", hash = 0xb75068f2 }]
 
 
 [bans]
@@ -91,6 +92,10 @@ allow-git = [
     "https://github.com/pop-os/window_clipboard.git",
     "https://github.com/pop-os/winit.git",
     "https://github.com/iced-rs/cryoglyph.git",
+    # cosmic-config's atomic file writes (a fork by a System76 developer).
     "https://github.com/jackpot51/rust-atomicwrites",
+    # Screen reader support (the `a11y` feature), kept on purpose: a prompt
+    # you approve must be readable by assistive tech too. A fork by the
+    # libcosmic maintainer, ahead of upstream accesskit.
     "https://github.com/wash2/accesskit",
 ]

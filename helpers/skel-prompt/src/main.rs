@@ -123,10 +123,16 @@ impl cosmic::Application for Prompt {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Choose(i) => {
-                if let (Some(mut conn), Some(c)) = (self.conn.take(), self.show.choices.get(i)) {
-                    // One answer, then gone. If it can't be sent, skeletald
-                    // sees the socket close: also "no".
-                    let _ = client::answer(&mut conn, &self.show, &self.hash, &c.id);
+                // One answer, then gone. If it can't be sent, skeletald sees
+                // the socket close, which is also "no"; the exit status and
+                // stderr say what went wrong (never the choice or the text).
+                let (Some(mut conn), Some(c)) = (self.conn.take(), self.show.choices.get(i)) else {
+                    eprintln!("skel-prompt: no such choice");
+                    std::process::exit(1);
+                };
+                if let Err(e) = client::answer(&mut conn, &self.show, &self.hash, &c.id) {
+                    eprintln!("skel-prompt: couldn't send the answer ({})", e.kind());
+                    std::process::exit(1);
                 }
                 std::process::exit(0);
             }
@@ -165,15 +171,17 @@ impl cosmic::Application for Prompt {
         col = col.push(text::caption(s.from.as_str()));
 
         let mut buttons = widget::row::with_capacity(s.choices.len()).spacing(8);
-        for (i, c) in s.choices.iter().enumerate() {
-            let b = if c.danger {
-                button::destructive(c.label.as_str())
-            } else if c.primary {
-                button::suggested(c.label.as_str())
-            } else {
-                button::standard(c.label.as_str())
+        for (i, (c, look)) in s.choices.iter().zip(looks(&s.choices)).enumerate() {
+            let b = match look.style {
+                Style::Destructive => button::destructive(c.label.as_str()),
+                Style::Suggested => button::suggested(c.label.as_str()),
+                Style::Standard => button::standard(c.label.as_str()),
             };
-            let b = if i == 0 { b.id(self.first.clone()) } else { b };
+            let b = if look.focus {
+                b.id(self.first.clone())
+            } else {
+                b
+            };
             buttons = buttons.push(b.on_press(Message::Choose(i)));
         }
         col = col.push(
@@ -182,5 +190,76 @@ impl cosmic::Application for Prompt {
                 .align_x(Alignment::End),
         );
         widget::container(col).padding(20).into()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Style {
+    Standard,
+    Suggested,
+    Destructive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Look {
+    style: Style,
+    focus: bool,
+}
+
+/// How each choice is drawn, in order: the first, which `Show::check`
+/// makes sure is safe, has focus; risky ones are destructive; `primary`
+/// only colours a button.
+fn looks(choices: &[skel_proto::prompt::Choice]) -> Vec<Look> {
+    choices
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Look {
+            style: if c.danger {
+                Style::Destructive
+            } else if c.primary {
+                Style::Suggested
+            } else {
+                Style::Standard
+            },
+            focus: i == 0 && !c.danger,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skel_proto::prompt::Choice;
+
+    fn choice(id: &str, primary: bool, danger: bool) -> Choice {
+        Choice {
+            id: id.into(),
+            label: id.into(),
+            primary,
+            danger,
+        }
+    }
+
+    #[test]
+    fn focus_is_on_the_safe_first_choice_only() {
+        let l = looks(&[choice("cancel", false, false), choice("purge", false, true)]);
+        assert_eq!(
+            l,
+            vec![
+                Look {
+                    style: Style::Standard,
+                    focus: true
+                },
+                Look {
+                    style: Style::Destructive,
+                    focus: false
+                },
+            ]
+        );
+        let l = looks(&[choice("deny", false, false), choice("session", true, false)]);
+        assert!(l[0].focus && !l[1].focus);
+        assert_eq!(l[1].style, Style::Suggested);
+        // A risky first choice never gets focus, even if one slips past.
+        assert!(!looks(&[choice("purge", false, true)])[0].focus);
     }
 }
