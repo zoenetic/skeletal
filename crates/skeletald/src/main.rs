@@ -98,10 +98,23 @@ fn main() {
         .unwrap_or_else(|e| fail(&format!("can't open the audit log: {e}")));
     let drop_pending = Arc::new(AtomicBool::new(false));
     watch_session(Arc::clone(&keyholder), Arc::clone(&drop_pending));
+    let refusals = Arc::new(skeletald::server::Refusals::default());
+    {
+        // Writes held-back failure counts even when no call comes in.
+        let (audit, refusals) = (Arc::clone(&audit), Arc::clone(&refusals));
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+                if let Err(e) = skeletald::server::flush_refusals(&audit, &refusals) {
+                    eprintln!("skeletald: couldn't write the audit log: {e}");
+                }
+            }
+        });
+    }
     let server = Server {
         keyholder,
         audit,
-        refusals: Default::default(),
+        refusals,
         drop_pending,
         skel_exe,
         uid: rustix::process::getuid().as_raw(),

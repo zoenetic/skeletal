@@ -527,9 +527,10 @@ const MAX_NAMES: usize = 64;
 /// Failed calls logged per caller kind per minute. Past that they're
 /// counted, and one entry sums them up when the minute ends, so a loop of
 /// refused calls (from one process or many) can't flood the log and push
-/// older entries out. Terminal callers are never held back: a wrong
-/// passphrase is always logged.
+/// older entries out. Terminals get a much larger budget, so a person
+/// mistyping a passphrase is always logged but a looping script isn't.
 const REFUSALS_PER_MINUTE: u32 = 30;
+const TERMINAL_REFUSALS_PER_MINUTE: u32 = 600;
 const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Who a budget belongs to: user and caller kind.
@@ -542,13 +543,18 @@ pub struct Refusals(Mutex<std::collections::HashMap<Caller, (std::time::Instant,
 impl Refusals {
     /// Whether to log this failure (false: it's counted instead).
     fn admit(&self, who: Caller, now: std::time::Instant) -> bool {
+        let budget = if who.1 == CallerClass::Terminal.as_str() {
+            TERMINAL_REFUSALS_PER_MINUTE
+        } else {
+            REFUSALS_PER_MINUTE
+        };
         let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let e = m.entry(who).or_insert((now, 0, 0));
         if now.duration_since(e.0) >= REFUSAL_WINDOW {
             // `due` writes the count before this runs.
             *e = (now, 0, 0);
         }
-        if e.1 < REFUSALS_PER_MINUTE {
+        if e.1 < budget {
             e.1 += 1;
             true
         } else {
@@ -573,6 +579,40 @@ impl Refusals {
         });
         out
     }
+
+    /// Puts back counts that couldn't be written, to try again later.
+    fn restore(&self, who: Caller, held: u32, now: std::time::Instant) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(who).or_insert((now, 0, 0));
+        e.2 = e.2.saturating_add(held);
+    }
+}
+
+/// Writes one entry for each caller whose minute ended with failures held
+/// back. Called on every logged call, and once a minute from a timer so a
+/// count is written even when nothing else happens.
+pub fn flush_refusals(audit: &AuditLog, refusals: &Refusals) -> std::io::Result<()> {
+    let now = std::time::Instant::now();
+    let mut due = refusals.due(now).into_iter();
+    while let Some(((uid, class), held)) = due.next() {
+        let r = audit.record(skel_core::audit::Entry {
+            time: crate::keyholder::now(),
+            class: class.to_owned(),
+            method: "refusals".into(),
+            target: Some(format!("uid {uid}")),
+            command: Some(format!("{held} more failed calls not logged")),
+            outcome: "SKEL-E320".into(),
+            ..skel_core::audit::Entry::default()
+        });
+        if let Err(e) = r {
+            refusals.restore((uid, class), held, now);
+            for (who, held) in due {
+                refusals.restore(who, held, now);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Calls too routine to log when they succeed.
@@ -599,21 +639,11 @@ impl Server {
         if err.is_none() && quiet(method) {
             return Ok(());
         }
-        let now = std::time::Instant::now();
-        for ((uid, class), held) in self.refusals.due(now) {
-            self.audit.record(skel_core::audit::Entry {
-                time: crate::keyholder::now(),
-                class: class.to_owned(),
-                method: "refusals".into(),
-                target: Some(format!("uid {uid}")),
-                command: Some(format!("{held} more failed calls not logged")),
-                outcome: "SKEL-E320".into(),
-                ..skel_core::audit::Entry::default()
-            })?;
-        }
+        flush_refusals(&self.audit, &self.refusals)?;
         if err.is_some()
-            && peer.class != Class::Terminal
-            && !self.refusals.admit((peer.uid, class), now)
+            && !self
+                .refusals
+                .admit((peer.uid, class), std::time::Instant::now())
         {
             return Ok(());
         }
@@ -712,5 +742,30 @@ mod refusal_tests {
         // The window starts afresh, and nothing is summed twice.
         assert!(r.admit(agent, later));
         assert!(r.due(later).is_empty());
+    }
+
+    #[test]
+    fn terminals_get_a_larger_budget() {
+        let r = Refusals::default();
+        let t0 = Instant::now();
+        let logged = (0..1000)
+            .filter(|_| r.admit((1000, "terminal"), t0))
+            .count();
+        assert_eq!(logged, TERMINAL_REFUSALS_PER_MINUTE as usize);
+    }
+
+    #[test]
+    fn a_count_that_couldnt_be_written_is_kept() {
+        let r = Refusals::default();
+        let t0 = Instant::now();
+        let agent = (1000, "agent");
+        for _ in 0..35 {
+            r.admit(agent, t0);
+        }
+        let later = t0 + REFUSAL_WINDOW;
+        let due = r.due(later);
+        assert_eq!(due, vec![(agent, 5)]);
+        r.restore(agent, 5, later);
+        assert_eq!(r.due(later + REFUSAL_WINDOW), vec![(agent, 5)]);
     }
 }
