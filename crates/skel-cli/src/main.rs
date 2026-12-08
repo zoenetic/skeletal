@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod clipboard;
 mod commands;
 mod files;
+mod log;
 mod run;
 mod service;
 
@@ -110,6 +111,15 @@ enum Command {
     },
     /// List daily backups.
     Backups { vault: Option<String> },
+    /// The audit log: who asked for what, and whether they got it. Never values.
+    Log {
+        /// Only since: 30m, 2h, 3d, 1w, or a day like 2026-12-08 (UTC).
+        /// Without it, the last 50 entries.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only entries about this item, vault or folder.
+        target: Option<String>,
+    },
     /// Delete an item (its values stay in history).
     Rm {
         path: String,
@@ -245,6 +255,7 @@ fn main() -> ExitCode {
             backup,
         } => commands::restore(path.as_deref(), version, backup.as_deref()),
         Command::Backups { vault } => commands::backups(vault.as_deref()),
+        Command::Log { since, target } => log::log(since.as_deref(), target.as_deref(), json),
         Command::Rm { path, yes } => commands::rm(&path, yes),
         Command::Purge { path, yes } => commands::purge(&path, yes),
     };

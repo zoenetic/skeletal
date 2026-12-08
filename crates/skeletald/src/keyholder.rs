@@ -3,6 +3,7 @@
 //! here is called.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use skel_chip::{Argon2Params, DeviceKeyFile, SoftwareKey};
 use skel_core::format::{ItemType, NewValue, Recipe, Value};
@@ -18,6 +19,7 @@ use skel_store::Backups;
 use skel_store::backups::Day;
 use zeroize::Zeroizing;
 
+use crate::audit::AuditLog;
 use crate::home::Home;
 use crate::rules;
 use crate::vault::{Me, Vault, rpc, split_path};
@@ -45,6 +47,7 @@ struct Unlocked {
 pub struct Keyholder {
     cfg: Config,
     unlocked: Option<Unlocked>,
+    audit: Option<Arc<AuditLog>>,
 }
 
 pub fn now() -> i64 {
@@ -112,7 +115,19 @@ impl Keyholder {
         Keyholder {
             cfg,
             unlocked: None,
+            audit: None,
         }
+    }
+
+    /// The audit log in this home, opened once and shared by every
+    /// connection so the chain has one writer.
+    pub fn audit_log(&mut self) -> std::io::Result<Arc<AuditLog>> {
+        if let Some(a) = &self.audit {
+            return Ok(Arc::clone(a));
+        }
+        let a = Arc::new(AuditLog::open(&self.cfg.home)?);
+        self.audit = Some(Arc::clone(&a));
+        Ok(a)
     }
 
     pub fn home(&self) -> &Home {

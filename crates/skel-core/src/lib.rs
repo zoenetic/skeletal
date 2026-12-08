@@ -2,6 +2,7 @@
 //! policy. This crate does no I/O, so every tool shares the same checks.
 #![cfg_attr(test, allow(clippy::unwrap_used))]
 #![forbid(unsafe_code)]
+pub mod audit;
 pub mod crypto;
 pub mod dotenv;
 pub mod format;

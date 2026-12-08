@@ -9,6 +9,7 @@
 //!   state/<vault id>/history       sealed item history
 //!   state/<vault id>/pointer       the latest pointer this device signed
 //!   state/<vault id>/hwm           highest pointer seen (rollback check)
+//!   state/audit.log, audit.log.1   the audit log (never values)
 //!   store/<vault id>/              the folder store
 //!   backups/<vault id>/<date>      daily sealed backups
 //! ```
