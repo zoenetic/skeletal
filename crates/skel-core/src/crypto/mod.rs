@@ -151,7 +151,7 @@ pub fn lp(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 /// XChaCha20-Poly1305 encrypt in place; returns the tag.
-pub(crate) fn aead_seal(
+pub fn aead_seal(
     key: &Key,
     nonce: &[u8; NONCE_LEN],
     ad: &[u8],
@@ -165,7 +165,7 @@ pub(crate) fn aead_seal(
 }
 
 /// XChaCha20-Poly1305 decrypt in place. On failure the buffer is zeroed.
-pub(crate) fn aead_open(
+pub fn aead_open(
     key: &Key,
     nonce: &[u8; NONCE_LEN],
     ad: &[u8],
