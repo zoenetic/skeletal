@@ -39,6 +39,27 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: fuzz/Cargo.toml
+      # So do the desktop helpers, with their own deny.toml (git sources
+      # for libcosmic).
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: helpers/Cargo.toml
+
+  helpers:
+    # Desktop helpers (libcosmic): their own workspace and lockfile.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: helpers
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libexpat1-dev libfontconfig-dev libfreetype-dev
+      - run: rustup show
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked
+      - run: cargo test --locked
 
   nix:
     runs-on: ubuntu-latest
