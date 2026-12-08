@@ -1,0 +1,15 @@
+[package]
+name = "skel-prompt"
+description = "Skeletal's own prompt window, started by skeletald (COSMIC)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+libcosmic.workspace = true
+skel-proto.workspace = true

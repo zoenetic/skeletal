@@ -1,0 +1,26 @@
+# Desktop helpers: their own workspace, so the GUI stack (libcosmic, which
+# is only published on GitHub) never enters the core crates' builds, locks
+# or audits. They talk to skeletald only through skel-proto.
+[workspace]
+resolver = "3"
+members = ["skel-prompt"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.90"
+repository = "https://github.com/zoenetic/skeletal"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+# Pinned to one reviewed commit. Bump deliberately, never to a branch.
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "ee679e4d90f903f77b459ed947b756c3bdb17917", default-features = false, features = ["winit", "tokio", "wayland", "x11", "a11y"] }
+skel-proto = { path = "../crates/skel-proto" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+unwrap_used = "warn"
