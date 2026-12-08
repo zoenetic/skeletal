@@ -28,6 +28,9 @@ const IDLE: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone)]
 pub struct Server {
     pub keyholder: Arc<Mutex<Keyholder>>,
+    /// Set when logind asked for the keys to go while a request held them
+    /// (see [`crate::session::drop_keys`]).
+    pub drop_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The installed `skel` binary: callers running it are `terminal`.
     pub skel_exe: String,
     pub uid: u32,
@@ -181,10 +184,19 @@ impl Server {
                 };
                 (Response::err(req.id, e), vec![])
             } else {
-                match self.dispatch(&peer, &req, fds) {
+                let r = match self.dispatch(&peer, &req, fds) {
                     Ok((resp, out)) => (resp, out),
                     Err(e) => (Response::err(req.id, e), vec![]),
+                };
+                // A drop asked for while this request ran (an unlock, say)
+                // happens now, before anything else can use the keys.
+                if self.drop_pending.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                    if crate::session::apply_pending(&mut *kh, &self.drop_pending) {
+                        eprintln!("skeletald: locked (after a request that was running)");
+                    }
                 }
+                r
             };
             if req.method == "hello" && resp.error.is_none() && !said_hello {
                 said_hello = true;
@@ -219,6 +231,7 @@ impl Server {
                 .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
         };
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        crate::session::apply_pending(&mut *kh, &self.drop_pending);
         match req.method.as_str() {
             Hello::NAME => {
                 let p: HelloParams = req.params()?;

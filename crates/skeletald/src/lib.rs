@@ -9,6 +9,7 @@ pub mod keyholder;
 pub mod peer;
 pub mod rules;
 pub mod server;
+pub mod session;
 pub mod vault;
 
 #[cfg(test)]

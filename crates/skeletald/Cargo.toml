@@ -24,6 +24,7 @@ skel-core = { version = "0.0.1", path = "../skel-core" }
 skel-proto = { version = "0.0.1", path = "../skel-proto" }
 skel-store = { version = "0.0.1", path = "../skel-store" }
 subtle = "2.6.1"
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "async-io"] }
 zeroize = "1.9.2"
 
 [lints]
