@@ -25,6 +25,8 @@ const CTX: &str = "skeletal/object/v1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Snapshot,
+    History,
+    Log,
     Backup,
     Manifest,
 }
@@ -33,6 +35,8 @@ impl Kind {
     fn as_str(self) -> &'static str {
         match self {
             Kind::Snapshot => "snapshot",
+            Kind::History => "history",
+            Kind::Log => "log",
             Kind::Backup => "backup",
             Kind::Manifest => "manifest",
         }
