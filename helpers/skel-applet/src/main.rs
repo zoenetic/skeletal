@@ -16,13 +16,17 @@ use cosmic::surface::action::{app_popup, destroy_popup};
 use cosmic::widget::{self, button, divider, icon, text};
 use cosmic::{Element, iced};
 use skel_proto::Client;
-use skel_proto::methods::{AgentActivity, AppletState, AppletStateGet, Empty, Lock};
+use skel_proto::methods::{AgentActivity, AppletState, AppletStateGet, Empty, Lock, Status};
 
 const ID: &str = "dev.skeletal.Applet";
 
-/// How often the popup's numbers refresh. The panel icon follows the same
-/// tick, so a lock from the terminal shows within this long.
+/// How often the applet asks skeletald. With the popup closed it asks only
+/// for the lock state (cheap), so the icon follows a lock from the
+/// terminal; the agent summary, which reads the log, only while open.
 const POLL: Duration = Duration::from_secs(5);
+
+/// The popup's width, the same in every state.
+const WIDTH: f32 = 360.;
 
 fn main() -> iced::Result {
     cosmic::applet::run::<Applet>(())
@@ -51,7 +55,11 @@ struct Applet {
 enum Message {
     Tick,
     Seen(Seen),
+    /// Lock state only: (initialised, locked), or None if unreachable.
+    Locked(Option<(bool, bool)>),
     Lock,
+    /// Opens the popup and fetches its contents at once.
+    Open(cosmic::surface::Action<Message>),
     ToggleAgents,
     PopupClosed(Id),
     Surface(cosmic::surface::Action<Message>),
@@ -76,6 +84,11 @@ fn fetch() -> Seen {
         .map_or(Seen::Unreachable, |(s, _)| Seen::State(s))
 }
 
+fn status() -> Option<(bool, bool)> {
+    let (s, _) = connect()?.call::<Status>(&Empty {}, &[]).ok()?;
+    Some((s.initialised, s.locked))
+}
+
 fn lock() -> Seen {
     if let Some(mut c) = connect() {
         let _ = c.call::<Lock>(&Empty {}, &[]);
@@ -84,15 +97,15 @@ fn lock() -> Seen {
 }
 
 /// Runs a blocking call off the UI thread.
-fn blocking(f: fn() -> Seen) -> Task<Message> {
+fn blocking<T: Send + 'static>(f: fn() -> T, failed: T, then: fn(T) -> Message) -> Task<Message> {
     Task::perform(
-        async move {
-            tokio::task::spawn_blocking(f)
-                .await
-                .unwrap_or(Seen::Unreachable)
-        },
-        |s| cosmic::Action::App(Message::Seen(s)),
+        async move { tokio::task::spawn_blocking(f).await.unwrap_or(failed) },
+        move |r| cosmic::Action::App(then(r)),
     )
+}
+
+fn full(f: fn() -> Seen) -> Task<Message> {
+    blocking(f, Seen::Unreachable, Message::Seen)
 }
 
 impl cosmic::Application for Applet {
@@ -115,7 +128,7 @@ impl cosmic::Application for Applet {
             agents_open: true,
             ..Default::default()
         };
-        (app, blocking(fetch))
+        (app, blocking(status, None, Message::Locked))
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Message> {
@@ -128,9 +141,29 @@ impl cosmic::Application for Applet {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Tick => return blocking(fetch),
+            Message::Tick if self.popup.is_some() => return full(fetch),
+            Message::Tick => return blocking(status, None, Message::Locked),
             Message::Seen(s) => self.seen = s,
-            Message::Lock => return blocking(lock),
+            Message::Locked(None) => self.seen = Seen::Unreachable,
+            Message::Locked(Some((initialised, locked))) => match &mut self.seen {
+                Seen::State(s) => (s.initialised, s.locked) = (initialised, locked),
+                seen => {
+                    *seen = Seen::State(AppletState {
+                        initialised,
+                        locked,
+                        agents: vec![],
+                        runs_today: 0,
+                        log_broken: false,
+                    })
+                }
+            },
+            Message::Lock => return full(lock),
+            Message::Open(a) => {
+                return Task::batch([
+                    cosmic::task::message(cosmic::Action::Surface(a)),
+                    full(fetch),
+                ]);
+            }
             Message::ToggleAgents => self.agents_open = !self.agents_open,
             Message::PopupClosed(id) => {
                 if self.popup == Some(id) {
@@ -150,7 +183,7 @@ impl cosmic::Application for Applet {
             .icon_button(panel_icon(&self.seen))
             .on_press_with_rectangle(move |offset, bounds| match open {
                 Some(id) => Message::Surface(destroy_popup(id)),
-                None => Message::Surface(app_popup::<Applet>(
+                None => Message::Open(app_popup::<Applet>(
                     |_| Default::default(),
                     move |state: &mut Applet| {
                         let id = Id::unique();
@@ -201,7 +234,9 @@ fn panel_icon(seen: &Seen) -> &'static str {
 
 impl Applet {
     fn popup_view(&self) -> Element<'_, Message> {
-        let mut col = widget::column::with_capacity(6).padding([8, 0]);
+        let mut col = widget::column::with_capacity(6)
+            .padding([8, 0])
+            .width(Length::Fixed(WIDTH));
         let s = match &self.seen {
             Seen::State(s) => s,
             Seen::Nothing => return col.into(),
@@ -270,7 +305,7 @@ impl Applet {
                 col = col.push(padded_control(agent_row(a)));
             }
         }
-        col.width(Length::Fixed(360.)).into()
+        col.into()
     }
 }
 

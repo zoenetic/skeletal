@@ -1154,4 +1154,10 @@ fn the_applet_sees_state_and_can_lock() {
         code(agent.call::<AppletStateGet>(&Empty {}, &[]).unwrap_err()),
         Code::Refused
     );
+    // An edited log shows as damaged.
+    let file = home.0.join("state").join("audit.log");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replacen("/home/oz/blog", "/home/oz/blag", 1)).unwrap();
+    let (s, _) = applet.call::<AppletStateGet>(&Empty {}, &[]).unwrap();
+    assert!(s.log_broken);
 }
