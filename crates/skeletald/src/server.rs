@@ -31,6 +31,8 @@ pub struct Server {
     pub keyholder: Arc<Mutex<Keyholder>>,
     /// Every call is written here before it's answered (KH-8).
     pub audit: Arc<AuditLog>,
+    /// Holds back floods of refusals from one caller (see [`Refusals`]).
+    pub refusals: Arc<Refusals>,
     /// Set when logind asked for the keys to go while a request held them
     /// (see [`crate::session::drop_keys`]).
     pub drop_pending: Arc<std::sync::atomic::AtomicBool>,
@@ -188,7 +190,11 @@ impl Server {
                 };
                 (Response::err(req.id, e), vec![])
             } else {
-                let r = match self.dispatch(&peer, &req, fds, &mut note) {
+                // Don't start anything the log can't record (KH-8).
+                let r = match self
+                    .audit_ready(&req.method)
+                    .and_then(|()| self.dispatch(&peer, &req, fds, &mut note))
+                {
                     Ok((resp, out)) => (resp, out),
                     Err(e) => (Response::err(req.id, e), vec![]),
                 };
@@ -209,6 +215,8 @@ impl Server {
                 }
             }
             if let Err(e) = self.record(&peer, &req.method, resp.error.as_ref(), note) {
+                // Too late to undo a change, but never too late to keep a
+                // value back.
                 eprintln!("skeletald: couldn't write the audit log: {e}");
                 // Fail closed: nothing that carries a value leaves unlogged.
                 if !out.is_empty() {
@@ -414,9 +422,19 @@ impl Server {
             }
             RulesAllow::NAME => {
                 let p: RulesAllowParams = req.params()?;
-                note.target = Some(cwd()?.display().to_string());
+                let dir = cwd()?;
+                note.target = Some(dir.display().to_string());
+                if p.names.len() > MAX_NAMES {
+                    return Err(rpc(Code::Invalid, "too many names at once"));
+                }
+                if let Some(bad) = p.names.iter().find(|n| !skel_core::format::is_env_name(n)) {
+                    return Err(rpc(
+                        Code::Invalid,
+                        format!("`{}` isn't a variable name", printable(bad)),
+                    ));
+                }
                 note.names = p.names.clone();
-                kh.rules_allow(&cwd()?, &p.names, p.vault.as_deref())?;
+                kh.rules_allow(&dir, &p.names, p.vault.as_deref())?;
                 ok(id, &Empty {})
             }
             RulesMode::NAME => {
@@ -503,6 +521,53 @@ fn secret_names(buf: &[u8]) -> Vec<String> {
         .collect()
 }
 
+/// Most variable names one call may name.
+const MAX_NAMES: usize = 64;
+
+/// Refusals logged per caller per minute; past that they're counted and
+/// summed up in one entry, so a loop of refused calls can't flood the log
+/// and push older entries out.
+const REFUSALS_PER_MINUTE: u32 = 30;
+const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Per-pid refusal counts: window start, logged, held back.
+#[derive(Debug, Default)]
+pub struct Refusals(Mutex<std::collections::HashMap<i32, (std::time::Instant, u32, u32)>>);
+
+/// What to do with one refusal.
+enum Throttle {
+    /// Log it, after first logging how many were held back before it.
+    Log {
+        held_back: u32,
+    },
+    Skip,
+}
+
+impl Refusals {
+    fn check(&self, pid: i32) -> Throttle {
+        let now = std::time::Instant::now();
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if m.len() > 4096 {
+            m.retain(|_, (start, _, held)| {
+                now.duration_since(*start) < REFUSAL_WINDOW || *held > 0
+            });
+        }
+        let e = m.entry(pid).or_insert((now, 0, 0));
+        let mut held_back = 0;
+        if now.duration_since(e.0) >= REFUSAL_WINDOW {
+            held_back = e.2;
+            *e = (now, 0, 0);
+        }
+        if e.1 < REFUSALS_PER_MINUTE {
+            e.1 += 1;
+            Throttle::Log { held_back }
+        } else {
+            e.2 += 1;
+            Throttle::Skip
+        }
+    }
+}
+
 /// Calls too routine to log when they succeed.
 fn quiet(method: &str) -> bool {
     matches!(method, "hello" | "status")
@@ -527,6 +592,24 @@ impl Server {
         if err.is_none() && quiet(method) {
             return Ok(());
         }
+        if err.is_some() {
+            match self.refusals.check(peer.pid) {
+                Throttle::Skip => return Ok(()),
+                Throttle::Log { held_back: 0 } => {}
+                Throttle::Log { held_back } => {
+                    self.audit.record(skel_core::audit::Entry {
+                        time: crate::keyholder::now(),
+                        class: class.to_owned(),
+                        pid: peer.pid,
+                        exe: peer.exe.clone(),
+                        method: "refusals".into(),
+                        command: Some(format!("{held_back} more refusals not logged")),
+                        outcome: "SKEL-E320".into(),
+                        ..skel_core::audit::Entry::default()
+                    })?;
+                }
+            }
+        }
         self.audit
             .record(skel_core::audit::Entry {
                 seq: 0,
@@ -541,6 +624,21 @@ impl Server {
                 outcome: outcome.to_owned(),
             })
             .map(|_| ())
+    }
+
+    /// Refuses up front when the audit log can't be written, so a change
+    /// isn't made unlogged. Routine reads skip the check.
+    fn audit_ready(&self, method: &str) -> Result<(), RpcError> {
+        if quiet(method) {
+            return Ok(());
+        }
+        self.audit.writable().map_err(|e| {
+            rpc(
+                Code::Internal,
+                format!("can't write the audit log ({e}), so nothing was done"),
+            )
+            .fix("check the disk isn't full, then try again")
+        })
     }
 
     fn audit_list(&self, p: &AuditListParams) -> Result<AuditListResult, RpcError> {

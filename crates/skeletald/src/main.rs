@@ -101,6 +101,7 @@ fn main() {
     let server = Server {
         keyholder,
         audit,
+        refusals: Default::default(),
         drop_pending,
         skel_exe,
         uid: rustix::process::getuid().as_raw(),

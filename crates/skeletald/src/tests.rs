@@ -49,6 +49,7 @@ fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
     let server = Server {
         drop_pending: Default::default(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
+        refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -409,6 +410,7 @@ fn hello_comes_first_and_schema_is_strict() {
     let server = Server {
         drop_pending: Default::default(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
+        refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -848,6 +850,7 @@ fn a_drop_during_a_request_happens_before_the_next_one() {
     let server = Server {
         drop_pending: pending.clone(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
+        refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -963,4 +966,62 @@ fn calls_are_audited_without_values() {
     let log = std::fs::read_to_string(home.0.join("state").join("audit.log")).unwrap();
     assert!(!log.contains("SECRET42"));
     assert!(!log.contains("correct horse"));
+}
+
+/// When the log can't be written, no value goes out and no change is made.
+#[test]
+fn an_unwritable_log_fails_closed() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    init(&mut c);
+    put(&mut c, "personal/stripe", None, None, &[("value", "v1")]).unwrap();
+    let log = kh.lock().unwrap().audit_log().unwrap();
+    log.fail_writes.store(true, Ordering::SeqCst);
+    let e = c
+        .call::<ItemGet>(
+            &PathParams {
+                path: "personal/stripe".into(),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(e), Code::Internal);
+    assert_eq!(
+        code(put(&mut c, "personal/new", None, None, &[("value", "v")]).unwrap_err()),
+        Code::Internal
+    );
+    log.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code(get(&mut c, "personal/new").unwrap_err()),
+        Code::NotFound
+    );
+    assert_eq!(get(&mut c, "personal/stripe").unwrap(), "v1");
+}
+
+/// A loop of refused calls is summed up instead of filling the log.
+#[test]
+fn a_flood_of_refusals_is_summed_up() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    let mut agent = connect(&kh, Class::Agent);
+    for _ in 0..200 {
+        let _ = agent.call::<ItemGet>(
+            &PathParams {
+                path: "personal/x".into(),
+            },
+            &[],
+        );
+    }
+    let (r, _) = t
+        .call::<AuditList>(&AuditListParams::default(), &[])
+        .unwrap();
+    let refused = r
+        .entries
+        .iter()
+        .filter(|e| e.class == "agent" && e.method == "item.get")
+        .count();
+    assert!(refused <= 30, "{refused}");
 }
