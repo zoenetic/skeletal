@@ -21,8 +21,14 @@ use std::time::Duration;
 use skel_proto::Conn;
 use skel_proto::prompt::{Answer, Show, VERSION, shown_hash};
 
-/// How long a prompt may stay open before it counts as "no".
+/// How long a prompt may stay open before it counts as "no". A deadline
+/// for the whole exchange, not per read.
 pub const TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Most prompts that may wait behind the one on screen. Past that a new
+/// one is "no" at once, so a flood of asks can't hold every other gesture
+/// for minutes.
+pub const MAX_WAITING: usize = 2;
 
 /// Why a prompt gave no usable answer. All of these mean "no".
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +69,8 @@ pub struct ProcessPrompter {
     pub env: Vec<(String, String)>,
     pub timeout: Duration,
     one_at_a_time: Mutex<()>,
+    /// Prompts on screen or waiting for it.
+    queued: std::sync::atomic::AtomicUsize,
 }
 
 impl ProcessPrompter {
@@ -73,6 +81,7 @@ impl ProcessPrompter {
             env: vec![],
             timeout: TIMEOUT,
             one_at_a_time: Mutex::new(()),
+            queued: Default::default(),
         }
     }
 
@@ -84,6 +93,40 @@ impl ProcessPrompter {
             .stdout(Stdio::null());
         cmd.spawn()
             .map_err(|e| NoAnswer::Unavailable(format!("{}: {e}", self.program.display())))
+    }
+}
+
+/// Counts a prompt in the queue until it's done.
+struct Queued<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl Drop for Queued<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Shuts the socket at the deadline, however slowly the other end sends.
+/// Stops when dropped.
+struct Deadline(Option<std::sync::mpsc::Sender<()>>);
+
+impl Deadline {
+    fn start(sock: &UnixStream, after: Duration) -> Deadline {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        if let Ok(sock) = sock.try_clone() {
+            std::thread::spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(after) {
+                    let _ = sock.shutdown(std::net::Shutdown::Both);
+                }
+            });
+        }
+        Deadline(Some(tx))
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        // Dropping the sender wakes the thread, which then exits.
+        self.0.take();
     }
 }
 
@@ -131,6 +174,12 @@ pub fn accept(sent: &[u8], show: &Show, answer: &[u8]) -> Result<String, NoAnswe
 
 impl Prompter for ProcessPrompter {
     fn ask(&self, mut show: Show) -> Result<String, NoAnswer> {
+        use std::sync::atomic::Ordering;
+        let ahead = self.queued.fetch_add(1, Ordering::SeqCst);
+        let _queued = Queued(&self.queued);
+        if ahead > MAX_WAITING {
+            return Err(NoAnswer::Unavailable("too many prompts waiting".into()));
+        }
         let _one = self.one_at_a_time.lock().unwrap_or_else(|e| e.into_inner());
         show.version = VERSION;
         show.id = random_id()?;
@@ -141,6 +190,7 @@ impl Prompter for ProcessPrompter {
         let _child = Reap(self.spawn(theirs)?);
         let _ = ours.set_read_timeout(Some(self.timeout));
         let _ = ours.set_write_timeout(Some(Duration::from_secs(5)));
+        let _deadline = Deadline::start(&ours, self.timeout);
         let mut conn = Conn::new(ours);
         conn.send(&sent, &[]).map_err(|_| NoAnswer::Dismissed)?;
         let body = match conn.recv() {
@@ -169,6 +219,7 @@ impl Prompter for NoPrompter {
 mod tests {
     use super::*;
     use skel_proto::prompt::{Choice, Kind, client};
+    use std::os::fd::AsFd;
 
     fn show() -> Show {
         Show {
@@ -212,6 +263,43 @@ mod tests {
             "close" => {}
             "silent" => std::thread::sleep(Duration::from_secs(30)),
             "badhash" => client::answer(&mut conn, &s, &"0".repeat(64), "purge").unwrap(),
+            "withfd" => {
+                let a = Answer {
+                    version: VERSION,
+                    id: s.id.clone(),
+                    shown: hash,
+                    choice: "purge".into(),
+                };
+                let body = serde_json::to_vec(&a).unwrap();
+                let fd = std::io::stdin();
+                conn.send(&body, &[fd.as_fd()]).unwrap();
+            }
+            "drip" => {
+                // Sends a frame one byte at a time, each just inside the
+                // read timeout.
+                let a = Answer {
+                    version: VERSION,
+                    id: s.id.clone(),
+                    shown: hash,
+                    choice: "purge".into(),
+                };
+                let body = serde_json::to_vec(&a).unwrap();
+                let mut sock = std::os::unix::net::UnixStream::from(
+                    std::io::stdin().as_fd().try_clone_to_owned().unwrap(),
+                );
+                // The framed bytes, as a Conn would send them.
+                let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+                Conn::new(a).send(&body, &[]).unwrap();
+                b.set_nonblocking(true).unwrap();
+                let mut frame = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut b, &mut frame);
+                for b in frame {
+                    if std::io::Write::write_all(&mut sock, &[b]).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
             "badid" => {
                 let mut other = s.clone();
                 other.id = "someone-else".into();
@@ -260,6 +348,16 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(slow.ask(show()), Err(NoAnswer::Dismissed));
         assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(
+            matches!(prompter("withfd").ask(show()), Err(NoAnswer::Mismatch(_))),
+            "an answer never carries fds"
+        );
+        // A deadline for the whole exchange, not per read.
+        let mut drip = prompter("drip");
+        drip.timeout = Duration::from_secs(1);
+        let started = std::time::Instant::now();
+        assert_eq!(drip.ask(show()), Err(NoAnswer::Dismissed));
+        assert!(started.elapsed() < Duration::from_secs(5));
         let missing = ProcessPrompter::new("/nonexistent/skel-prompt".into());
         assert!(matches!(missing.ask(show()), Err(NoAnswer::Unavailable(_))));
         let mut bad = show();
@@ -268,6 +366,31 @@ mod tests {
             prompter("purge").ask(bad),
             Err(NoAnswer::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn a_flood_of_prompts_is_turned_away() {
+        let p = std::sync::Arc::new({
+            let mut p = prompter("silent");
+            p.timeout = Duration::from_secs(2);
+            p
+        });
+        let held: Vec<_> = (0..=MAX_WAITING)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || p.ask(show()))
+            })
+            .collect();
+        while p.queued.load(std::sync::atomic::Ordering::SeqCst) <= MAX_WAITING {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            p.ask(show()),
+            Err(NoAnswer::Unavailable("too many prompts waiting".into()))
+        );
+        for h in held {
+            assert_eq!(h.join().unwrap(), Err(NoAnswer::Dismissed));
+        }
     }
 
     #[test]
