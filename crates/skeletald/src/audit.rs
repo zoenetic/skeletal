@@ -296,7 +296,7 @@ impl AuditLog {
             .flat_map(|b| b.split(|c| *c == b'\n'))
             .filter(|l| !l.is_empty());
         for l in lines {
-            match serde_json::from_slice::<Line>(&l)
+            match serde_json::from_slice::<Line>(l)
                 .ok()
                 .and_then(Line::into_linked)
             {
