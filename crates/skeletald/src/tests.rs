@@ -447,6 +447,162 @@ fn hello_comes_first_and_schema_is_strict() {
 }
 
 #[test]
+fn run_scope_for_terminal_and_agents() {
+    use skel_core::policy::Class as C;
+    use zeroize::Zeroizing;
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut kh = kh.lock().unwrap();
+    kh.init("personal", b"correct horse").unwrap();
+    let p = ItemPutParams {
+        path: "personal/openai".into(),
+        env: Some("OPENAI_API_KEY".into()),
+        values: Some(0),
+        ..ItemPutParams::default()
+    };
+    kh.put(
+        &p,
+        vec![("value".into(), Zeroizing::new(b"sk-live-123456".to_vec()))],
+    )
+    .unwrap();
+    kh.put(
+        &ItemPutParams {
+            path: "personal/other".into(),
+            values: Some(0),
+            ..ItemPutParams::default()
+        },
+        vec![("value".into(), Zeroizing::new(b"other-secret".to_vec()))],
+    )
+    .unwrap();
+
+    let repo = home.0.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:oz/demo.git\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+    )
+    .unwrap();
+    let cwd = repo.join("src");
+    let values =
+        |r: &crate::keyholder::Prepared| String::from_utf8(r.1.as_ref().unwrap().to_vec()).unwrap();
+
+    // Terminal: the want needs approving first.
+    let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
+    assert_eq!(r.0.needs, ["OPENAI_API_KEY"]);
+    assert_eq!(r.0.repo.as_deref(), Some("github.com/oz/demo"));
+    kh.rules_allow(&cwd, &["OPENAI_API_KEY".into()], None)
+        .unwrap();
+    let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
+    assert!(!r.0.scrub);
+    // Terminal may add -e refs.
+    let r = kh
+        .run_prepare(&cwd, C::Terminal, &[("X".into(), "personal/other".into())])
+        .unwrap();
+    assert!(values(&r).contains("X=other-secret"));
+
+    // Agents: default mode is ask, which refuses for now.
+    assert_eq!(
+        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+    kh.rules_mode(&cwd, "auto").unwrap();
+    let r = kh.run_prepare(&cwd, C::Agent, &[]).unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
+    assert!(r.0.scrub);
+    // No extras, no runs outside a repo.
+    assert_eq!(
+        kh.run_prepare(&cwd, C::Agent, &[("X".into(), "personal/other".into())])
+            .unwrap_err()
+            .kind(),
+        Some(Code::Refused)
+    );
+    assert_eq!(
+        kh.run_prepare(&home.0, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+    // An agent granting itself more by editing home rules gets nothing.
+    let rules = home.0.join("agents.skel.kdl");
+    let text = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(
+        &rules,
+        text.replace(
+            "allow-home",
+            "allow-home \"GH_TOKEN\" vault=\"x\"\n    allow-home",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+}
+
+#[test]
+fn approvals_are_tied_to_the_folder() {
+    use skel_core::policy::Class as C;
+    use zeroize::Zeroizing;
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut kh = kh.lock().unwrap();
+    kh.init("personal", b"correct horse").unwrap();
+    let p = ItemPutParams {
+        path: "personal/openai".into(),
+        env: Some("OPENAI_API_KEY".into()),
+        values: Some(0),
+        ..ItemPutParams::default()
+    };
+    kh.put(
+        &p,
+        vec![("value".into(), Zeroizing::new(b"sk-live-123456".to_vec()))],
+    )
+    .unwrap();
+    let clone = |name: &str, remote: &str| {
+        let repo = home.0.join(name);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            format!("[remote \"origin\"]\n\turl = {remote}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("skeletal.kdl"),
+            "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+        )
+        .unwrap();
+        repo
+    };
+    let a = clone("a", "git@github.com:oz/demo.git");
+    kh.rules_allow(&a, &["OPENAI_API_KEY".into()], None)
+        .unwrap();
+    kh.rules_mode(&a, "auto").unwrap();
+    assert!(kh.run_prepare(&a, C::Agent, &[]).unwrap().1.is_some());
+    // An agent in another repo points its origin at the approved remote.
+    let b = clone("b", "git@github.com:oz/demo.git");
+    assert_eq!(
+        kh.run_prepare(&b, C::Agent, &[]).unwrap_err().kind(),
+        Some(Code::Refused)
+    );
+    // From the terminal, the second clone asks again.
+    assert_eq!(
+        kh.run_prepare(&b, C::Terminal, &[]).unwrap().0.needs,
+        ["OPENAI_API_KEY"]
+    );
+    // The rule names the folder it was approved for.
+    let text = std::fs::read_to_string(home.0.join("agents.skel.kdl")).unwrap();
+    assert!(
+        text.contains(&format!("path=\"{}\"", a.display())),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_write_cut_short_after_the_log_finishes_on_the_next_start() {
     let home = TempHome::new();
     let kh = keyholder(&home);
@@ -646,21 +802,23 @@ fn garbage_collection_keeps_live_candidates() {
 #[test]
 fn who_may_call_what() {
     use crate::server::allowed;
-    let all = [
-        "hello",
-        "status",
-        "init",
-        "unlock.password",
-        "lock",
-        "vault.list",
-        "item.list",
-        "item.get",
-        "item.put",
+    // Every method skel-proto defines, read from its source, so a new
+    // method can't slip past this table.
+    let src = include_str!("../../skel-proto/src/methods.rs");
+    let all: Vec<&str> = src
+        .split("method!(")
+        .skip(1)
+        .filter_map(|m| m.split('"').nth(1))
+        .collect();
+    for m in [
+        "rules.allow",
+        "rules.mode",
+        "env.use",
         "item.purge",
-        "item.delete",
-        "backup.restore",
         "run.prepare",
-    ];
+    ] {
+        assert!(all.contains(&m), "{m} missing from {all:?}");
+    }
     for m in all {
         assert!(allowed(Class::Terminal, false, m), "terminal {m}");
         let agent = matches!(m, "hello" | "status" | "run.prepare");

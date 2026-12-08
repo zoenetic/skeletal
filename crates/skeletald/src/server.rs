@@ -213,6 +213,11 @@ impl Server {
             secret::from_fd(fd)
                 .map_err(|e| rpc(Code::Invalid, format!("couldn't read the value: {e}")))
         };
+        // The caller's folder, read from /proc, not taken from the client.
+        let cwd = || {
+            crate::rules::caller_cwd(peer.pid)
+                .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
+        };
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         match req.method.as_str() {
             Hello::NAME => {
@@ -351,6 +356,39 @@ impl Server {
                         version: kh.backup_restore(&p.vault, &p.day)?,
                     },
                 )
+            }
+            RunPrepare::NAME => {
+                let p: RunPrepareParams = req.params()?;
+                let refs: Vec<(String, String)> =
+                    p.refs.into_iter().map(|r| (r.name, r.path)).collect();
+                for (n, _) in &refs {
+                    if !skel_core::format::is_env_name(n) {
+                        return Err(rpc(Code::Invalid, format!("`{n}` isn't a variable name")));
+                    }
+                }
+                let (r, values) = kh.run_prepare(&cwd()?, peer.class, &refs)?;
+                match values {
+                    Some(v) => {
+                        let fd =
+                            secret::to_fd(&v).map_err(|e| rpc(Code::Internal, e.to_string()))?;
+                        Ok((Response::ok(id, &r, 1), vec![fd]))
+                    }
+                    None => ok(id, &r),
+                }
+            }
+            RulesAllow::NAME => {
+                let p: RulesAllowParams = req.params()?;
+                kh.rules_allow(&cwd()?, &p.names, p.vault.as_deref())?;
+                ok(id, &Empty {})
+            }
+            RulesMode::NAME => {
+                let p: RulesModeParams = req.params()?;
+                kh.rules_mode(&cwd()?, &p.mode)?;
+                ok(id, &Empty {})
+            }
+            EnvUse::NAME => {
+                let p: EnvUseParams = req.params()?;
+                ok(id, &kh.env_use(&cwd()?, p.env)?)
             }
             other => Err(rpc(Code::Invalid, format!("unknown method `{other}`"))),
         }

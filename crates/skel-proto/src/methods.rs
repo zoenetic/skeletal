@@ -351,21 +351,27 @@ pub struct RunRef {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunPrepareParams {
+    /// What will run (for the audit line and, later, approvals).
     pub argv: Vec<String>,
-    pub cwd: String,
-    /// The repo's `skeletal.kdl`, if any: agents are scoped to it (R2).
+    /// `-e NAME=vault/item#field` extras (terminal callers only).
     #[serde(default)]
-    pub repo: Option<String>,
     pub refs: Vec<RunRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunPrepareResult {
-    /// `NAME=value\0…`.
-    pub values: Fd,
+    /// `NAME=value\0…`, unless something still needs approving.
+    pub values: Option<Fd>,
     /// Output must be scrubbed of these values (agent callers).
     pub scrub: bool,
+    /// `want`s this repo asks for that you haven't approved yet.
+    pub needs: Vec<String>,
+    /// The repo skeletald found from the caller's folder, if any.
+    pub repo: Option<String>,
+    /// Variables of the chosen `env` block it can't fill yet (repo vaults
+    /// arrive in M3).
+    pub unserved: Vec<String>,
 }
 
 method!(
@@ -374,6 +380,47 @@ method!(
     RunPrepareParams,
     RunPrepareResult
 );
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesAllowParams {
+    /// Variable names from the repo's `want`s.
+    pub names: Vec<String>,
+    /// Which home vault to take them from, if more than one has them.
+    #[serde(default)]
+    pub vault: Option<String>,
+}
+
+method!(RulesAllow, "rules.allow", RulesAllowParams, Empty);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesModeParams {
+    /// `ask`, `auto` or `off`, for the repo you're in.
+    pub mode: String,
+}
+
+method!(RulesMode, "rules.mode", RulesModeParams, Empty);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvUseParams {
+    /// `None` shows the current choice; `Some("")` goes back to the
+    /// plain `env` block.
+    #[serde(default)]
+    pub env: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvUseResult {
+    pub repo: String,
+    pub env: Option<String>,
+    /// Named `env` blocks the repo has.
+    pub available: Vec<String>,
+}
+
+method!(EnvUse, "env.use", EnvUseParams, EnvUseResult);
 
 #[cfg(test)]
 mod tests {

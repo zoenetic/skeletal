@@ -243,3 +243,201 @@ mod tests {
         }
     }
 }
+
+/// What `skel run` may hand out (R2, Oz 21 Nov). Pure: the key holder
+/// gathers the facts, this decides.
+pub mod run {
+    use super::Class;
+    use crate::format::{HomeGrant, Mode};
+
+    /// A value `skel run` would put in the child's environment.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Source {
+        /// `want "NAME"` approved for this repo: the home item exported as
+        /// NAME in `vault_id`.
+        Want { name: String, vault_id: String },
+        /// `-e NAME=vault/item#field` from your own terminal.
+        Explicit { name: String, path: String },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Decision {
+        Serve {
+            sources: Vec<Source>,
+            scrub: bool,
+        },
+        /// The repo wants these and you haven't approved them yet.
+        NeedsGrant(Vec<String>),
+        Refused(String),
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct Facts<'a> {
+        pub class: Class,
+        /// The repo's `want`s (empty outside a repo).
+        pub wants: &'a [String],
+        /// Approved `allow-home` grants for this repo.
+        pub grants: &'a [HomeGrant],
+        /// The repo's agent mode from home rules.
+        pub mode: Mode,
+        /// `-e NAME=path` given on the command line.
+        pub explicit: &'a [(String, String)],
+    }
+
+    pub fn decide(f: &Facts<'_>) -> Decision {
+        let mut sources = Vec::new();
+        let mut missing = Vec::new();
+        for w in f.wants {
+            match f.grants.iter().find(|g| g.env == *w) {
+                Some(g) => sources.push(Source::Want {
+                    name: w.clone(),
+                    vault_id: g.vault_id.clone(),
+                }),
+                None => missing.push(w.clone()),
+            }
+        }
+        match f.class {
+            Class::Terminal => {
+                if !missing.is_empty() {
+                    return Decision::NeedsGrant(missing);
+                }
+                for (name, path) in f.explicit {
+                    sources.push(Source::Explicit {
+                        name: name.clone(),
+                        path: path.clone(),
+                    });
+                }
+                Decision::Serve {
+                    sources,
+                    scrub: false,
+                }
+            }
+            Class::Agent => {
+                match f.mode {
+                    Mode::Off => Decision::Refused("agent access is off for this repo".into()),
+                    // Ask needs a prompt skeletald draws (M2); until then it
+                    // refuses rather than handing values out unasked.
+                    Mode::Ask => Decision::Refused(
+                        "this repo's agent mode is ask, and asking isn't built yet".into(),
+                    ),
+                    Mode::Auto => {
+                        if !f.explicit.is_empty() {
+                            return Decision::Refused("agents can't name extra values with -e; add a `want` and approve it".into());
+                        }
+                        if !missing.is_empty() {
+                            // A want can't be granted from an agent session.
+                            return Decision::Refused(format!(
+                                "not approved for this repo yet: {}",
+                                missing.join(", ")
+                            ));
+                        }
+                        Decision::Serve {
+                            sources,
+                            scrub: true,
+                        }
+                    }
+                }
+            }
+            Class::Other => Decision::Refused("only the skel command can run things".into()),
+        }
+    }
+
+    /// `git@github.com:oz/x.git`, `https://github.com/oz/x` and
+    /// `ssh://git@github.com/oz/x.git` all become `github.com/oz/x`.
+    pub fn normalize_remote(url: &str) -> Option<String> {
+        let u = url.trim();
+        let rest = if let Some((scheme, rest)) = u.split_once("://") {
+            if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+                return None;
+            }
+            let rest = rest.split_once('@').map_or(rest, |(_, r)| r);
+            // Drop a port.
+            match rest.split_once('/') {
+                Some((host, path)) => format!("{}/{path}", host.split(':').next().unwrap_or(host)),
+                None => return None,
+            }
+        } else {
+            let rest = u.split_once('@').map_or(u, |(_, r)| r);
+            let (host, path) = rest.split_once(':')?;
+            format!("{host}/{path}")
+        };
+        let rest = rest.trim_end_matches('/');
+        let rest = rest.strip_suffix(".git").unwrap_or(rest);
+        let host_path = rest.to_ascii_lowercase();
+        (host_path.contains('/') && !host_path.contains("..")).then_some(host_path)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn grant(env: &str) -> HomeGrant {
+            HomeGrant {
+                env: env.into(),
+                vault_id: "vlt_x".into(),
+            }
+        }
+
+        #[test]
+        fn scope() {
+            let wants = vec!["OPENAI_API_KEY".to_owned(), "GH_TOKEN".to_owned()];
+            let grants = vec![grant("OPENAI_API_KEY")];
+            let explicit = vec![("DB".to_owned(), "personal/db".to_owned())];
+            let mut f = Facts {
+                class: Class::Terminal,
+                wants: &wants,
+                grants: &grants,
+                mode: Mode::Auto,
+                explicit: &explicit,
+            };
+            assert_eq!(decide(&f), Decision::NeedsGrant(vec!["GH_TOKEN".into()]));
+            f.class = Class::Agent;
+            assert!(matches!(decide(&f), Decision::Refused(_)));
+            let grants = vec![grant("OPENAI_API_KEY"), grant("GH_TOKEN")];
+            f.grants = &grants;
+            // Agents can't add -e refs.
+            assert!(matches!(decide(&f), Decision::Refused(_)));
+            f.explicit = &[];
+            match decide(&f) {
+                Decision::Serve { sources, scrub } => {
+                    assert!(scrub);
+                    assert_eq!(sources.len(), 2);
+                }
+                d => panic!("{d:?}"),
+            }
+            f.mode = Mode::Off;
+            assert!(matches!(decide(&f), Decision::Refused(_)));
+            f.mode = Mode::Ask;
+            assert!(matches!(decide(&f), Decision::Refused(_)));
+            f.class = Class::Terminal;
+            f.explicit = &explicit;
+            match decide(&f) {
+                Decision::Serve { sources, scrub } => {
+                    assert!(!scrub);
+                    assert_eq!(sources.len(), 3);
+                }
+                d => panic!("{d:?}"),
+            }
+            f.class = Class::Other;
+            assert!(matches!(decide(&f), Decision::Refused(_)));
+        }
+
+        #[test]
+        fn remotes() {
+            for u in [
+                "git@github.com:Oz/Skeletal.git",
+                "https://github.com/oz/skeletal",
+                "ssh://git@github.com:22/oz/skeletal.git",
+                "https://github.com/oz/skeletal.git/",
+            ] {
+                assert_eq!(
+                    normalize_remote(u).as_deref(),
+                    Some("github.com/oz/skeletal"),
+                    "{u}"
+                );
+            }
+            assert_eq!(normalize_remote("file:///tmp/x"), None);
+            assert_eq!(normalize_remote("/tmp/x"), None);
+        }
+    }
+}

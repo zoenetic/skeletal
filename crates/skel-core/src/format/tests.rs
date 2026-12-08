@@ -377,6 +377,47 @@ fn repo_errors() {
         vec![Code::Duplicate]
     );
     assert_eq!(err_codes(&format!("{head}want \"1A\"\n")), vec![Code::Name]);
+    // Loader variables can't be wanted or set from a vault (W6).
+    for bad in [
+        "LD_PRELOAD",
+        "BASH_ENV",
+        "PATH",
+        "node_options",
+        "DYLD_INSERT_LIBRARIES",
+        "GIT_ASKPASS",
+        "GIT_CONFIG_COUNT",
+        "SSH_ASKPASS",
+        "EDITOR",
+        "LESSOPEN",
+        "https_proxy",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "BASH_FUNC_ls",
+        "_JAVA_OPTIONS",
+        "NODE_EXTRA_CA_CERTS",
+        "PYTHONINSPECT",
+    ] {
+        assert_eq!(
+            err_codes(&format!("{head}want \"{bad}\"\n")),
+            vec![Code::Name],
+            "{bad}"
+        );
+    }
+    // Ordinary secrets still pass.
+    for ok in [
+        "OPENAI_API_KEY",
+        "DATABASE_URL",
+        "GITHUB_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+    ] {
+        assert!(parse(&format!("{head}want \"{ok}\"\n")).is_ok(), "{ok}");
+    }
+    assert_eq!(
+        err_codes(&format!(
+            "{head}env {{\n    LD_PRELOAD (ref)\"dev/x#value\"\n}}\n"
+        )),
+        vec![Code::Name]
+    );
     assert_eq!(
         err_codes(&format!("{head}env {{\n}}\nenv {{\n}}\n")),
         vec![Code::Duplicate]

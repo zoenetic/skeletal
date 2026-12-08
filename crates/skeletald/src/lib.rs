@@ -7,6 +7,7 @@
 pub mod home;
 pub mod keyholder;
 pub mod peer;
+pub mod rules;
 pub mod server;
 pub mod vault;
 

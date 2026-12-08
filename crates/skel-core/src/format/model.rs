@@ -181,6 +181,14 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Ask => "ask",
+            Mode::Auto => "auto",
+            Mode::Off => "off",
+        }
+    }
+
     pub fn from_name(s: &str) -> Option<Mode> {
         Some(match s {
             "ask" => Mode::Ask,
@@ -203,6 +211,10 @@ pub struct AgentsFile {
 pub struct RepoRule {
     /// The repo's remote, e.g. `github.com/oz/skeletal`.
     pub remote: String,
+    /// The clone's folder this rule was approved for. A rule only applies
+    /// when both the remote and the folder match, so an agent can't borrow
+    /// another repo's approvals by rewriting `.git/config`.
+    pub path: Option<String>,
     pub mode: Option<Mode>,
     pub allow: Vec<Pattern>,
     pub allow_home: Vec<HomeGrant>,
