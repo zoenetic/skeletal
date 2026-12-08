@@ -14,7 +14,7 @@ mod model;
 mod names;
 mod types;
 
-pub use check::parse_store;
+pub use check::{is_sealed_text, parse_store};
 pub use error::{Code, Diagnostic, Position};
 pub use model::*;
 pub use names::{
