@@ -108,6 +108,9 @@ pub struct Read {
 struct Tail {
     seq: u64,
     prev: [u8; 32],
+    /// Head seq whose `audit.dropped` entry is already written, so a
+    /// rotation that keeps failing after it doesn't write it again.
+    dropped_for: Option<u64>,
 }
 
 /// Raw bytes of every kept file, oldest first, plus the head record.
@@ -142,6 +145,7 @@ impl AuditLog {
             tail: Mutex::new(Tail {
                 seq: 0,
                 prev: GENESIS,
+                dropped_for: None,
             }),
             #[cfg(test)]
             fail_writes: Default::default(),
@@ -245,18 +249,21 @@ impl AuditLog {
                 let Some((seq, prev)) = head else {
                     return Err(std::io::Error::other("no whole entry to keep"));
                 };
-                self.append(
-                    t,
-                    Entry {
-                        time: crate::keyholder::now(),
-                        class: "skeletald".into(),
-                        pid: std::process::id() as i32,
-                        method: "audit.dropped".into(),
-                        target: Some(format!("entries up to {}", seq.saturating_sub(1))),
-                        outcome: "ok".into(),
-                        ..Entry::default()
-                    },
-                )?;
+                if t.dropped_for != Some(seq) {
+                    self.append(
+                        t,
+                        Entry {
+                            time: crate::keyholder::now(),
+                            class: "skeletald".into(),
+                            pid: std::process::id() as i32,
+                            method: "audit.dropped".into(),
+                            target: Some(format!("entries up to {}", seq.saturating_sub(1))),
+                            outcome: "ok".into(),
+                            ..Entry::default()
+                        },
+                    )?;
+                    t.dropped_for = Some(seq);
+                }
                 let rec = format!("{seq} {prev}\n");
                 skel_store::folder::write_atomic(&self.dir.join(HEAD), rec.as_bytes())?;
                 last
@@ -265,7 +272,9 @@ impl AuditLog {
         for w in (1..=top).rev() {
             std::fs::rename(slot(w - 1), slot(w))?;
         }
-        std::fs::rename(self.path(), slot(0))
+        std::fs::rename(self.path(), slot(0))?;
+        t.dropped_for = None;
+        Ok(())
     }
 
     /// Checks a line could be written now: the file opens for appending
@@ -511,6 +520,32 @@ mod tests {
         assert_eq!(r.broken_at, None);
         assert_eq!(r.entries.first().unwrap().entry.seq, first.seq);
         assert_eq!(dropped(&log), before);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_rotation_that_keeps_failing_says_so_once() {
+        let d = tmp();
+        let mut log = AuditLog::open_in(d.clone()).unwrap();
+        log.rotate_at = 600;
+        while !d.join(OLD[2]).exists() {
+            log.record(entry("m")).unwrap();
+        }
+        // A folder where the head file goes: writing it fails.
+        std::fs::create_dir(d.join(HEAD)).unwrap();
+        for _ in 0..20 {
+            log.record(entry("m")).unwrap();
+        }
+        let dropped = std::fs::read(d.join(FILE))
+            .unwrap()
+            .split(|c| *c == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Line>(l).ok())
+            .filter(|l| l.method == "audit.dropped")
+            .count();
+        assert_eq!(dropped, 1);
+        std::fs::remove_dir(d.join(HEAD)).unwrap();
+        log.record(entry("m")).unwrap();
+        assert_eq!(log.read().unwrap().broken_at, None);
         let _ = std::fs::remove_dir_all(d);
     }
 
