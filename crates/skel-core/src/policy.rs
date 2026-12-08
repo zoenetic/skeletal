@@ -126,6 +126,7 @@ pub fn classify(
     } else if !skel_exe.is_empty() && caller.exe == skel_exe && !caller.unreadable && !orphaned {
         Class::Terminal
     } else if !caller.unreadable
+        && !orphaned
         && helper_exes
             .iter()
             .any(|h| !h.is_empty() && *h == caller.exe)
@@ -167,6 +168,9 @@ mod tests {
         let mut hidden = applet.clone();
         hidden.unreadable = true;
         assert_eq!(c(&hidden, std::slice::from_ref(&panel)), Class::Other);
+        // Cut loose from whoever started it (an agent can double-fork),
+        // it's nobody special either. The real one is cosmic-panel's child.
+        assert_eq!(classify(&applet, &[], SKEL, &helpers, true), Class::Other);
     }
 
     #[test]
