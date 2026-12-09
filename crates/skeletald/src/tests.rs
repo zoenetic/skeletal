@@ -567,24 +567,32 @@ fn run_scope_for_terminal_and_agents() {
         folder: cwd.display().to_string(),
         path: path.into(),
     };
-    assert!(!kh.piped_ok(&cwd, &piped("personal/openai")).unwrap());
+    assert!(!kh.piped_ok(&cwd, &piped("personal/openai"), true).unwrap());
     kh.rules_allow(&cwd, &["OPENAI_API_KEY".into()], None)
         .unwrap();
     let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
     assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
     assert!(!r.0.scrub);
     // W1: a pipe gets what `skel run` would give here with no prompt...
-    assert!(kh.piped_ok(&cwd, &piped("personal/openai")).unwrap());
-    assert!(kh.piped_ok(&cwd, &piped("personal/openai#value")).unwrap());
+    assert!(kh.piped_ok(&cwd, &piped("personal/openai"), true).unwrap());
+    assert!(
+        kh.piped_ok(&cwd, &piped("personal/openai#value"), true)
+            .unwrap()
+    );
     // ...but not other home items, nor the same item outside the repo,
-    assert!(!kh.piped_ok(&cwd, &piped("personal/other")).unwrap());
-    assert!(!kh.piped_ok(&home.0, &piped("personal/openai")).unwrap());
+    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
+    assert!(
+        !kh.piped_ok(&home.0, &piped("personal/openai"), true)
+            .unwrap()
+    );
     // until you say "until locked", which lasts until the lock.
     kh.remember_piped(piped("personal/other"));
-    assert!(kh.piped_ok(&cwd, &piped("personal/other")).unwrap());
+    assert!(kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
+    // A caller whose parent we couldn't read never matches one.
+    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), false).unwrap());
     kh.lock();
     kh.unlock_password(b"correct horse").unwrap();
-    assert!(!kh.piped_ok(&cwd, &piped("personal/other")).unwrap());
+    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
     // Terminal may add -e refs.
     let r = kh
         .run_prepare(&cwd, C::Terminal, &[("X".into(), "personal/other".into())])

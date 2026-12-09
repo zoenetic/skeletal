@@ -955,15 +955,17 @@ impl Keyholder {
 
     /// Whether a piped `item.get` needs no prompt (SPEC-004 W1): approved
     /// until lock already, or something `skel run` would hand out in
-    /// `cwd` (an approved `want` of the repo there).
+    /// `cwd` (an approved `want` of the repo there). Approvals until lock
+    /// count only for a `known_program`.
     pub fn piped_ok(
         &mut self,
         cwd: &Path,
         piped: &crate::gesture::Piped,
+        known_program: bool,
     ) -> Result<bool, RpcError> {
         let home = self.cfg.home.clone();
         let u = self.me()?;
-        if u.piped.contains(piped) {
+        if known_program && u.piped.contains(piped) {
             return Ok(true);
         }
         let Some(repo) = Self::repo_of(cwd)? else {

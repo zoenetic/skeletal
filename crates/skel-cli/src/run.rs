@@ -73,7 +73,8 @@ pub fn run(env: &[String], argv: &[String]) -> Result<u8> {
             &[],
         )
         .map_err(|e| {
-            if e.message == "not approved" {
+            // A no keeps the `skel allow` hint; no window keeps its own.
+            if e.code == exit::REFUSED && e.fix.is_none() {
                 refused()
             } else {
                 e

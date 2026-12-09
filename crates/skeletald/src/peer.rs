@@ -21,8 +21,11 @@ pub struct Peer {
     /// [`skel_core::audit::short_command`] gives it; None if unreadable.
     /// Read once here, while the caller is known to be alive.
     pub parent: Option<String>,
-    /// The parent's executable path, when readable.
+    /// The parent's executable path and its whole (capped) command line,
+    /// when readable: what a piped get's "Until locked" is tied to, so
+    /// `bash -c 'one thing'` doesn't approve `bash -c 'another'`.
     pub parent_exe: Option<String>,
+    pub parent_argv: Option<Vec<String>>,
     /// Held for the connection's life (T7).
     _pidfd: Option<OwnedFd>,
 }
@@ -113,6 +116,7 @@ pub fn inspect(
         class,
         parent: up.and_then(|p| skel_core::audit::short_command(&p.args)),
         parent_exe: up.map(|p| p.exe.clone()),
+        parent_argv: up.map(|p| p.args.clone()),
         _pidfd: pidfd,
     })
 }

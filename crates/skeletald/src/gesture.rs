@@ -170,17 +170,20 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
                 )),
                 GetTo::Pipe => {
                     let dir = cwd()?;
+                    // Only a program we can see may be approved until lock:
+                    // an unreadable parent would make every such caller
+                    // share one answer.
+                    let program = match (&peer.parent_exe, &peer.parent_argv) {
+                        (Some(exe), Some(argv)) => Some(format!("{exe}\0{}", argv.join("\0"))),
+                        _ => None,
+                    };
                     let piped = Piped {
-                        program: format!(
-                            "{}\0{}",
-                            peer.parent_exe.as_deref().unwrap_or_default(),
-                            peer.parent.as_deref().unwrap_or_default()
-                        ),
+                        program: program.clone().unwrap_or_default(),
                         folder: dir.display().to_string(),
                         path: p.path.clone(),
                     };
                     let mut k = kh.lock().unwrap_or_else(|e| e.into_inner());
-                    if k.piped_ok(&dir, &piped)? {
+                    if k.piped_ok(&dir, &piped, program.is_some())? {
                         return Ok(Need::Nothing);
                     }
                     drop(k);
@@ -195,14 +198,18 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
                                 "",
                                 None,
                                 vec![p.path],
-                                vec![
-                                    choice("deny", "Deny"),
-                                    choice("once", "Once"),
-                                    primary("lock", "Until locked"),
-                                ],
+                                if program.is_some() {
+                                    vec![
+                                        choice("deny", "Deny"),
+                                        choice("once", "Once"),
+                                        primary("lock", "Until locked"),
+                                    ]
+                                } else {
+                                    vec![choice("deny", "Deny"), primary("once", "Once")]
+                                },
                             )
                         }),
-                        remember: Some(piped),
+                        remember: program.is_some().then_some(piped),
                         grants: None,
                     })
                 }
@@ -403,6 +410,17 @@ mod tests {
             show.id = "x".into();
             assert_eq!(show.check(), Ok(()), "{}", r.method);
         }
+        // A parent we can't read: no "Until locked", nothing remembered.
+        let mut hidden = crate::peer::inspect(&a, "", &[]).unwrap();
+        hidden.parent = None;
+        hidden.parent_exe = None;
+        hidden.parent_argv = None;
+        let pipe = req(ItemGet::NAME, serde_json::json!({ "path": "personal/x" }));
+        let Need::Ask { show, remember, .. } = need(&kh, &hidden, &pipe).unwrap() else {
+            panic!("a pipe outside a repo asks");
+        };
+        assert_eq!(remember, None);
+        assert!(show.choices.iter().all(|c| c.id != "lock"));
         let found: Vec<_> = (0..skel_proto::prompt::MAX_NAMES)
             .map(|i| {
                 let g = HomeGrant {
