@@ -1876,6 +1876,46 @@ fn want_and_agents_lists() {
         )
         .unwrap_err();
     assert_eq!(code(e), Code::Invalid);
+    let allow_at = |c: &mut Client, folder: String| {
+        c.call::<RulesAllow>(
+            &RulesAllowParams {
+                names: vec!["STRIPE_KEY".into()],
+                vault: None,
+                folder: Some(folder),
+            },
+            &[],
+        )
+    };
+    // `..` is refused, however it resolves.
+    let dotted = format!("{}/sub/..", a.display());
+    assert_eq!(code(allow_at(&mut p, dotted).unwrap_err()), Code::Invalid);
+    // A subfolder approves for the repo above it, and the prompt says
+    // which: the root, not the folder typed. (No STRIPE_KEY item, so it
+    // stops at NotFound after resolving.)
+    std::fs::create_dir_all(a.join("sub")).unwrap();
+    let before = shown.shown.lock().unwrap().len();
+    let e = allow_at(&mut p, a.join("sub").display().to_string()).unwrap_err();
+    assert_eq!(code(e), Code::NotFound, "no item exports STRIPE_KEY");
+    assert_eq!(shown.shown.lock().unwrap().len(), before, "nothing shown");
+    put(
+        &mut t,
+        "personal/stripe",
+        None,
+        Some("STRIPE_KEY"),
+        &[("value", "sk_test_1")],
+    )
+    .unwrap();
+    allow_at(&mut p, a.join("sub").display().to_string()).unwrap();
+    let d = shown
+        .shown
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .detail
+        .clone()
+        .unwrap();
+    assert!(d.ends_with("/a"), "{d}");
 
     let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
     let row = |repo: &str, name: &str| {
@@ -1888,7 +1928,7 @@ fn want_and_agents_lists() {
         row("oz/a", "OPENAI_API_KEY").vault.as_deref(),
         Some("personal")
     );
-    assert_eq!(row("oz/a", "STRIPE_KEY").vault, None, "waiting");
+    assert_eq!(row("oz/a", "STRIPE_KEY").vault.as_deref(), Some("personal"));
     assert_eq!(row("oz/b", "OPENAI_API_KEY").wanted, Some(true));
     assert_eq!(row("oz/a", "OPENAI_API_KEY").folder.as_deref(), a.to_str());
 
@@ -1916,9 +1956,31 @@ fn want_and_agents_lists() {
             &[],
         )
     };
+    // Not while agents.skel.kdl has edits you haven't accepted.
+    let rules_path = home.0.join("agents.skel.kdl");
+    let kept = std::fs::read_to_string(&rules_path).unwrap();
+    std::fs::write(&rules_path, format!("{kept}\n// edited\n")).unwrap();
+    assert_eq!(
+        code(revoke(&mut t, &w, "OPENAI_API_KEY").unwrap_err()),
+        Code::Conflict
+    );
+    std::fs::write(&rules_path, &kept).unwrap();
     revoke(&mut t, &w, "OPENAI_API_KEY").unwrap();
     let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
     assert!(!ws.iter().any(|x| x.repo.ends_with("oz/b")), "{ws:?}");
+    // Revoking one name leaves the repo's others.
+    let wa = row("oz/a", "STRIPE_KEY");
+    revoke(&mut t, &wa, "STRIPE_KEY").unwrap();
+    let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
+    let left: Vec<_> = ws
+        .iter()
+        .filter(|x| x.repo.ends_with("oz/a"))
+        .map(|x| (x.name.as_str(), x.vault.as_deref()))
+        .collect();
+    assert_eq!(
+        left,
+        [("OPENAI_API_KEY", Some("personal")), ("STRIPE_KEY", None)]
+    );
     // Revoking what isn't approved says so.
     assert_eq!(
         code(revoke(&mut t, &w, "OPENAI_API_KEY").unwrap_err()),
@@ -1943,7 +2005,9 @@ fn want_and_agents_lists() {
         .unwrap();
     log.record(run("ok", &["OPENAI_API_KEY"], now - 30))
         .unwrap();
-    log.record(run("SKEL-E403", &[], now - 10)).unwrap();
+    log.record(run("SKEL-E320", &[], now - 10)).unwrap();
+    // A locked service isn't a refusal.
+    log.record(run("SKEL-E310", &[], now - 5)).unwrap();
     log.record(run("ok", &["OLD"], now - 3 * 86_400)).unwrap();
     // No folder in the entry: no repo or mode is guessed for it.
     let mut nowhere = run("ok", &[], now - 20);

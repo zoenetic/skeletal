@@ -213,6 +213,7 @@ enum Command {
         command: Option<WantCommand>,
     },
     /// Agents: what they ran and which values they got; how they get them.
+    #[command(args_conflicts_with_subcommands = true)]
     Agents {
         /// Since: 30m, 2h, 3d, 1w, or a day like 2026-12-08 (UTC).
         /// Without it, the last 24 hours.

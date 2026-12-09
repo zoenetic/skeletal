@@ -104,6 +104,12 @@ pub fn revoke(repo: &str, names: &[String]) -> Result<()> {
     let mut c = connect()?;
     let ws = wants(&mut c)?;
     let (remote, folder) = find(&ws, repo)?;
+    if remote.is_empty() {
+        return Err(
+            Fail::usage(format!("nothing is approved for {}", printable(repo)))
+                .fix("see what is with `skel want`"),
+        );
+    }
     call::<WantRevoke>(
         &mut c,
         &WantRevokeParams {
@@ -162,4 +168,51 @@ pub fn agents(since: Option<&str>, json: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn w(repo: &str, folder: &str) -> WantInfo {
+        WantInfo {
+            repo: repo.into(),
+            folder: Some(folder.into()),
+            name: "A".into(),
+            vault: None,
+            wanted: Some(true),
+        }
+    }
+
+    #[test]
+    fn finds_repos_by_folder_or_remote() {
+        let dir = std::env::temp_dir().join(format!("skel-want-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.canonicalize().unwrap().display().to_string();
+        let ws = vec![
+            w("github.com/oz/a", &d),
+            w("github.com/oz/a", &d),
+            w("github.com/oz/b", "/gone/b1"),
+            w("github.com/oz/b", "/gone/b2"),
+            w("github.com/oz/c", "/gone/c"),
+        ];
+        // A folder: matched to its rule.
+        assert_eq!(
+            find(&ws, &d).unwrap(),
+            ("github.com/oz/a".to_owned(), Some(d.clone()))
+        );
+        // A remote with one clone, even one that's gone.
+        assert_eq!(
+            find(&ws, "github.com/oz/c").unwrap(),
+            ("github.com/oz/c".to_owned(), Some("/gone/c".to_owned()))
+        );
+        // Two clones: name the folder instead.
+        assert!(find(&ws, "github.com/oz/b").is_err());
+        // Unknown.
+        assert!(find(&ws, "github.com/oz/zzz").is_err());
+        // A folder with no rule: no remote, so revoke has nothing to do.
+        assert_eq!(find(&[], &d).unwrap(), (String::new(), Some(d.clone())));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

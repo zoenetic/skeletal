@@ -876,7 +876,9 @@ impl Server {
                 if names.len() < MAX_NAMES {
                     names.extend(e.names.iter().cloned());
                 }
-            } else {
+            } else if [Code::Refused.id(), Code::NeedsApproval.id()].contains(&e.outcome.as_str()) {
+                // Policy said no. Locked, invalid and internal errors
+                // aren't refusals.
                 row.refused = row.refused.saturating_add(1);
             }
             row.last = row.last.max(e.time);

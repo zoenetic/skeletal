@@ -488,17 +488,30 @@ pub fn need(
     }
 }
 
-/// The folder `rules.allow` is for: the one named (absolute, for `skel
-/// want approve`), or else the caller's.
+/// The folder `rules.allow` is for: the caller's, or for `skel want
+/// approve` the root of the repo at a named folder. Plain absolute paths
+/// only (no `..`), and the root is what's shown and saved.
 pub(crate) fn allow_folder(
     folder: Option<&str>,
     cwd: impl FnOnce() -> Result<std::path::PathBuf, RpcError>,
 ) -> Result<std::path::PathBuf, RpcError> {
-    match folder {
-        Some(f) if Path::new(f).is_absolute() => Ok(std::path::PathBuf::from(f)),
-        Some(_) => Err(rpc(Code::Invalid, "the repo's folder must be absolute")),
-        None => cwd(),
+    use std::path::Component;
+    let Some(f) = folder else {
+        return cwd();
+    };
+    let p = Path::new(f);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(rpc(
+            Code::Invalid,
+            "the repo's folder must be a plain absolute path",
+        ));
     }
+    let repo = crate::rules::find_repo(p)?
+        .ok_or_else(|| rpc(Code::NotFound, "no skeletal.kdl in or above that folder"))?;
+    Ok(repo.root)
 }
 
 /// `rules.allow`'s prompt: each name with the item it would come from.
