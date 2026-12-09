@@ -663,10 +663,26 @@ fn run_scope_for_terminal_and_agents() {
             crate::gesture::Need::Nothing,
             "approved within the hour"
         );
-        assert!(matches!(
-            crate::gesture::run_need(&k, &me, &cwd, params(&deploy), &me.exe).unwrap(),
-            crate::gesture::Need::Ask { .. }
-        ));
+        // Deny, or closing the window: refused, and no hour is kept.
+        let deny = Scripted {
+            answer: Some("deny"),
+            ..Default::default()
+        };
+        let gone = crate::prompt::NoPrompter("no desktop".into());
+        for p in [&deny as &dyn crate::prompt::Prompter, &gone] {
+            let crate::gesture::Need::Ask { show, .. } =
+                crate::gesture::run_need(&k, &me, &cwd, params(&deploy), &me.exe).unwrap()
+            else {
+                panic!("asks");
+            };
+            let e = crate::gesture::ask(p, *show).unwrap_err();
+            assert_eq!(e.kind(), Some(Code::Refused));
+            assert!(matches!(
+                k.lock().unwrap().ask_state(&cwd, &[], &deploy).unwrap(),
+                AskState::Needed(_)
+            ));
+        }
+        assert_eq!(deny.shown.lock().unwrap().len(), 1);
         *kh = k.into_inner().unwrap();
     }
     // A repo that changes its wants asks again.
