@@ -877,8 +877,19 @@ impl Keyholder {
         names: &[String],
         vault: Option<&str>,
     ) -> Result<(), RpcError> {
+        let grants = self.resolve_allow(cwd, names, vault)?;
+        self.apply_allow(cwd, grants.into_iter().map(|(g, _)| g).collect())
+    }
+
+    /// Which home item each name would come from, for `rules.allow`: the
+    /// grant, and `vault/item` to show in the prompt.
+    pub fn resolve_allow(
+        &mut self,
+        cwd: &Path,
+        names: &[String],
+        vault: Option<&str>,
+    ) -> Result<Vec<(skel_core::format::HomeGrant, String)>, RpcError> {
         let repo = Self::need_repo(cwd)?;
-        let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut grants = Vec::new();
         for n in names {
@@ -888,19 +899,25 @@ impl Keyholder {
                     format!("{} doesn't `want` {n}", repo.id),
                 ));
             }
-            let found: Vec<&Vault> = u
+            let found: Vec<(&Vault, &str)> = u
                 .vaults
                 .values()
-                .filter(|v| {
-                    vault.is_none_or(|name| v.name == name)
-                        && v.items().iter().any(|i| i.env.as_deref() == Some(n))
+                .filter(|v| vault.is_none_or(|name| v.name == name))
+                .filter_map(|v| {
+                    v.items()
+                        .iter()
+                        .find(|i| i.env.as_deref() == Some(n))
+                        .map(|i| (v, i.name.as_str()))
                 })
                 .collect();
             match found.as_slice() {
-                [v] => grants.push(skel_core::format::HomeGrant {
-                    env: n.clone(),
-                    vault_id: v.id.clone(),
-                }),
+                [(v, item)] => grants.push((
+                    skel_core::format::HomeGrant {
+                        env: n.clone(),
+                        vault_id: v.id.clone(),
+                    },
+                    format!("{}/{item}", v.name),
+                )),
                 [] => {
                     return Err(
                         rpc(Code::NotFound, format!("no home item is exported as {n}"))
@@ -915,6 +932,18 @@ impl Keyholder {
                 }
             }
         }
+        Ok(grants)
+    }
+
+    /// Saves grants [`Self::resolve_allow`] found (and the user approved).
+    pub fn apply_allow(
+        &mut self,
+        cwd: &Path,
+        grants: Vec<skel_core::format::HomeGrant>,
+    ) -> Result<(), RpcError> {
+        let repo = Self::need_repo(cwd)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
         let mut r = u.rules.load(&home)?;
         let rule = rules::rule_mut(&mut r.file, &repo);
         for g in grants {
@@ -924,7 +953,6 @@ impl Keyholder {
         u.rules.save(&home, &r.file)
     }
 
-    /// `skel run`: values for the child, within scope (R2).
     /// Whether a piped `item.get` needs no prompt (SPEC-004 W1): approved
     /// until lock already, or something `skel run` would hand out in
     /// `cwd` (an approved `want` of the repo there).
@@ -968,6 +996,7 @@ impl Keyholder {
         }
     }
 
+    /// `skel run`: values for the child, within scope (R2).
     pub fn run_prepare(
         &mut self,
         cwd: &Path,

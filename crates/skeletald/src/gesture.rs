@@ -12,6 +12,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
+use skel_core::format::HomeGrant;
 use skel_proto::RpcError;
 use skel_proto::error::Code;
 use skel_proto::methods::*;
@@ -28,9 +29,12 @@ use crate::vault::rpc;
 pub enum Need {
     Nothing,
     /// Ask; on `remember`, keep the answer until lock (piped gets).
+    /// `grants`: for `rules.allow`, exactly what the prompt showed, which
+    /// is what gets saved.
     Ask {
         show: Box<Show>,
         remember: Option<Piped>,
+        grants: Option<Vec<HomeGrant>>,
     },
 }
 
@@ -122,8 +126,14 @@ fn confirm(
     }
 }
 
+/// Refusing here, not skipping the ask, means an unlock between this
+/// check and the request can't let it through unasked.
+fn locked_err() -> RpcError {
+    rpc(Code::Locked, "Skeletal is locked").fix("run `skel unlock`")
+}
+
 /// Decides what `req` needs. Reads the keyholder briefly for piped gets;
-/// asks nothing while locked (the request fails as locked anyway).
+/// while locked, anything that would ask fails as locked instead.
 pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, RpcError> {
     let cwd = || {
         crate::rules::caller_cwd(peer.pid)
@@ -134,13 +144,14 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
         Ok(Need::Ask {
             show: Box::new(show),
             remember: None,
+            grants: None,
         })
     };
     match req.method.as_str() {
         ItemGet::NAME => {
             let p: ItemGetParams = req.params()?;
             if locked() {
-                return Ok(Need::Nothing);
+                return Err(locked_err());
             }
             match p.to {
                 GetTo::Screen => ask(confirm(
@@ -192,6 +203,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
                             )
                         }),
                         remember: Some(piped),
+                        grants: None,
                     })
                 }
             }
@@ -199,7 +211,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
         ItemDelete::NAME => {
             let p: PathParams = req.params()?;
             if locked() {
-                return Ok(Need::Nothing);
+                return Err(locked_err());
             }
             ask(confirm(
                 peer,
@@ -212,7 +224,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
         ItemPurge::NAME => {
             let p: PathParams = req.params()?;
             if locked() {
-                return Ok(Need::Nothing);
+                return Err(locked_err());
             }
             ask(confirm(
                 peer,
@@ -225,7 +237,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
         BackupRestore::NAME => {
             let p: BackupRestoreParams = req.params()?;
             if locked() {
-                return Ok(Need::Nothing);
+                return Err(locked_err());
             }
             ask(confirm(
                 peer,
@@ -237,26 +249,33 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
         }
         RulesAllow::NAME => {
             let p: RulesAllowParams = req.params()?;
+            if p.names.len() > skel_proto::prompt::MAX_NAMES {
+                return Err(rpc(Code::Invalid, "too many names at once"));
+            }
+            if p.names.iter().any(|n| !skel_core::format::is_env_name(n)) {
+                return Err(rpc(Code::Invalid, "those aren't all variable names"));
+            }
             if locked() {
-                return Ok(Need::Nothing);
+                return Err(locked_err());
             }
             let dir = cwd()?;
-            ask(Show {
-                kind: Kind::Approve,
-                detail: Some(format!("In {}", folder_text(&dir))),
-                ..confirm(
-                    peer,
-                    "Let this repo use these home values?",
-                    None,
-                    p.names,
-                    vec![choice("deny", "Deny"), primary("allow", "Allow")],
-                )
+            // Say where each value would come from: the same names from
+            // another vault must not read the same.
+            let found = kh.lock().unwrap_or_else(|e| e.into_inner()).resolve_allow(
+                &dir,
+                &p.names,
+                p.vault.as_deref(),
+            )?;
+            Ok(Need::Ask {
+                show: Box::new(allow_show(peer, &dir, &found)),
+                remember: None,
+                grants: Some(found.into_iter().map(|(g, _)| g).collect()),
             })
         }
         RulesMode::NAME => {
             let p: RulesModeParams = req.params()?;
             if locked() {
-                return Ok(Need::Nothing);
+                return Err(locked_err());
             }
             let dir = cwd()?;
             ask(Show {
@@ -272,6 +291,24 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
             })
         }
         _ => Ok(Need::Nothing),
+    }
+}
+
+/// `rules.allow`'s prompt: each name with the item it would come from.
+fn allow_show(peer: &Peer, dir: &Path, found: &[(HomeGrant, String)]) -> Show {
+    Show {
+        kind: Kind::Approve,
+        detail: Some(format!("In {}", folder_text(dir))),
+        ..confirm(
+            peer,
+            "Let this repo use these home values?",
+            None,
+            found
+                .iter()
+                .map(|(g, from)| format!("{} from {from}", g.env))
+                .collect(),
+            vec![choice("deny", "Deny"), primary("allow", "Allow")],
+        )
     }
 }
 
@@ -354,10 +391,6 @@ mod tests {
                 BackupRestore::NAME,
                 serde_json::json!({ "vault": "personal", "day": "2026-12-08" }),
             ),
-            req(
-                RulesAllow::NAME,
-                serde_json::json!({ "names": ["OPENAI_API_KEY"] }),
-            ),
             req(RulesMode::NAME, serde_json::json!({ "mode": "auto" })),
         ];
         // A parent with a very long command line still fits.
@@ -370,6 +403,20 @@ mod tests {
             show.id = "x".into();
             assert_eq!(show.check(), Ok(()), "{}", r.method);
         }
+        let found: Vec<_> = (0..skel_proto::prompt::MAX_NAMES)
+            .map(|i| {
+                let g = HomeGrant {
+                    env: format!("{}_{i}", "K".repeat(40)),
+                    vault_id: "v".into(),
+                };
+                (g, format!("personal/{}", "x".repeat(60)))
+            })
+            .collect();
+        let mut show = allow_show(&peer, Path::new("/tmp"), &found);
+        show.version = skel_proto::prompt::VERSION;
+        show.id = "x".into();
+        assert_eq!(show.check(), Ok(()), "rules.allow");
+        assert!(show.names[0].ends_with(&found[0].1), "says which vault");
         // Nothing else asks; nothing asks while locked.
         assert_eq!(
             need(&kh, &peer, &req(Status::NAME, serde_json::json!({}))).unwrap(),
@@ -377,7 +424,8 @@ mod tests {
         );
         kh.lock().unwrap().lock();
         for r in &requests {
-            assert_eq!(need(&kh, &peer, r).unwrap(), Need::Nothing, "{}", r.method);
+            let e = need(&kh, &peer, r).unwrap_err();
+            assert_eq!(e.kind(), Some(Code::Locked), "{}", r.method);
         }
         let _ = std::fs::remove_dir_all(dir);
     }

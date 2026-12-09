@@ -265,10 +265,15 @@ impl Server {
                 .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
         };
         // V1: a gesture first, with no lock held while the prompt is up.
-        if let crate::gesture::Need::Ask { show, remember } =
-            crate::gesture::need(&self.keyholder, peer, req)?
+        let mut approved_grants = None;
+        if let crate::gesture::Need::Ask {
+            show,
+            remember,
+            grants,
+        } = crate::gesture::need(&self.keyholder, peer, req)?
         {
             let choice = crate::gesture::ask(&*self.prompter, *show)?;
+            approved_grants = grants;
             if let (Some(piped), "lock") = (remember, choice.as_str()) {
                 let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
                 kh.remember_piped(piped);
@@ -451,7 +456,11 @@ impl Server {
                     ));
                 }
                 note.names = p.names.clone();
-                kh.rules_allow(&dir, &p.names, p.vault.as_deref())?;
+                match approved_grants {
+                    // What the prompt showed, not a second lookup.
+                    Some(g) => kh.apply_allow(&dir, g)?,
+                    None => kh.rules_allow(&dir, &p.names, p.vault.as_deref())?,
+                }
                 ok(id, &Empty {})
             }
             RulesMode::NAME => {
