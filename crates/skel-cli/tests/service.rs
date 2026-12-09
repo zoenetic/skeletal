@@ -12,6 +12,9 @@ use std::process::{Command, Output, Stdio};
 
 struct Env {
     root: PathBuf,
+    /// skel, run from `root/bin` next to copies of skeletald and a
+    /// stand-in prompt window (examples/yes-prompt.rs).
+    skel: PathBuf,
 }
 
 impl Env {
@@ -28,11 +31,15 @@ impl Env {
         b.recursive(true);
         b.create(root.join("home")).unwrap();
         b.create(root.join("run")).unwrap();
-        Env { root }
+        b.create(root.join("bin")).unwrap();
+        Env {
+            skel: root.join("bin/skel"),
+            root,
+        }
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_skel"));
+        let mut c = Command::new(&self.skel);
         c.args(args)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -55,7 +62,7 @@ impl Env {
 
     /// Runs with a terminal (for password prompts), via `script`.
     fn run_tty(&self, args: &str, input: &str) -> Output {
-        let line = format!("{} {args}", env!("CARGO_BIN_EXE_skel"));
+        let line = format!("{} {args}", self.skel.display());
         let mut c = Command::new("script");
         c.args(["-qec", &line, "/dev/null"])
             .env_clear()
@@ -109,12 +116,23 @@ fn text(o: &Output) -> String {
 
 #[test]
 fn end_to_end() {
-    let skeletald = Path::new(env!("CARGO_BIN_EXE_skel")).with_file_name("skeletald");
-    if !skeletald.exists() || !have("script") {
-        eprintln!("skipped: needs skeletald next to skel and `script`");
+    let built = Path::new(env!("CARGO_BIN_EXE_skel"));
+    let skeletald = built.with_file_name("skeletald");
+    let prompt = built.with_file_name("examples").join("yes-prompt");
+    if !skeletald.exists() || !prompt.exists() || !have("script") {
+        eprintln!(
+            "skipped: needs skeletald and examples/yes-prompt next to skel (cargo test --workspace) and `script`"
+        );
         return;
     }
     let e = Env::new();
+    // skeletald trusts the skel and skel-prompt next to it; these copies
+    // make the stand-in prompt the one it starts.
+    std::fs::copy(built, &e.skel).unwrap();
+    let skeletald_copy = e.root.join("bin/skeletald");
+    std::fs::copy(&skeletald, &skeletald_copy).unwrap();
+    std::fs::copy(&prompt, e.root.join("bin/skel-prompt")).unwrap();
+    let skeletald = skeletald_copy;
     // Start skeletald ourselves so we can stop it.
     let mut d = Command::new(&skeletald);
     d.env_clear()

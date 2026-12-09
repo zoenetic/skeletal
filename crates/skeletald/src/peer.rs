@@ -17,6 +17,12 @@ pub struct Peer {
     pub pid: i32,
     pub exe: String,
     pub class: Class,
+    /// The program that started the caller (`bash deploy.sh`), as
+    /// [`skel_core::audit::short_command`] gives it; None if unreadable.
+    /// Read once here, while the caller is known to be alive.
+    pub parent: Option<String>,
+    /// The parent's executable path, when readable.
+    pub parent_exe: Option<String>,
     /// Held for the connection's life (T7).
     _pidfd: Option<OwnedFd>,
 }
@@ -99,11 +105,14 @@ pub fn inspect(
         return Err(std::io::Error::other("the caller went away"));
     }
     let class = policy::classify(&caller, &ancestors, skel_exe, helper_exes, orphaned);
+    let up = ancestors.first().filter(|p| !p.unreadable);
     Ok(Peer {
         uid: cred.uid.as_raw(),
         pid,
         exe: caller.exe,
         class,
+        parent: up.and_then(|p| skel_core::audit::short_command(&p.args)),
+        parent_exe: up.map(|p| p.exe.clone()),
         _pidfd: pidfd,
     })
 }

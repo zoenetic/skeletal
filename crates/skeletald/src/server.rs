@@ -264,6 +264,16 @@ impl Server {
             crate::rules::caller_cwd(peer.pid)
                 .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
         };
+        // V1: a gesture first, with no lock held while the prompt is up.
+        if let crate::gesture::Need::Ask { show, remember } =
+            crate::gesture::need(&self.keyholder, peer, req)?
+        {
+            let choice = crate::gesture::ask(&*self.prompter, *show)?;
+            if let (Some(piped), "lock") = (remember, choice.as_str()) {
+                let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                kh.remember_piped(piped);
+            }
+        }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::apply_pending(&mut *kh, &self.drop_pending);
         match req.method.as_str() {
@@ -341,7 +351,7 @@ impl Server {
                 ok(id, &kh.list(&p)?)
             }
             ItemGet::NAME => {
-                let p: PathParams = req.params()?;
+                let p: ItemGetParams = req.params()?;
                 let v = kh.get(&p.path)?;
                 let fd = secret::to_fd(&v).map_err(|e| rpc(Code::Internal, e.to_string()))?;
                 Ok((Response::ok(id, &ValueResult { value: 0 }, 1), vec![fd]))

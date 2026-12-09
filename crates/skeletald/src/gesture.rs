@@ -1,0 +1,384 @@
+//! Which requests need a fresh gesture in skeletald's own prompt, and what
+//! that prompt says (SPEC-003 V1, SPEC-004 C-Q1 and W1, M2 PR 5).
+//!
+//! Any program can pose as a terminal (`script -qc`), so "a terminal asked"
+//! isn't enough for anything that shows a value, deletes, or changes what
+//! agents get. Those ask in a window skeletald draws and only it can
+//! answer (see [`crate::prompt`]). `skel --yes` never skips this.
+//!
+//! The prompt is shown with no lock held, so a prompt left open never
+//! stops other callers, or a lock.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use skel_proto::RpcError;
+use skel_proto::error::Code;
+use skel_proto::methods::*;
+use skel_proto::prompt::{Choice, Kind, Show};
+use skel_proto::rpc::Request;
+
+use crate::keyholder::Keyholder;
+use crate::peer::Peer;
+use crate::prompt::{NoAnswer, Prompter};
+use crate::vault::rpc;
+
+/// What a request needs before it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Need {
+    Nothing,
+    /// Ask; on `remember`, keep the answer until lock (piped gets).
+    Ask {
+        show: Box<Show>,
+        remember: Option<Piped>,
+    },
+}
+
+/// A piped `item.get` approved until lock: which program, from where, for
+/// which item.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Piped {
+    pub program: String,
+    pub folder: String,
+    pub path: String,
+}
+
+fn choice(id: &str, label: &str) -> Choice {
+    Choice {
+        id: id.into(),
+        label: label.into(),
+        primary: false,
+        danger: false,
+    }
+}
+
+fn primary(id: &str, label: &str) -> Choice {
+    Choice {
+        primary: true,
+        ..choice(id, label)
+    }
+}
+
+fn danger(id: &str, label: &str) -> Choice {
+    Choice {
+        danger: true,
+        ..choice(id, label)
+    }
+}
+
+/// `~/rnd/scrape` rather than `/home/oz/rnd/scrape`.
+fn folder_text(dir: &Path) -> String {
+    let d = dir.display().to_string();
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() => match d.strip_prefix(&home) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => d,
+        },
+        _ => d,
+    }
+}
+
+/// At most `n` bytes, cut at a character, marked with `…` when cut.
+fn cut(s: &str, n: usize) -> String {
+    if s.len() <= n {
+        return s.to_owned();
+    }
+    let mut end = n.saturating_sub('…'.len_utf8());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// Who is asking, as skeletald saw it: never what the client says.
+fn from(peer: &Peer) -> String {
+    let me = peer.exe.rsplit('/').next().unwrap_or("a program");
+    match &peer.parent {
+        Some(p) => cut(
+            &format!("{me}, started by {p}"),
+            skel_proto::prompt::MAX_FROM,
+        ),
+        None => cut(me, skel_proto::prompt::MAX_FROM),
+    }
+}
+
+fn confirm(
+    peer: &Peer,
+    title: &str,
+    detail: Option<String>,
+    names: Vec<String>,
+    choices: Vec<Choice>,
+) -> Show {
+    Show {
+        version: 0,
+        id: String::new(),
+        kind: Kind::Confirm,
+        title: title.into(),
+        detail,
+        command: None,
+        names,
+        from: from(peer),
+        choices,
+    }
+}
+
+/// Decides what `req` needs. Reads the keyholder briefly for piped gets;
+/// asks nothing while locked (the request fails as locked anyway).
+pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, RpcError> {
+    let cwd = || {
+        crate::rules::caller_cwd(peer.pid)
+            .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
+    };
+    let locked = || kh.lock().unwrap_or_else(|e| e.into_inner()).is_locked();
+    let ask = |show| {
+        Ok(Need::Ask {
+            show: Box::new(show),
+            remember: None,
+        })
+    };
+    match req.method.as_str() {
+        ItemGet::NAME => {
+            let p: ItemGetParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            match p.to {
+                GetTo::Screen => ask(confirm(
+                    peer,
+                    "Show this value on screen?",
+                    None,
+                    vec![p.path],
+                    vec![choice("cancel", "Cancel"), primary("show", "Show")],
+                )),
+                GetTo::Clipboard => ask(confirm(
+                    peer,
+                    "Copy this value?",
+                    Some("The clipboard is cleared after 30 seconds".into()),
+                    vec![p.path],
+                    vec![choice("cancel", "Cancel"), primary("copy", "Copy")],
+                )),
+                GetTo::Pipe => {
+                    let dir = cwd()?;
+                    let piped = Piped {
+                        program: format!(
+                            "{}\0{}",
+                            peer.parent_exe.as_deref().unwrap_or_default(),
+                            peer.parent.as_deref().unwrap_or_default()
+                        ),
+                        folder: dir.display().to_string(),
+                        path: p.path.clone(),
+                    };
+                    let mut k = kh.lock().unwrap_or_else(|e| e.into_inner());
+                    if k.piped_ok(&dir, &piped)? {
+                        return Ok(Need::Nothing);
+                    }
+                    drop(k);
+                    let who = cut(peer.parent.as_deref().unwrap_or("A program"), 100);
+                    Ok(Need::Ask {
+                        show: Box::new(Show {
+                            kind: Kind::Approve,
+                            title: format!("{who} wants a value"),
+                            detail: Some(format!("In {}", folder_text(&dir))),
+                            ..confirm(
+                                peer,
+                                "",
+                                None,
+                                vec![p.path],
+                                vec![
+                                    choice("deny", "Deny"),
+                                    choice("once", "Once"),
+                                    primary("lock", "Until locked"),
+                                ],
+                            )
+                        }),
+                        remember: Some(piped),
+                    })
+                }
+            }
+        }
+        ItemDelete::NAME => {
+            let p: PathParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            ask(confirm(
+                peer,
+                "Delete this item?",
+                Some("Its values stay in history".into()),
+                vec![p.path],
+                vec![choice("cancel", "Cancel"), danger("delete", "Delete")],
+            ))
+        }
+        ItemPurge::NAME => {
+            let p: PathParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            ask(confirm(
+                peer,
+                "Purge every old version?",
+                Some("From history and backups. This can't be undone".into()),
+                vec![p.path],
+                vec![choice("cancel", "Cancel"), danger("purge", "Purge")],
+            ))
+        }
+        BackupRestore::NAME => {
+            let p: BackupRestoreParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            ask(confirm(
+                peer,
+                &format!("Restore this vault as it was on {}?", p.day),
+                Some("Newer values stay in history".into()),
+                vec![p.vault],
+                vec![choice("cancel", "Cancel"), primary("restore", "Restore")],
+            ))
+        }
+        RulesAllow::NAME => {
+            let p: RulesAllowParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            let dir = cwd()?;
+            ask(Show {
+                kind: Kind::Approve,
+                detail: Some(format!("In {}", folder_text(&dir))),
+                ..confirm(
+                    peer,
+                    "Let this repo use these home values?",
+                    None,
+                    p.names,
+                    vec![choice("deny", "Deny"), primary("allow", "Allow")],
+                )
+            })
+        }
+        RulesMode::NAME => {
+            let p: RulesModeParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            let dir = cwd()?;
+            ask(Show {
+                kind: Kind::Approve,
+                detail: Some(format!("In {}", folder_text(&dir))),
+                ..confirm(
+                    peer,
+                    &format!("Set agents in this repo to {}?", mode_name(&p.mode)),
+                    None,
+                    vec![],
+                    vec![choice("cancel", "Cancel"), primary("set", "Set")],
+                )
+            })
+        }
+        _ => Ok(Need::Nothing),
+    }
+}
+
+/// The mode as the prompt shows it. Unknown modes are refused later by
+/// `rules.mode` itself; here they only need to be drawable.
+fn mode_name(mode: &str) -> &'static str {
+    match mode {
+        "ask" => "Ask",
+        "auto" => "Auto",
+        "off" => "Off",
+        _ => "an unknown mode",
+    }
+}
+
+/// Shows `show` and turns anything but a yes into a refusal. The first
+/// choice is always the "no"; every other is a yes. Returns the choice.
+pub fn ask(prompter: &dyn Prompter, show: Show) -> Result<String, RpcError> {
+    let no = show
+        .choices
+        .first()
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
+    match prompter.ask(show) {
+        Ok(c) if c != no => Ok(c),
+        Ok(_) | Err(NoAnswer::Dismissed) => Err(rpc(Code::Refused, "not approved")),
+        Err(NoAnswer::Unavailable(why)) => Err(rpc(
+            Code::Refused,
+            format!("this needs your OK in Skeletal's own window, which couldn't open ({why})"),
+        )
+        .fix("run it again from your desktop session")),
+        Err(NoAnswer::Invalid(why)) => Err(rpc(
+            Code::Invalid,
+            format!("can't show that in a prompt: {why}"),
+        )),
+        Err(e @ NoAnswer::Mismatch(_)) => {
+            eprintln!("skeletald: {e}");
+            Err(rpc(Code::Refused, "not approved"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::Home;
+    use crate::keyholder::Config;
+    use skel_chip::Argon2Params;
+
+    /// Every prompt this module builds is one the window will draw, even
+    /// with the longest names it may carry.
+    #[test]
+    fn every_prompt_is_drawable() {
+        let dir = std::env::temp_dir().join(format!("skel-gesture-{}", std::process::id()));
+        let kh = Mutex::new(Keyholder::new(Config {
+            home: Home::new(&dir),
+            argon2: Argon2Params::INSECURE_TEST,
+        }));
+        kh.lock()
+            .unwrap()
+            .init("personal", b"correct horse")
+            .unwrap();
+        let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut peer = crate::peer::inspect(&a, "", &[]).unwrap();
+        let long = format!("personal/{}", "x".repeat(100));
+        let req = |m: &str, p: serde_json::Value| Request::new(1, m, &p, 0);
+        let path = serde_json::json!({ "path": long });
+        let requests = [
+            req(
+                ItemGet::NAME,
+                serde_json::json!({ "path": long, "to": "screen" }),
+            ),
+            req(
+                ItemGet::NAME,
+                serde_json::json!({ "path": long, "to": "clipboard" }),
+            ),
+            req(ItemGet::NAME, path.clone()),
+            req(ItemDelete::NAME, path.clone()),
+            req(ItemPurge::NAME, path),
+            req(
+                BackupRestore::NAME,
+                serde_json::json!({ "vault": "personal", "day": "2026-12-08" }),
+            ),
+            req(
+                RulesAllow::NAME,
+                serde_json::json!({ "names": ["OPENAI_API_KEY"] }),
+            ),
+            req(RulesMode::NAME, serde_json::json!({ "mode": "auto" })),
+        ];
+        // A parent with a very long command line still fits.
+        peer.parent = Some(format!("bash {}", "y".repeat(300)));
+        for r in &requests {
+            let Need::Ask { mut show, .. } = need(&kh, &peer, r).unwrap() else {
+                panic!("{} should ask", r.method);
+            };
+            show.version = skel_proto::prompt::VERSION;
+            show.id = "x".into();
+            assert_eq!(show.check(), Ok(()), "{}", r.method);
+        }
+        // Nothing else asks; nothing asks while locked.
+        assert_eq!(
+            need(&kh, &peer, &req(Status::NAME, serde_json::json!({}))).unwrap(),
+            Need::Nothing
+        );
+        kh.lock().unwrap().lock();
+        for r in &requests {
+            assert_eq!(need(&kh, &peer, r).unwrap(), Need::Nothing, "{}", r.method);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

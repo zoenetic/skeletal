@@ -48,13 +48,8 @@ pub fn run(env: &[String], argv: &[String]) -> Result<u8> {
     if !r.needs.is_empty() {
         let repo = r.repo.clone().unwrap_or_default();
         let list = r.needs.join(", ");
-        if !std::io::stdin().is_terminal()
-            || !ask_yes(
-                &format!("{repo} wants {list} from your home vaults. Allow?"),
-                false,
-            )
-        {
-            return Err(Fail::new(
+        let refused = || {
+            Fail::new(
                 "SKEL-E321",
                 exit::REFUSED,
                 format!("{repo} wants {list}, which you haven't approved"),
@@ -62,8 +57,13 @@ pub fn run(env: &[String], argv: &[String]) -> Result<u8> {
             .fix(format!(
                 "run `skel allow {}` in the repo",
                 r.needs.join(" ")
-            )));
+            ))
+        };
+        // Only someone at a terminal gets asked; skeletald draws the ask.
+        if !std::io::stdin().is_terminal() {
+            return Err(refused());
         }
+        eprintln!("{repo} wants {list} from your home vaults. Check the Skeletal window.");
         call::<RulesAllow>(
             &mut c,
             &RulesAllowParams {
@@ -71,7 +71,14 @@ pub fn run(env: &[String], argv: &[String]) -> Result<u8> {
                 vault: None,
             },
             &[],
-        )?;
+        )
+        .map_err(|e| {
+            if e.message == "not approved" {
+                refused()
+            } else {
+                e
+            }
+        })?;
         (r, got) = call::<RunPrepare>(&mut c, &params, &[])?;
     }
     drop(c);

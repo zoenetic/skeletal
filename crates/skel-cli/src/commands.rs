@@ -244,21 +244,30 @@ pub fn ls(filter: Option<&str>, json: bool) -> Result<()> {
 pub fn get(path: &str, reveal: bool, json: bool) -> Result<()> {
     let mut c = connect()?;
     let path = full_path(&mut c, path)?;
-    let (_, mut values) = call::<ItemGet>(&mut c, &PathParams { path: path.clone() }, &[])?;
+    // At a terminal a value is copied, JSON or not; printing it there
+    // takes --reveal. Both ask in Skeletal's own window first; a pipe is
+    // asked about only for values outside this folder's repo (C-Q1, W1).
+    let tty = std::io::stdout().is_terminal();
+    let to = match (tty, reveal) {
+        (false, _) => GetTo::Pipe,
+        (true, false) => GetTo::Clipboard,
+        (true, true) => GetTo::Screen,
+    };
+    let (_, mut values) = call::<ItemGet>(
+        &mut c,
+        &ItemGetParams {
+            path: path.clone(),
+            to,
+        },
+        &[],
+    )?;
     let value = values
         .pop()
         .ok_or_else(|| Fail::new("SKEL-E411", exit::SERVICE, "skeletald sent no value"))?;
-    let out = std::io::stdout();
-    // At a terminal a value is copied, JSON or not; printing it there
-    // takes --reveal and a yes (C-Q1). A pipe gets it as asked.
-    if out.is_terminal() {
-        if !reveal {
-            return crate::clipboard::copy(&value, &path);
-        }
-        if !ask_yes(&format!("Show {path} on screen?"), false) {
-            return Err(Fail::new("SKEL-E420", exit::REFUSED, "cancelled"));
-        }
+    if to == GetTo::Clipboard {
+        return crate::clipboard::copy(&value, &path);
     }
+    let out = std::io::stdout();
     let body = if json {
         json_value(&path, &value)?
     } else {
@@ -587,14 +596,6 @@ pub fn restore(path: Option<&str>, version: Option<u32>, backup: Option<&str>) -
                     .unwrap_or_default()
                     .to_owned(),
             };
-            if !ask_yes(
-                &format!(
-                    "Bring back every item in `{vault}` as it was on {day}? Newer values stay in history."
-                ),
-                false,
-            ) {
-                return Err(Fail::new("SKEL-E420", exit::REFUSED, "cancelled"));
-            }
             call::<BackupRestore>(
                 &mut c,
                 &BackupRestoreParams {
@@ -642,35 +643,19 @@ pub fn backups(vault: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-pub fn rm(path: &str, yes: bool) -> Result<()> {
+/// `--yes` is accepted but changes nothing: skeletald's own window asks.
+pub fn rm(path: &str, _yes: bool) -> Result<()> {
     let mut c = connect()?;
     let path = full_path(&mut c, path)?;
-    if !yes
-        && !ask_yes(
-            &format!("Delete {path}? Its values stay in history."),
-            false,
-        )
-    {
-        return Err(Fail::new("SKEL-E420", exit::REFUSED, "cancelled"));
-    }
     call::<ItemDelete>(&mut c, &PathParams { path: path.clone() }, &[])?;
     eprintln!("Deleted {path}.");
     Ok(())
 }
 
-pub fn purge(path: &str, yes: bool) -> Result<()> {
+/// `--yes` is accepted but changes nothing: skeletald's own window asks.
+pub fn purge(path: &str, _yes: bool) -> Result<()> {
     let mut c = connect()?;
     let path = full_path(&mut c, path)?;
-    if !yes
-        && !ask_yes(
-            &format!(
-                "Delete every old version of {path}, from history and backups? This can't be undone."
-            ),
-            false,
-        )
-    {
-        return Err(Fail::new("SKEL-E420", exit::REFUSED, "cancelled"));
-    }
     let (r, _) = call::<ItemPurge>(&mut c, &PathParams { path: path.clone() }, &[])?;
     eprintln!(
         "Purged {} old versions and cleaned {} backups.",

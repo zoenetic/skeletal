@@ -41,6 +41,8 @@ struct Unlocked {
     vaults: BTreeMap<String, Vault>,
     /// MACs home rules (see [`crate::rules`]).
     rules: rules::Guard,
+    /// Piped gets approved "until locked" (W1). Gone with the keys.
+    piped: std::collections::BTreeSet<crate::gesture::Piped>,
 }
 
 #[derive(Debug)]
@@ -233,7 +235,12 @@ impl Keyholder {
             vaults.insert(id, v);
         }
         let rules = rules::Guard::new(secret.local_key(crate::rules::KEY_CONTEXT));
-        self.unlocked = Some(Unlocked { me, vaults, rules });
+        self.unlocked = Some(Unlocked {
+            me,
+            vaults,
+            rules,
+            piped: Default::default(),
+        });
         Ok(())
     }
 
@@ -918,6 +925,49 @@ impl Keyholder {
     }
 
     /// `skel run`: values for the child, within scope (R2).
+    /// Whether a piped `item.get` needs no prompt (SPEC-004 W1): approved
+    /// until lock already, or something `skel run` would hand out in
+    /// `cwd` (an approved `want` of the repo there).
+    pub fn piped_ok(
+        &mut self,
+        cwd: &Path,
+        piped: &crate::gesture::Piped,
+    ) -> Result<bool, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        if u.piped.contains(piped) {
+            return Ok(true);
+        }
+        let Some(repo) = Self::repo_of(cwd)? else {
+            return Ok(false);
+        };
+        let r = u.rules.load(&home)?;
+        let (vname, item, field) = split_path(&piped.path)?;
+        for g in rules::grants(&r.file, &repo) {
+            let Some(v) = u.vaults.get_mut(&g.vault_id) else {
+                continue;
+            };
+            if v.name != vname {
+                continue;
+            }
+            v.refresh(&home)?;
+            if let Some(it) = v.item(&item)
+                && it.env.as_deref() == Some(g.env.as_str())
+                && field.as_deref().is_none_or(|f| f == it.kind.main_field())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Keeps a piped get's "until locked" answer.
+    pub fn remember_piped(&mut self, piped: crate::gesture::Piped) {
+        if let Some(u) = self.unlocked.as_mut() {
+            u.piped.insert(piped);
+        }
+    }
+
     pub fn run_prepare(
         &mut self,
         cwd: &Path,
