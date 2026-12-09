@@ -11,6 +11,7 @@ pub mod client;
 pub mod error;
 pub mod frame;
 pub mod methods;
+pub mod prompt;
 pub mod rpc;
 pub mod secret;
 
