@@ -696,7 +696,7 @@ pub(crate) fn run_need(
 
 /// An agent's run prompt: the command, verbatim, the names it would get,
 /// and any sensitive vault they come from.
-fn run_show(peer: &Peer, dir: &Path, argv: &[String], asks: &Asks) -> Show {
+pub(crate) fn run_show(peer: &Peer, dir: &Path, argv: &[String], asks: &Asks) -> Show {
     let who = cut(peer.agent.as_deref().unwrap_or("An agent"), 80);
     let (title, choices) = if asks.command {
         (

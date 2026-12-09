@@ -1770,6 +1770,37 @@ fn sensitive_vaults_and_mcp_servers_ask_once() {
     kh.rules_mode(&repo, "ask").unwrap();
     assert_eq!(state(&mut kh, claude, true, &server), AskState::Approved);
     run(&mut kh, claude, true, &server).unwrap();
+    // A new server using a sensitive vault: one prompt for both, titled
+    // for the server and naming the vault. Saying no keeps nothing.
+    kh.rules_mode(&repo, "auto").unwrap();
+    kh.set_sensitive("personal", true).unwrap();
+    let fresh = Some((12, 1));
+    let AskState::Needed(a) = state(&mut kh, fresh, true, &changed) else {
+        panic!("asks");
+    };
+    assert!(a.mcp && !a.command && a.sensitive.len() == 1);
+    let (s1, _s2) = UnixStream::pair().unwrap();
+    let mut me = crate::peer::inspect(&s1, "", &[]).unwrap();
+    me.agent = Some("claude".into());
+    let show = crate::gesture::run_show(&me, &repo, &changed, &a);
+    assert!(show.title.contains("MCP server"), "{}", show.title);
+    assert!(
+        show.detail
+            .as_deref()
+            .unwrap()
+            .contains("personal, a sensitive vault")
+    );
+    let deny = Scripted {
+        answer: Some("deny"),
+        ..Default::default()
+    };
+    let e = crate::gesture::ask(&deny, show).unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Refused));
+    assert_eq!(state(&mut kh, fresh, true, &changed), AskState::Needed(a));
+    assert_eq!(
+        code(run(&mut kh, fresh, true, &changed).unwrap_err()),
+        Code::Refused
+    );
     // Off still refuses it.
     kh.rules_mode(&repo, "off").unwrap();
     assert_eq!(state(&mut kh, claude, true, &server), AskState::NotAsked);
