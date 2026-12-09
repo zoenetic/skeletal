@@ -735,21 +735,55 @@ fn run_scope_for_terminal_and_agents() {
         kh.run_prepare(&home.0, C::Agent, &[]).unwrap_err().kind(),
         Some(Code::Refused)
     );
-    // An agent granting itself more by editing home rules gets nothing.
+    // E2: an agent editing home rules changes nothing. Turned off, it
+    // stays off; the grants in force stay as they were.
+    kh.rules_mode(&cwd, "off").unwrap();
     let rules = home.0.join("agents.skel.kdl");
     let text = std::fs::read_to_string(&rules).unwrap();
+    assert!(text.contains("off"));
     std::fs::write(
         &rules,
-        text.replace(
+        text.replace("off", "auto").replace(
             "allow-home",
-            "allow-home \"GH_TOKEN\" vault=\"x\"\n    allow-home",
+            "allow-home \"GH_TOKEN\" vault=\"vlt_aaaaaaaaaaaaaaaaaaaaaaaaaa\"\n    allow-home",
         ),
     )
     .unwrap();
+    let e = kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Refused));
+    assert!(format!("{e:?}").contains("skel agents accept"));
+    // Nothing saves over the edit until it's accepted or discarded.
     assert_eq!(
-        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
-        Some(Code::Refused)
+        kh.rules_mode(&cwd, "auto").unwrap_err().kind(),
+        Some(Code::Conflict)
     );
+    let (now, edited) = kh.rules_pending().unwrap().unwrap();
+    let changes = crate::gesture::rules_changes(&now, &edited, &kh.vault_names().unwrap());
+    assert!(
+        changes.iter().any(|c| c.ends_with("Off to Auto")),
+        "{changes:?}"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.ends_with("+ GH_TOKEN from a vault that's gone")),
+        "{changes:?}"
+    );
+    kh.rules_discard().unwrap();
+    assert_eq!(kh.rules_pending().unwrap(), None);
+    // Accepting puts exactly what was shown in force.
+    kh.rules_mode(&cwd, "off").unwrap();
+    std::fs::write(
+        &rules,
+        std::fs::read_to_string(&rules)
+            .unwrap()
+            .replace("off", "auto"),
+    )
+    .unwrap();
+    let (_, edited) = kh.rules_pending().unwrap().unwrap();
+    kh.rules_accept(&edited).unwrap();
+    let r = kh.run_prepare(&cwd, C::Agent, &[]).unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
 }
 
 #[test]
@@ -1481,4 +1515,82 @@ fn gestures_come_from_our_own_window() {
         .unwrap_err();
     assert_eq!(code(e), Code::Refused);
     assert!(watch.shown.lock().unwrap().is_empty());
+}
+
+/// E2 over the socket: a cancelled accept changes nothing, a yes puts in
+/// force what was shown, discard puts the file back, and a change too
+/// long to show in full is refused rather than cut.
+#[test]
+fn edited_rules_wait_for_your_ok() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    kh.lock().unwrap().set_mode(None, "off").unwrap();
+    let rules = home.0.join("agents.skel.kdl");
+    let text = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(&rules, text.replace("off", "auto")).unwrap();
+    let pending = || kh.lock().unwrap().rules_pending().unwrap();
+
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Default::default()
+    });
+    let mut c = connect_prompted(&kh, Class::Terminal, no.clone());
+    let e = c.call::<RulesAccept>(&Empty {}, &[]).unwrap_err();
+    assert_eq!(code(e), Code::Refused);
+    assert_eq!(no.shown.lock().unwrap()[0].names, ["Default: Off to Auto"]);
+    assert!(pending().is_some(), "still waiting");
+
+    let yes = Arc::new(Scripted::default());
+    let mut c = connect_prompted(&kh, Class::Terminal, yes);
+    c.call::<RulesAccept>(&Empty {}, &[]).unwrap();
+    assert!(pending().is_none());
+    assert_eq!(
+        code(c.call::<RulesAccept>(&Empty {}, &[]).unwrap_err()),
+        Code::NotFound
+    );
+
+    // Discard: back to Auto, edits kept aside.
+    let text = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(&rules, text.replace("auto", "off")).unwrap();
+    c.call::<RulesDiscard>(&Empty {}, &[]).unwrap();
+    assert_eq!(std::fs::read_to_string(&rules).unwrap(), text);
+    assert!(pending().is_none());
+
+    // A rule whose line can't be shown whole is refused, not cut.
+    let mut file = rules_file(&kh);
+    file.repos.push(skel_core::format::RepoRule {
+        remote: format!("github.com/oz/{}", "x".repeat(120)),
+        path: Some("/srv/x".into()),
+        mode: Some(skel_core::format::Mode::Auto),
+        allow: vec![],
+        allow_home: vec![],
+    });
+    std::fs::write(&rules, skel_core::format::agents_text(&file)).unwrap();
+    assert!(pending().is_some());
+    let watch = Arc::new(Scripted::default());
+    let mut c = connect_prompted(&kh, Class::Terminal, watch.clone());
+    let e = c.call::<RulesAccept>(&Empty {}, &[]).unwrap_err();
+    assert_eq!(code(e), Code::Invalid);
+    assert!(watch.shown.lock().unwrap().is_empty());
+
+    // Agents can do neither.
+    let mut a = connect(&kh, Class::Agent);
+    for e in [
+        a.call::<RulesAccept>(&Empty {}, &[]).unwrap_err(),
+        a.call::<RulesDiscard>(&Empty {}, &[]).unwrap_err(),
+    ] {
+        assert_eq!(code(e), Code::Refused);
+    }
+}
+
+/// agents.skel.kdl as it is now, parsed.
+fn rules_file(kh: &Arc<Mutex<Keyholder>>) -> skel_core::format::AgentsFile {
+    let path = kh.lock().unwrap().home().root().join("agents.skel.kdl");
+    let text = std::fs::read_to_string(path).unwrap();
+    match skel_core::format::parse(&text).unwrap().file {
+        skel_core::format::SkelFile::Agents(a) => a,
+        _ => unreachable!(),
+    }
 }

@@ -1,19 +1,22 @@
 //! Home rules (`agents.skel.kdl`, SPEC-001 section 7) and finding the repo
 //! a caller is in.
 //!
-//! The rules file grants home values to repos, so an agent that could edit
-//! it could grant itself anything. skeletald keeps a keyed MAC of the file
-//! in its state, under a key only the unlocked device has. If the file
-//! changes behind its back, the rules count as empty (no grants, mode ask)
-//! until you approve again from your terminal.
+//! The rules file grants home values to repos and sets agent modes, so an
+//! agent that could edit it could grant itself anything (E2). skeletald
+//! acts only on the last version you accepted: a copy kept in its state,
+//! with a keyed MAC under a key only the unlocked device has.
+//! `agents.skel.kdl` is the readable side of that copy. Edit it by hand
+//! and nothing changes until `skel agents accept` shows you the changes
+//! in Skeletal's own window and you say yes. A broken or missing state
+//! copy counts as empty rules (no grants, mode ask).
 //!
 //! The MAC covers a counter that goes up on every save, and skeletald
 //! refuses a counter lower than one it has already seen while unlocked, so
-//! an old rules file can't be put back with its old MAC. (Across a restart
-//! the in-memory mark is gone; a same-user process that can rewrite home
-//! files is outside what detection can stop, per H4.) A save writes the new
-//! MAC next to the old one before replacing the file, so a crash between
-//! the two writes leaves rules that still check out.
+//! an old copy can't be put back with its old MAC. (Across a restart the
+//! in-memory mark is gone; a same-user process that can rewrite home files
+//! is outside what detection can stop, per H4.) A save writes the new MAC
+//! next to the old one before replacing the copy, so a crash between the
+//! writes leaves rules that still check out.
 
 use std::path::{Path, PathBuf};
 
@@ -37,9 +40,13 @@ fn io(e: impl std::fmt::Display) -> RpcError {
 
 #[derive(Debug, Clone)]
 pub struct Rules {
+    /// The rules in force: the last version you accepted.
     pub file: AgentsFile,
-    /// The file on disk didn't match its MAC, so it's being ignored.
+    /// The accepted copy didn't check out, so the rules count as empty.
     pub ignored: bool,
+    /// `agents.skel.kdl` differs from what's in force: changed outside
+    /// Skeletal and not applied until accepted.
+    pub changed: bool,
 }
 
 fn empty() -> AgentsFile {
@@ -50,8 +57,19 @@ fn empty() -> AgentsFile {
     }
 }
 
-fn path(home: &Home) -> PathBuf {
+/// What you read and edit.
+pub fn path(home: &Home) -> PathBuf {
     home.root().join("agents.skel.kdl")
+}
+
+/// What's in force: the last accepted text.
+fn accepted_path(home: &Home) -> PathBuf {
+    home.root().join("state").join("rules.accepted")
+}
+
+/// The last edits `skel agents discard` threw away, for an undo by hand.
+fn discarded_path(home: &Home) -> PathBuf {
+    home.root().join("state").join("rules.discarded")
 }
 
 fn mac_path(home: &Home) -> PathBuf {
@@ -87,6 +105,10 @@ fn record(counter: u64, mac: &[u8; 32]) -> Vec<u8> {
     v
 }
 
+fn text_of(bytes: Option<Vec<u8>>) -> Option<String> {
+    bytes.map(|b| String::from_utf8(b).unwrap_or_default())
+}
+
 /// The rules MAC key plus the highest counter seen while unlocked.
 #[derive(Debug)]
 pub struct Guard {
@@ -100,36 +122,52 @@ impl Guard {
     }
 
     pub fn load(&mut self, home: &Home) -> Result<Rules, RpcError> {
-        let Some(bytes) = home.read(&path(home)).map_err(io)? else {
+        let shown = text_of(home.read(&path(home)).map_err(io)?);
+        // Homes from before E2 have no copy yet: the file itself was the
+        // MAC'd text, so it is the accepted version.
+        let accepted = match text_of(home.read(&accepted_path(home)).map_err(io)?) {
+            Some(t) => Some(t),
+            None => shown.clone(),
+        };
+        let Some(accepted) = accepted else {
             return Ok(Rules {
                 file: empty(),
                 ignored: false,
+                changed: false,
             });
         };
-        let ignored = || Rules {
-            file: empty(),
-            ignored: true,
-        };
-        let text = String::from_utf8(bytes).unwrap_or_default();
         let stored = home.read(&mac_path(home)).map_err(io)?.unwrap_or_default();
+        let checks = |c: u64, m: &[u8], text: &str| bool::from(m.ct_eq(&mac(&self.key, c, text)));
         let found = records(&stored)
             .into_iter()
-            .find(|(c, m)| *c >= self.seen && bool::from(m.ct_eq(&mac(&self.key, *c, &text))));
-        let Some((counter, _)) = found else {
-            return Ok(ignored());
+            .find(|(c, m)| *c >= self.seen && checks(*c, m, &accepted));
+        let parsed = match (found, format::parse(&accepted).map(|p| p.file)) {
+            (Some((counter, _)), Ok(SkelFile::Agents(a))) => Some((counter, a)),
+            _ => None,
         };
-        match format::parse(&text).map(|p| p.file) {
-            Ok(SkelFile::Agents(a)) => {
-                self.seen = counter;
-                Ok(Rules {
-                    file: a,
-                    ignored: false,
-                })
-            }
-            _ => Ok(ignored()),
-        }
+        let Some((counter, file)) = parsed else {
+            return Ok(Rules {
+                file: empty(),
+                ignored: true,
+                changed: shown.is_some(),
+            });
+        };
+        self.seen = counter;
+        // A file another record vouches for is one a save was part way
+        // through replacing, not an edit.
+        let changed = match &shown {
+            Some(t) if *t == accepted => false,
+            Some(t) => !records(&stored).iter().any(|(c, m)| checks(*c, m, t)),
+            None => true,
+        };
+        Ok(Rules {
+            file,
+            ignored: false,
+            changed,
+        })
     }
 
+    /// Makes `file` the accepted version, and `agents.skel.kdl` show it.
     pub fn save(&mut self, home: &Home, file: &AgentsFile) -> Result<(), RpcError> {
         let text = format::agents_text(file);
         // Check it parses back before it replaces anything.
@@ -142,17 +180,73 @@ impl Guard {
         let top = old.iter().map(|(c, _)| *c).max().unwrap_or(0);
         let n = self.seen.max(top) + 1;
         let new = record(n, &mac(&self.key, n, &text));
-        // New MAC beside the old one, then the file, then the new MAC alone.
+        // New MAC beside the old one, then the copy and the file, then the
+        // new MAC alone.
         let mut both = new.clone();
         if let Some((c, m)) = old.first() {
             both.extend_from_slice(&c.to_le_bytes());
             both.extend_from_slice(m);
         }
         home.write(&mac_path(home), &both).map_err(io)?;
+        home.write(&accepted_path(home), text.as_bytes())
+            .map_err(io)?;
         home.write(&path(home), text.as_bytes()).map_err(io)?;
         home.write(&mac_path(home), &new).map_err(io)?;
         self.seen = n;
         Ok(())
+    }
+
+    /// `agents.skel.kdl` as edited, when it differs from what's in force:
+    /// (in force, edited). A deleted file reads as empty rules.
+    pub fn pending(&mut self, home: &Home) -> Result<Option<(AgentsFile, AgentsFile)>, RpcError> {
+        let r = self.load(home)?;
+        if !r.changed {
+            return Ok(None);
+        }
+        let edited = match home.read(&path(home)).map_err(io)? {
+            None => empty(),
+            Some(bytes) => match format::parse_bytes(&bytes) {
+                Ok(p) => match p.file {
+                    SkelFile::Agents(a) => a,
+                    _ => {
+                        return Err(
+                            rpc(Code::Invalid, "agents.skel.kdl isn't a home rules file")
+                                .fix("run `skel agents discard` to put back the rules in force"),
+                        );
+                    }
+                },
+                Err(diags) => {
+                    let first = diags
+                        .first()
+                        .map(|d| format!("line {}: {}", d.position.line, d.message))
+                        .unwrap_or_default();
+                    return Err(rpc(
+                        Code::Invalid,
+                        format!("agents.skel.kdl has an error: {first}"),
+                    )
+                    .fix("fix it, or run `skel agents discard`"));
+                }
+            },
+        };
+        Ok(Some((r.file, edited)))
+    }
+
+    /// Puts `agents.skel.kdl` back to the rules in force. The edited
+    /// text is kept in `state/rules.discarded` until the next discard.
+    /// With a copy that didn't check out, the rules in force are empty
+    /// rules, and those become the accepted copy again.
+    pub fn discard(&mut self, home: &Home) -> Result<(), RpcError> {
+        let r = self.load(home)?;
+        if r.changed
+            && let Some(edited) = home.read(&path(home)).map_err(io)?
+        {
+            home.write(&discarded_path(home), &edited).map_err(io)?;
+        }
+        if r.ignored {
+            return self.save(home, &empty());
+        }
+        home.write(&path(home), format::agents_text(&r.file).as_bytes())
+            .map_err(io)
     }
 }
 
@@ -282,27 +376,20 @@ mod tests {
         let key = Key::from_secret(&[7; 32]);
         let mut g = Guard::new(key.clone());
         g.save(&home, &with_mode(Mode::Off)).unwrap();
-        let old_text = std::fs::read(path(&home)).unwrap();
+        let old_copy = std::fs::read(accepted_path(&home)).unwrap();
         let old_mac = std::fs::read(mac_path(&home)).unwrap();
         g.save(&home, &with_mode(Mode::Auto)).unwrap();
         assert_eq!(g.load(&home).unwrap().file.default_mode, Mode::Auto);
 
-        // Putting back the old file with its old MAC is refused.
-        std::fs::write(path(&home), &old_text).unwrap();
+        // Putting back the old copy with its old MAC is refused.
+        std::fs::write(accepted_path(&home), &old_copy).unwrap();
         std::fs::write(mac_path(&home), &old_mac).unwrap();
         let r = g.load(&home).unwrap();
         assert!(r.ignored);
         assert_eq!(r.file.default_mode, Mode::Ask);
 
-        // A hand edit is ignored.
-        let mut g = Guard::new(key.clone());
-        g.save(&home, &with_mode(Mode::Off)).unwrap();
-        let text = std::fs::read_to_string(path(&home)).unwrap();
-        std::fs::write(path(&home), text.replace("off", "auto")).unwrap();
-        assert!(g.load(&home).unwrap().ignored);
-
         // A crash part way through a save leaves rules that check out:
-        // both MACs are on disk while the file is replaced.
+        // both MACs are on disk while the copy and file are replaced.
         let mut g = Guard::new(key.clone());
         g.save(&home, &with_mode(Mode::Off)).unwrap();
         let n = g.seen;
@@ -312,12 +399,101 @@ mod tests {
         both.extend_from_slice(&off_record);
         std::fs::write(mac_path(&home), &both).unwrap();
         let r = Guard::new(key.clone()).load(&home).unwrap();
-        assert!(!r.ignored);
+        assert!(!r.ignored && !r.changed);
         assert_eq!(r.file.default_mode, Mode::Off);
-        std::fs::write(path(&home), &auto_text).unwrap();
-        let r = Guard::new(key).load(&home).unwrap();
+        std::fs::write(accepted_path(&home), &auto_text).unwrap();
+        let r = Guard::new(key.clone()).load(&home).unwrap();
         assert!(!r.ignored);
+        assert!(!r.changed, "the file not yet rewritten isn't an edit");
         assert_eq!(r.file.default_mode, Mode::Auto);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// E2: an edit to agents.skel.kdl changes nothing until accepted.
+    #[test]
+    fn edits_wait_for_accept() {
+        let d = std::env::temp_dir().join(format!("skel-rules-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let home = Home::new(&d);
+        let key = Key::from_secret(&[7; 32]);
+        let mut g = Guard::new(key.clone());
+        g.save(&home, &with_mode(Mode::Off)).unwrap();
+        assert_eq!(g.pending(&home).unwrap(), None);
+
+        // An agent turning itself on: Off stays in force.
+        let text = std::fs::read_to_string(path(&home)).unwrap();
+        std::fs::write(path(&home), text.replace("off", "auto")).unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(r.changed && !r.ignored);
+        assert_eq!(r.file.default_mode, Mode::Off);
+        let (now, edited) = g.pending(&home).unwrap().unwrap();
+        assert_eq!(now.default_mode, Mode::Off);
+        assert_eq!(edited.default_mode, Mode::Auto);
+
+        // Discard puts the file back.
+        g.discard(&home).unwrap();
+        assert!(!g.load(&home).unwrap().changed);
+        assert_eq!(std::fs::read_to_string(path(&home)).unwrap(), text);
+
+        // Accepting is a save of what was shown.
+        std::fs::write(path(&home), text.replace("off", "auto")).unwrap();
+        let (_, edited) = g.pending(&home).unwrap().unwrap();
+        g.save(&home, &edited).unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(!r.changed);
+        assert_eq!(r.file.default_mode, Mode::Auto);
+
+        // A deleted file is a change to empty rules, not in force yet.
+        std::fs::remove_file(path(&home)).unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(r.changed);
+        assert_eq!(r.file.default_mode, Mode::Auto);
+        assert_eq!(g.pending(&home).unwrap().unwrap().1, empty());
+
+        // A file that doesn't parse can't be accepted, only discarded.
+        std::fs::write(path(&home), "skeletal-agents {").unwrap();
+        assert_eq!(g.pending(&home).unwrap_err().kind(), Some(Code::Invalid));
+        g.discard(&home).unwrap();
+        assert!(!g.load(&home).unwrap().changed);
+
+        // A copy that doesn't check out: empty rules in force, and the
+        // file is a change you can accept or discard, not a dead end.
+        let good = std::fs::read(accepted_path(&home)).unwrap();
+        std::fs::write(accepted_path(&home), b"skeletal-agents format=1\n").unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(r.ignored && r.changed);
+        assert_eq!(g.pending(&home).unwrap().unwrap().0, empty());
+        let kept = std::fs::read(path(&home)).unwrap();
+        g.discard(&home).unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(!r.ignored && !r.changed);
+        assert_eq!(r.file, empty());
+        assert_eq!(std::fs::read(discarded_path(&home)).unwrap(), kept);
+        // With nothing to discard, the undo copy stays.
+        g.discard(&home).unwrap();
+        assert_eq!(std::fs::read(discarded_path(&home)).unwrap(), kept);
+        // Back to where it was, for the rest.
+        g.save(
+            &home,
+            &format::parse(std::str::from_utf8(&good).unwrap())
+                .map(|p| match p.file {
+                    SkelFile::Agents(a) => a,
+                    _ => unreachable!(),
+                })
+                .unwrap(),
+        )
+        .unwrap();
+
+        // Homes from before the copy existed: the MAC'd file is in force.
+        std::fs::remove_file(accepted_path(&home)).unwrap();
+        let r = Guard::new(key.clone()).load(&home).unwrap();
+        assert!(!r.ignored && !r.changed);
+        assert_eq!(r.file.default_mode, Mode::Auto);
+        // ...and a hand edit there is still not in force.
+        let text = std::fs::read_to_string(path(&home)).unwrap();
+        std::fs::write(path(&home), text.replace("auto", "off")).unwrap();
+        let r = Guard::new(key).load(&home).unwrap();
+        assert!(r.ignored);
         let _ = std::fs::remove_dir_all(&d);
     }
 

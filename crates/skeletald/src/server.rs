@@ -266,6 +266,7 @@ impl Server {
         };
         // V1: a gesture first, with no lock held while the prompt is up.
         let mut approved_grants = None;
+        let mut approved_rules = None;
         // Ask mode: the folder and command the OK was given for.
         let mut asked_in = None;
         if let crate::gesture::Need::Ask {
@@ -273,10 +274,12 @@ impl Server {
             remember,
             grants,
             hour,
+            rules,
         } = crate::gesture::need(&self.keyholder, peer, req, &self.skel_exe)?
         {
             let choice = crate::gesture::ask(&*self.prompter, *show)?;
             approved_grants = grants;
+            approved_rules = rules;
             if let Some((dir, command)) = hour {
                 if choice == "hour" {
                     let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,6 +489,17 @@ impl Server {
                     note.target = Some(dir.display().to_string());
                     kh.set_mode(Some(&dir), &p.mode)?;
                 }
+                ok(id, &Empty {})
+            }
+            RulesAccept::NAME => {
+                // Exactly the rules whose changes the prompt showed. The
+                // file is rewritten to match, so a later edit is dropped.
+                let file = approved_rules.ok_or_else(|| rpc(Code::Refused, "not approved"))?;
+                kh.rules_accept(&file)?;
+                ok(id, &Empty {})
+            }
+            RulesDiscard::NAME => {
+                kh.rules_discard()?;
                 ok(id, &Empty {})
             }
             EnvUse::NAME => {

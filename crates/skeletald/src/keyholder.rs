@@ -879,11 +879,44 @@ impl Keyholder {
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
         match &repo {
             Some(repo) => rules::rule_mut(&mut r.file, repo).mode = Some(m),
             None => r.file.default_mode = m,
         }
         u.rules.save(&home, &r.file)
+    }
+
+    /// `agents.skel.kdl` as edited outside Skeletal, with the rules in
+    /// force: (in force, edited). None when they're the same.
+    pub fn rules_pending(
+        &mut self,
+    ) -> Result<Option<(skel_core::format::AgentsFile, skel_core::format::AgentsFile)>, RpcError>
+    {
+        let home = self.cfg.home.clone();
+        self.me()?.rules.pending(&home)
+    }
+
+    /// Puts `file` in force: what `rules.accept`'s prompt showed.
+    pub fn rules_accept(&mut self, file: &skel_core::format::AgentsFile) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        self.me()?.rules.save(&home, file)
+    }
+
+    /// Puts `agents.skel.kdl` back to the rules in force.
+    pub fn rules_discard(&mut self) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        self.me()?.rules.discard(&home)
+    }
+
+    /// Vault names by id, for showing grants.
+    pub fn vault_names(&mut self) -> Result<std::collections::HashMap<String, String>, RpcError> {
+        Ok(self
+            .me()?
+            .vaults
+            .values()
+            .map(|v| (v.id.clone(), v.name.clone()))
+            .collect())
     }
 
     /// Approves `want`s for the caller's repo (terminal only).
@@ -961,6 +994,7 @@ impl Keyholder {
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
         let rule = rules::rule_mut(&mut r.file, &repo);
         for g in grants {
             rule.allow_home.retain(|x| x.env != g.env);
@@ -1146,8 +1180,10 @@ impl Keyholder {
             }
             run::Decision::Refused(why) => {
                 let mut e = rpc(Code::Refused, why);
-                if r.ignored {
-                    e = e.fix("your home rules were changed outside Skeletal, so they're ignored; approve again from your terminal");
+                if r.changed {
+                    e = e.fix("agents.skel.kdl was changed outside Skeletal and isn't in force; run `skel agents accept` to review it");
+                } else if r.ignored {
+                    e = e.fix("Skeletal's copy of your home rules didn't check out, so they're ignored; approve again from your terminal");
                 }
                 return Err(e);
             }
@@ -1217,6 +1253,19 @@ impl Keyholder {
             Some(enc),
         ))
     }
+}
+
+/// A change on top of rules edited outside Skeletal would save over
+/// those edits, so it waits until they're accepted or discarded.
+fn unchanged(r: &rules::Rules) -> Result<(), RpcError> {
+    if r.changed {
+        return Err(rpc(
+            Code::Conflict,
+            "agents.skel.kdl was changed outside Skeletal",
+        )
+        .fix("run `skel agents accept` to review the changes, or `skel agents discard`"));
+    }
+    Ok(())
 }
 
 fn plain_text(values: &[Value]) -> String {
