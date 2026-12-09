@@ -26,6 +26,9 @@ pub struct Peer {
     /// `bash -c 'one thing'` doesn't approve `bash -c 'another'`.
     pub parent_exe: Option<String>,
     pub parent_argv: Option<Vec<String>>,
+    /// The agent the caller runs under (itself or its nearest agent
+    /// ancestor), as a short command, for prompts.
+    pub agent: Option<String>,
     /// Held for the connection's life (T7).
     _pidfd: Option<OwnedFd>,
 }
@@ -112,11 +115,15 @@ pub fn inspect(
     Ok(Peer {
         uid: cred.uid.as_raw(),
         pid,
-        exe: caller.exe,
+        exe: caller.exe.clone(),
         class,
         parent: up.and_then(|p| skel_core::audit::short_command(&p.args)),
         parent_exe: up.map(|p| p.exe.clone()),
         parent_argv: up.map(|p| p.args.clone()),
+        agent: std::iter::once(&caller)
+            .chain(&ancestors)
+            .find(|p| policy::is_agent(p))
+            .and_then(|p| skel_core::audit::short_command(&p.args)),
         _pidfd: pidfd,
     })
 }

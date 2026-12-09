@@ -42,6 +42,18 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+enum AgentsCommand {
+    /// Set agent access for this repo: ask, auto or off. Ask shows each
+    /// new command in Skeletal's window; auto runs it and logs it.
+    Mode {
+        mode: String,
+        /// Set the default for repos with no mode of their own.
+        #[arg(long)]
+        default: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
     /// First run: device key, recovery words and your first vault.
     Init {
@@ -154,7 +166,13 @@ enum Command {
         #[arg(long)]
         vault: Option<String>,
     },
-    /// Set agent access for this repo: ask, auto or off.
+    /// Agents: how they get values.
+    Agents {
+        #[command(subcommand)]
+        command: AgentsCommand,
+    },
+    /// Old name for `skel agents mode`.
+    #[command(hide = true)]
     AgentMode { mode: String },
     /// Import a .env file into a vault.
     Import {
@@ -217,7 +235,10 @@ fn main() -> ExitCode {
             Err(service::Fail::usage("name the variables to allow"))
         }
         Command::Allow { names, vault } => run::allow(&names, vault),
-        Command::AgentMode { mode } => run::agent_mode(&mode),
+        Command::AgentMode { mode } => run::agent_mode(&mode, false),
+        Command::Agents {
+            command: AgentsCommand::Mode { mode, default },
+        } => run::agent_mode(&mode, default),
         Command::Import { file, vault } => run::import(&file, vault),
         Command::Init { vault } => commands::init(&vault, json),
         Command::Unlock => commands::unlock(),

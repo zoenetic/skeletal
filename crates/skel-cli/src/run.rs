@@ -223,16 +223,21 @@ pub fn allow(names: &[String], vault: Option<String>) -> Result<()> {
     Ok(())
 }
 
-pub fn agent_mode(mode: &str) -> Result<()> {
+pub fn agent_mode(mode: &str, default: bool) -> Result<()> {
     let mut c = connect()?;
     call::<RulesMode>(
         &mut c,
         &RulesModeParams {
             mode: mode.to_owned(),
+            default,
         },
         &[],
     )?;
-    eprintln!("Agents in this repo: {mode}.");
+    if default {
+        eprintln!("Agents by default: {mode}.");
+    } else {
+        eprintln!("Agents in this repo: {mode}.");
+    }
     Ok(())
 }
 

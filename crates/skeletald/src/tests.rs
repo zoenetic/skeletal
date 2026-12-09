@@ -599,9 +599,125 @@ fn run_scope_for_terminal_and_agents() {
         .unwrap();
     assert!(values(&r).contains("X=other-secret"));
 
-    // Agents: default mode is ask, which refuses for now.
+    // Agents: default mode is ask. Unasked, refused; asked, served.
+    use crate::gesture::{AskState, command_hash};
+    let test: Vec<String> = vec!["npm".into(), "test".into()];
+    let deploy: Vec<String> = vec!["npm".into(), "run".into(), "deploy".into()];
+    let names = vec!["OPENAI_API_KEY".to_owned()];
+    let shown = command_hash(&test, &names);
     assert_eq!(
-        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, None)
+            .unwrap_err()
+            .kind(),
+        Some(Code::Refused)
+    );
+    assert_eq!(
+        kh.ask_state(&cwd, &[], &test).unwrap(),
+        AskState::Needed(names.clone())
+    );
+    let r = kh
+        .run_prepare_asked(&cwd, C::Agent, &[], &test, Some(shown))
+        .unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
+    assert!(r.0.scrub);
+    // An OK for another command doesn't count.
+    assert!(
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &deploy, Some(shown))
+            .is_err()
+    );
+    // "For 1 hour" covers that command in that folder only, until lock.
+    kh.remember_hour(&cwd, shown);
+    assert_eq!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::Approved);
+    kh.run_prepare_asked(&cwd, C::Agent, &[], &test, None)
+        .unwrap();
+    assert!(matches!(
+        kh.ask_state(&cwd, &[], &deploy).unwrap(),
+        AskState::Needed(_)
+    ));
+    assert!(matches!(
+        kh.ask_state(&repo, &[], &test).unwrap(),
+        AskState::Needed(_)
+    ));
+    // Only the real skel gets values in Ask mode, approved or not.
+    {
+        let k = std::sync::Mutex::new(std::mem::replace(
+            &mut *kh,
+            Keyholder::new(Config {
+                home: Home::new(&home.0),
+                argon2: Argon2Params::INSECURE_TEST,
+            }),
+        ));
+        let (a, _b) = UnixStream::pair().unwrap();
+        let me = crate::peer::inspect(&a, "", &[]).unwrap();
+        let params = |argv: &[String]| RunPrepareParams {
+            argv: argv.to_vec(),
+            refs: vec![],
+        };
+        for argv in [&test, &deploy] {
+            let e =
+                crate::gesture::run_need(&k, &me, &cwd, params(argv), "/usr/bin/skel").unwrap_err();
+            assert_eq!(e.kind(), Some(Code::Refused), "{argv:?}");
+        }
+        assert_eq!(
+            crate::gesture::run_need(&k, &me, &cwd, params(&test), &me.exe).unwrap(),
+            crate::gesture::Need::Nothing,
+            "approved within the hour"
+        );
+        // Deny, or closing the window: refused, and no hour is kept.
+        let deny = Scripted {
+            answer: Some("deny"),
+            ..Default::default()
+        };
+        let gone = crate::prompt::NoPrompter("no desktop".into());
+        for p in [&deny as &dyn crate::prompt::Prompter, &gone] {
+            let crate::gesture::Need::Ask { show, .. } =
+                crate::gesture::run_need(&k, &me, &cwd, params(&deploy), &me.exe).unwrap()
+            else {
+                panic!("asks");
+            };
+            let e = crate::gesture::ask(p, *show).unwrap_err();
+            assert_eq!(e.kind(), Some(Code::Refused));
+            assert!(matches!(
+                k.lock().unwrap().ask_state(&cwd, &[], &deploy).unwrap(),
+                AskState::Needed(_)
+            ));
+        }
+        assert_eq!(deny.shown.lock().unwrap().len(), 1);
+        *kh = k.into_inner().unwrap();
+    }
+    // A repo that changes its wants asks again.
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\nwant \"OTHER\"\n",
+    )
+    .unwrap();
+    assert_ne!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::Approved);
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+    )
+    .unwrap();
+    assert_eq!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::Approved);
+    kh.lock();
+    kh.unlock_password(b"correct horse").unwrap();
+    assert!(matches!(
+        kh.ask_state(&cwd, &[], &test).unwrap(),
+        AskState::Needed(_)
+    ));
+    // Nothing to ask about when it would be refused anyway.
+    assert_eq!(
+        kh.ask_state(&cwd, &[("X".into(), "personal/other".into())], &test)
+            .unwrap(),
+        AskState::NotAsked
+    );
+    // Off: refused, asked or not.
+    kh.set_mode(None, "off").unwrap();
+    kh.rules_mode(&cwd, "off").unwrap();
+    assert_eq!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::NotAsked);
+    assert_eq!(
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, Some(shown))
+            .unwrap_err()
+            .kind(),
         Some(Code::Refused)
     );
     kh.rules_mode(&cwd, "auto").unwrap();

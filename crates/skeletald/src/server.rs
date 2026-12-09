@@ -266,14 +266,24 @@ impl Server {
         };
         // V1: a gesture first, with no lock held while the prompt is up.
         let mut approved_grants = None;
+        // Ask mode: the folder and command the OK was given for.
+        let mut asked_in = None;
         if let crate::gesture::Need::Ask {
             show,
             remember,
             grants,
-        } = crate::gesture::need(&self.keyholder, peer, req)?
+            hour,
+        } = crate::gesture::need(&self.keyholder, peer, req, &self.skel_exe)?
         {
             let choice = crate::gesture::ask(&*self.prompter, *show)?;
             approved_grants = grants;
+            if let Some((dir, command)) = hour {
+                if choice == "hour" {
+                    let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                    kh.remember_hour(&dir, command);
+                }
+                asked_in = Some((dir, command));
+            }
             if let (Some(piped), "lock") = (remember, choice.as_str()) {
                 let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
                 kh.remember_piped(piped);
@@ -431,7 +441,11 @@ impl Server {
                 let dir = cwd()?;
                 note.target = Some(dir.display().to_string());
                 note.command = skel_core::audit::short_command(&p.argv);
-                let (r, values) = kh.run_prepare(&dir, peer.class, &refs)?;
+                // An OK counts only for the folder it was given in, and
+                // the command and names it showed.
+                let asked_for = asked_in.filter(|(d, _)| *d == dir).map(|(_, c)| c);
+                let (r, values) =
+                    kh.run_prepare_asked(&dir, peer.class, &refs, &p.argv, asked_for)?;
                 match values {
                     Some(v) => {
                         note.names = secret_names(&v);
@@ -465,8 +479,13 @@ impl Server {
             }
             RulesMode::NAME => {
                 let p: RulesModeParams = req.params()?;
-                note.target = Some(cwd()?.display().to_string());
-                kh.rules_mode(&cwd()?, &p.mode)?;
+                if p.default {
+                    kh.set_mode(None, &p.mode)?;
+                } else {
+                    let dir = cwd()?;
+                    note.target = Some(dir.display().to_string());
+                    kh.set_mode(Some(&dir), &p.mode)?;
+                }
                 ok(id, &Empty {})
             }
             EnvUse::NAME => {
