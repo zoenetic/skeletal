@@ -164,6 +164,38 @@ repo "github.com/oz/skeletal" mode="auto" {{
 }
 
 #[test]
+fn agents_sensitive_and_mcp() {
+    let text = format!(
+        r#"agents format=1
+
+default mode="auto"
+
+sensitive "{ID}"
+
+repo "github.com/oz/skeletal" {{
+    mcp "npx" "-y" "@modelcontextprotocol/server-github"
+}}
+"#
+    );
+    let p = parse(&text).unwrap();
+    assert_eq!(p.canonical(), text);
+    let SkelFile::Agents(a) = &p.file else {
+        panic!()
+    };
+    assert_eq!(a.sensitive, [ID]);
+    assert_eq!(a.repos[0].mcp[0][2], "@modelcontextprotocol/server-github");
+    // A damaged id, or the same vault twice, is an error.
+    assert_eq!(
+        err_codes("agents format=1\nsensitive \"vlt_x\"\n"),
+        vec![Code::VaultId]
+    );
+    assert_eq!(
+        err_codes(&format!("agents format=1\nsensitive \"{ID}\" \"{ID}\"\n")),
+        vec![Code::Duplicate]
+    );
+}
+
+#[test]
 fn strict_kdl_v2() {
     // KDL v1 booleans are an error, not a fallback.
     assert_eq!(

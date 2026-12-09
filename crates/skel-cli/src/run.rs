@@ -241,6 +241,24 @@ pub fn agent_mode(mode: &str, default: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn vault_sensitive(vault: &str, on: bool) -> Result<()> {
+    let mut c = connect()?;
+    call::<VaultSensitive>(
+        &mut c,
+        &VaultSensitiveParams {
+            vault: vault.to_owned(),
+            on,
+        },
+        &[],
+    )?;
+    if on {
+        eprintln!("{vault} is sensitive.");
+    } else {
+        eprintln!("{vault} is no longer sensitive.");
+    }
+    Ok(())
+}
+
 pub fn rules_accept() -> Result<()> {
     let mut c = connect()?;
     call::<RulesAccept>(&mut c, &Empty {}, &[])?;

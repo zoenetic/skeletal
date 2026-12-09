@@ -87,7 +87,14 @@ fn base(path: &str) -> &str {
 /// the agent's script well past `argv[1]`).
 pub const MAX_ARGS: usize = 8;
 
+/// An agent, or a child of one (agents mark their children's environment).
 pub fn is_agent(p: &Proc) -> bool {
+    p.agent_env || is_agent_program(p)
+}
+
+/// The agent program itself, by name or script path, not a process that
+/// only inherited an agent's environment.
+pub fn is_agent_program(p: &Proc) -> bool {
     let args = &p.args[..p.args.len().min(MAX_ARGS)];
     // Names count as the program (`argv[0]`, `argv[1]`) or a module after
     // `-m`; a later plain argument named `claude.md` is just a file.
@@ -103,8 +110,7 @@ pub fn is_agent(p: &Proc) -> bool {
         .skip(1)
         .position(|a| !a.starts_with('-'))
         .map_or(args.len(), |i| i + 2);
-    p.agent_env
-        || AGENT_NAMES.contains(&base(&p.exe))
+    AGENT_NAMES.contains(&base(&p.exe))
         || args
             .iter()
             .enumerate()

@@ -204,10 +204,14 @@ impl Mode {
 pub struct AgentsFile {
     pub format: u32,
     pub default_mode: Mode,
+    /// Vault ids you marked sensitive (D18): agents get their values only
+    /// after an OK once per agent session, and a piped `skel get` always
+    /// asks. Kept here, not in a repo file, so a commit can't lower it (P8).
+    pub sensitive: Vec<String>,
     pub repos: Vec<RepoRule>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RepoRule {
     /// The repo's remote, e.g. `github.com/oz/skeletal`.
     pub remote: String,
@@ -218,6 +222,9 @@ pub struct RepoRule {
     pub mode: Option<Mode>,
     pub allow: Vec<Pattern>,
     pub allow_home: Vec<HomeGrant>,
+    /// MCP server commands you OK'd here, each its exact argv (R2: a new
+    /// or changed one asks once).
+    pub mcp: Vec<Vec<String>>,
 }
 
 /// An approved `want`: this repo may receive `env` from the vault with `vault_id`.
