@@ -222,9 +222,35 @@ pub struct RepoRule {
     pub mode: Option<Mode>,
     pub allow: Vec<Pattern>,
     pub allow_home: Vec<HomeGrant>,
-    /// MCP server commands you OK'd here, each its exact argv (R2: a new
-    /// or changed one asks once).
-    pub mcp: Vec<Vec<String>>,
+    /// MCP server commands you OK'd here (R2: a new or changed one asks
+    /// once).
+    pub mcp: Vec<McpServer>,
+}
+
+/// An MCP server command you OK'd: its exact argv, and the `want`s the
+/// repo had then. More wants, or other ones, ask again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpServer {
+    pub argv: Vec<String>,
+    /// Sorted.
+    pub wants: Vec<String>,
+}
+
+impl McpServer {
+    pub fn new(argv: &[String], wants: &[String]) -> McpServer {
+        let mut wants = wants.to_vec();
+        wants.sort();
+        wants.dedup();
+        McpServer {
+            argv: argv.to_vec(),
+            wants,
+        }
+    }
+
+    /// The same command, getting the same names.
+    pub fn covers(&self, argv: &[String], wants: &[String]) -> bool {
+        *self == McpServer::new(argv, wants)
+    }
 }
 
 /// An approved `want`: this repo may receive `env` from the vault with `vault_id`.

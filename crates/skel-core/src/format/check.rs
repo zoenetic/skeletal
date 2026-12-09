@@ -873,7 +873,23 @@ impl<'a> Checker<'a> {
                     }
                 }
                 "mcp" => {
-                    self.props(c, &[]);
+                    let mut wants = Vec::new();
+                    for (key, e) in self.props(c, &["wants"]) {
+                        if let Some(s) = self.prop_str(e, key) {
+                            for w in s.split(' ').filter(|w| !w.is_empty()) {
+                                if is_env_name(w) {
+                                    wants.push(w.to_owned());
+                                } else {
+                                    self.err(
+                                        Code::Name,
+                                        eoff(e),
+                                        "this isn't a list of variable names".to_owned(),
+                                        "write wants=\"A B\"",
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let argv: Vec<String> = self
                         .string_args(c, "command word")
                         .into_iter()
@@ -882,7 +898,8 @@ impl<'a> Checker<'a> {
                     if argv.is_empty() {
                         continue;
                     }
-                    if rule.mcp.contains(&argv) {
+                    let server = McpServer::new(&argv, &wants);
+                    if rule.mcp.contains(&server) {
                         self.err(
                             Code::Duplicate,
                             off(c),
@@ -890,7 +907,7 @@ impl<'a> Checker<'a> {
                             "keep one",
                         );
                     } else {
-                        rule.mcp.push(argv);
+                        rule.mcp.push(server);
                     }
                 }
                 _ => self.err(

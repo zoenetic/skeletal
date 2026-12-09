@@ -1726,11 +1726,34 @@ fn sensitive_vaults_and_mcp_servers_ask_once() {
         code(run(&mut kh, claude, true, &server).unwrap_err()),
         Code::Refused
     );
-    kh.remember_mcp(&repo, &server).unwrap();
+    kh.remember_mcp(&repo, &server, &a.names).unwrap();
     assert_eq!(state(&mut kh, claude, true, &server), AskState::Approved);
     run(&mut kh, claude, true, &server).unwrap();
     let text = std::fs::read_to_string(home.0.join("agents.skel.kdl")).unwrap();
-    assert!(text.contains("mcp \"npx\" \"-y\" \"@x/server\""), "{text}");
+    assert!(
+        text.contains("mcp \"npx\" \"-y\" \"@x/server\" wants=\"OPENAI_API_KEY\""),
+        "{text}"
+    );
+    // More wants ask again, even for an OK'd command; the same ones don't.
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\nwant \"GH_TOKEN\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        state(&mut kh, claude, true, &server),
+        AskState::NotAsked | AskState::Needed(_)
+    ));
+    assert_eq!(
+        code(run(&mut kh, claude, true, &server).unwrap_err()),
+        Code::Refused
+    );
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+    )
+    .unwrap();
+    run(&mut kh, claude, true, &server).unwrap();
     // Kept across a lock, unlike the session OK.
     kh.lock();
     kh.unlock_password(b"correct horse").unwrap();

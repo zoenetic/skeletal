@@ -285,8 +285,8 @@ impl Server {
                 if choice == "hour" {
                     kh.remember_hour(&ok.dir, ok.command);
                 }
-                if let Some(argv) = &ok.mcp {
-                    kh.remember_mcp(&ok.dir, argv)?;
+                if let Some((argv, names)) = &ok.mcp {
+                    kh.remember_mcp(&ok.dir, argv, names)?;
                 }
                 if let Some((session, vaults)) = &ok.sensitive {
                     kh.remember_sensitive(*session, vaults);

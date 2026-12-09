@@ -298,9 +298,13 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
                 quote(&g.vault_id)
             ));
         }
-        for argv in &r.mcp {
-            let words: Vec<String> = argv.iter().map(|w| quote(w)).collect();
-            out.push_str(&format!("    mcp {}\n", words.join(" ")));
+        for m in &r.mcp {
+            let words: Vec<String> = m.argv.iter().map(|w| quote(w)).collect();
+            out.push_str(&format!("    mcp {}", words.join(" ")));
+            if !m.wants.is_empty() {
+                out.push_str(&format!(" wants={}", quote(&m.wants.join(" "))));
+            }
+            out.push('\n');
         }
         out.push_str("}\n");
     }
@@ -332,12 +336,15 @@ mod tests {
                     env: "OPENAI_API_KEY".into(),
                     vault_id: ID.into(),
                 }],
-                mcp: vec![vec![
-                    "npx".into(),
-                    "-y".into(),
-                    "@modelcontextprotocol/server-github".into(),
-                    "say \"hi\"".into(),
-                ]],
+                mcp: vec![super::super::McpServer::new(
+                    &[
+                        "npx".into(),
+                        "-y".into(),
+                        "@modelcontextprotocol/server-github".into(),
+                        "say \"hi\"".into(),
+                    ],
+                    &["GITHUB_TOKEN".into(), "A".into()],
+                )],
             }],
         };
         let text = agents_text(&a);

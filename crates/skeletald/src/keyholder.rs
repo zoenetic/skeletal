@@ -1099,8 +1099,8 @@ impl Keyholder {
         let r = u.rules.load(&home)?;
         let grants = rules::grants(&r.file, &repo);
         let mode = rules::mode(&r.file, &repo);
-        let mcp_ok =
-            rules::rule_for(&r.file, &repo).is_some_and(|x| x.mcp.iter().any(|m| m == argv));
+        let mcp_ok = rules::rule_for(&r.file, &repo)
+            .is_some_and(|x| x.mcp.iter().any(|m| m.covers(argv, &names)));
         let facts = |asked| run::Facts {
             class: Class::Agent,
             wants: &names,
@@ -1155,15 +1155,22 @@ impl Keyholder {
 
     /// Keeps an OK for an MCP server command in this repo, in home rules,
     /// so it asks once, and again only when the command changes.
-    pub fn remember_mcp(&mut self, cwd: &Path, argv: &[String]) -> Result<(), RpcError> {
+    /// `names`: the `want`s the prompt showed; other wants ask again.
+    pub fn remember_mcp(
+        &mut self,
+        cwd: &Path,
+        argv: &[String],
+        names: &[String],
+    ) -> Result<(), RpcError> {
         let repo = Self::need_repo(cwd)?;
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut r = u.rules.load(&home)?;
         unchanged(&r)?;
         let rule = rules::rule_mut(&mut r.file, &repo);
-        if !rule.mcp.iter().any(|m| m == argv) {
-            rule.mcp.push(argv.to_vec());
+        let server = skel_core::format::McpServer::new(argv, names);
+        if !rule.mcp.contains(&server) {
+            rule.mcp.push(server);
         }
         u.rules.save(&home, &r.file)
     }
@@ -1250,7 +1257,8 @@ impl Keyholder {
             ));
         }
         let mcp_ok = repo.as_ref().is_some_and(|repo| {
-            rules::rule_for(&r.file, repo).is_some_and(|x| x.mcp.iter().any(|m| m == argv))
+            rules::rule_for(&r.file, repo)
+                .is_some_and(|x| x.mcp.iter().any(|m| m.covers(argv, &repo.config.wants)))
         });
         let agent = class == Class::Agent;
         if agent && mcp && !mcp_ok {

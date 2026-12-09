@@ -111,8 +111,8 @@ pub struct AgentOk {
     /// [`command_hash`] of what was shown: "Once" counts for this request,
     /// "For 1 hour" for the hour.
     pub command: [u8; 32],
-    /// The MCP server command to keep in home rules.
-    pub mcp: Option<Vec<String>>,
+    /// The MCP server command to keep in home rules, with the names shown.
+    pub mcp: Option<(Vec<String>, Vec<String>)>,
     /// The session and sensitive vaults it OK'd.
     pub sensitive: Option<((i32, u64), Vec<String>)>,
 }
@@ -618,14 +618,18 @@ pub(crate) fn rules_changes(
                 line(format!("- {}", p.as_str()));
             }
         }
+        let server = |m: &skel_core::format::McpServer| match m.wants.as_slice() {
+            [] => format!("MCP server {}", shell_line(&m.argv)),
+            w => format!("MCP server {} with {}", shell_line(&m.argv), w.join(", ")),
+        };
         for m in &b.mcp {
             if !a.mcp.contains(m) {
-                line(format!("+ MCP server {}", shell_line(m)));
+                line(format!("+ {}", server(m)));
             }
         }
         for m in &a.mcp {
             if !b.mcp.contains(m) {
-                line(format!("- MCP server {}", shell_line(m)));
+                line(format!("- {}", server(m)));
             }
         }
     }
@@ -683,7 +687,7 @@ pub(crate) fn run_need(
         agent: Some(Box::new(AgentOk {
             dir: dir.to_path_buf(),
             command,
-            mcp: asks.mcp.then(|| p.argv.clone()),
+            mcp: asks.mcp.then(|| (p.argv.clone(), asks.names.clone())),
             sensitive,
         })),
         rules: None,
@@ -989,14 +993,15 @@ mod command_tests {
         // Sensitive flags and MCP servers read plainly too.
         let mut more = now.clone();
         more.sensitive.push("vlt_1".into());
-        more.repos[0]
-            .mcp
-            .push(vec!["npx".into(), "-y".into(), "@x/s".into()]);
+        more.repos[0].mcp.push(skel_core::format::McpServer::new(
+            &["npx".into(), "-y".into(), "@x/s".into()],
+            &["B".into(), "A".into()],
+        ));
         assert_eq!(
             rules_changes(&now, &more, &names),
             [
                 "personal becomes sensitive",
-                "/srv/demo (github.com/oz/demo): + MCP server npx -y @x/s",
+                "/srv/demo (github.com/oz/demo): + MCP server npx -y @x/s with A, B",
             ]
         );
         assert_eq!(

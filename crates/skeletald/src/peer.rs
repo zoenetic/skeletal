@@ -135,8 +135,12 @@ pub fn inspect(
         if ppid <= 1 {
             break;
         }
+        // The id must name the process just read: a pid reused between
+        // the reads gives no id, so it can't be anyone's session.
+        let before = stat(ppid).map(|(_, s)| s);
         ancestors.push(read_proc(ppid));
-        ids.push(stat(ppid).map(|(_, s)| (ppid, s)));
+        let after = stat(ppid).map(|(_, s)| s);
+        ids.push(before.filter(|s| after == Some(*s)).map(|s| (ppid, s)));
         cur = ppid;
     }
     // Same process still? (pid reuse check)

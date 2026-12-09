@@ -173,7 +173,7 @@ default mode="auto"
 sensitive "{ID}"
 
 repo "github.com/oz/skeletal" {{
-    mcp "npx" "-y" "@modelcontextprotocol/server-github"
+    mcp "npx" "-y" "@modelcontextprotocol/server-github" wants="GITHUB_TOKEN"
 }}
 "#
     );
@@ -183,7 +183,11 @@ repo "github.com/oz/skeletal" {{
         panic!()
     };
     assert_eq!(a.sensitive, [ID]);
-    assert_eq!(a.repos[0].mcp[0][2], "@modelcontextprotocol/server-github");
+    assert_eq!(
+        a.repos[0].mcp[0].argv[2],
+        "@modelcontextprotocol/server-github"
+    );
+    assert_eq!(a.repos[0].mcp[0].wants, ["GITHUB_TOKEN"]);
     // A damaged id, or the same vault twice, is an error.
     assert_eq!(
         err_codes("agents format=1\nsensitive \"vlt_x\"\n"),
