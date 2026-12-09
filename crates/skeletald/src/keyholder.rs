@@ -43,6 +43,9 @@ struct Unlocked {
     rules: rules::Guard,
     /// Piped gets approved "until locked" (W1). Gone with the keys.
     piped: std::collections::BTreeSet<crate::gesture::Piped>,
+    /// Ask mode: commands OK'd "for 1 hour", by folder and command hash,
+    /// until when. Gone with the keys.
+    hour: BTreeMap<(String, [u8; 32]), i64>,
 }
 
 #[derive(Debug)]
@@ -51,6 +54,9 @@ pub struct Keyholder {
     unlocked: Option<Unlocked>,
     audit: Option<Arc<AuditLog>>,
 }
+
+/// How long an Ask-mode "for 1 hour" answer lasts, in seconds.
+pub const ASK_HOUR: i64 = 60 * 60;
 
 pub fn now() -> i64 {
     std::time::SystemTime::now()
@@ -240,6 +246,7 @@ impl Keyholder {
             vaults,
             rules,
             piped: Default::default(),
+            hour: Default::default(),
         });
         Ok(())
     }
@@ -860,13 +867,22 @@ impl Keyholder {
     }
 
     pub fn rules_mode(&mut self, cwd: &Path, mode: &str) -> Result<(), RpcError> {
+        self.set_mode(Some(cwd), mode)
+    }
+
+    /// Sets the agent mode for the repo at `cwd`, or with None the default
+    /// for repos that have none of their own.
+    pub fn set_mode(&mut self, cwd: Option<&Path>, mode: &str) -> Result<(), RpcError> {
         let m = skel_core::format::Mode::from_name(mode)
             .ok_or_else(|| rpc(Code::Invalid, "the mode is ask, auto or off"))?;
-        let repo = Self::need_repo(cwd)?;
+        let repo = cwd.map(Self::need_repo).transpose()?;
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut r = u.rules.load(&home)?;
-        rules::rule_mut(&mut r.file, &repo).mode = Some(m);
+        match &repo {
+            Some(repo) => rules::rule_mut(&mut r.file, repo).mode = Some(m),
+            None => r.file.default_mode = m,
+        }
         u.rules.save(&home, &r.file)
     }
 
@@ -998,6 +1014,54 @@ impl Keyholder {
         }
     }
 
+    /// Keeps an Ask-mode "for 1 hour" answer for this command here.
+    pub fn remember_hour(&mut self, folder: &Path, command: [u8; 32]) {
+        if let Some(u) = self.unlocked.as_mut() {
+            let now = now();
+            u.hour.retain(|_, until| *until > now);
+            u.hour
+                .insert((folder.display().to_string(), command), now + ASK_HOUR);
+        }
+    }
+
+    fn hour_ok(&self, folder: &Path, command: &[u8; 32]) -> bool {
+        self.unlocked.as_ref().is_some_and(|u| {
+            u.hour
+                .get(&(folder.display().to_string(), *command))
+                .is_some_and(|until| *until > now())
+        })
+    }
+
+    /// Ask mode: whether an agent's `skel run` of `argv` here would be
+    /// served once you OK it. Returns the names it would get, so the
+    /// prompt can say; None if it needs no ask or would be refused anyway
+    /// (then `run.prepare` says why, with no window).
+    pub fn would_ask(
+        &mut self,
+        cwd: &Path,
+        refs: &[(String, String)],
+        argv: &[String],
+    ) -> Result<Option<Vec<String>>, RpcError> {
+        let Some(repo) = Self::repo_of(cwd)? else {
+            return Ok(None);
+        };
+        let asked = self.hour_ok(cwd, &crate::gesture::command_hash(argv));
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let r = u.rules.load(&home)?;
+        let grants = rules::grants(&r.file, &repo);
+        let facts = run::Facts {
+            class: Class::Agent,
+            wants: &repo.config.wants,
+            grants: &grants,
+            mode: rules::mode(&r.file, &repo),
+            explicit: refs,
+            asked,
+        };
+        Ok(matches!(run::decide(&facts), run::Decision::NeedsAsk)
+            .then(|| repo.config.wants.clone()))
+    }
+
     /// `skel run`: values for the child, within scope (R2).
     pub fn run_prepare(
         &mut self,
@@ -1005,6 +1069,20 @@ impl Keyholder {
         class: Class,
         refs: &[(String, String)],
     ) -> Result<Prepared, RpcError> {
+        self.run_prepare_asked(cwd, class, refs, &[], false)
+    }
+
+    /// [`Self::run_prepare`] for `argv`; `asked_now`: you just OK'd it in
+    /// skeletald's window (Ask mode).
+    pub fn run_prepare_asked(
+        &mut self,
+        cwd: &Path,
+        class: Class,
+        refs: &[(String, String)],
+        argv: &[String],
+        asked_now: bool,
+    ) -> Result<Prepared, RpcError> {
+        let asked = asked_now || self.hour_ok(cwd, &crate::gesture::command_hash(argv));
         let repo = Self::repo_of(cwd)?;
         let home = self.cfg.home.clone();
         let chosen = repo.as_ref().and_then(|r| self.chosen_env(&r.id));
@@ -1036,8 +1114,15 @@ impl Keyholder {
             grants: &grants,
             mode,
             explicit: refs,
+            asked,
         };
         let sources = match run::decide(&facts) {
+            run::Decision::NeedsAsk => {
+                return Err(rpc(
+                    Code::Refused,
+                    "this repo's agent mode is ask, and the command wasn't approved",
+                ));
+            }
             run::Decision::NeedsGrant(needs) => {
                 return Ok((
                     RunPrepareResult {

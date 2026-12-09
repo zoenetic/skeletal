@@ -35,7 +35,41 @@ pub enum Need {
         show: Box<Show>,
         remember: Option<Piped>,
         grants: Option<Vec<HomeGrant>>,
+        /// Ask mode: where and which command a "for 1 hour" answer covers.
+        hour: Option<(std::path::PathBuf, [u8; 32])>,
     },
+}
+
+/// BLAKE3 context for [`command_hash`] (X-6: one context per use).
+pub const COMMAND_CONTEXT: &str = "skeletal/ask-command/v1";
+
+/// What an Ask-mode "for 1 hour" is pinned to: the exact argv, each
+/// argument length-prefixed so no two command lines hash alike.
+pub fn command_hash(argv: &[String]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key(COMMAND_CONTEXT);
+    for a in argv {
+        h.update(&(a.len() as u64).to_le_bytes());
+        h.update(a.as_bytes());
+    }
+    *h.finalize().as_bytes()
+}
+
+/// argv as a shell would need it typed, so what you approve reads as what
+/// runs: plain words stay bare, anything else is single-quoted.
+pub fn shell_line(argv: &[String]) -> String {
+    argv.iter()
+        .map(|a| {
+            let plain = !a.is_empty()
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-./=:,+@%".contains(&b));
+            if plain {
+                a.clone()
+            } else {
+                format!("'{}'", a.replace('\'', "'\\''"))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A piped `item.get` approved until lock: which program, from where, for
@@ -134,7 +168,14 @@ fn locked_err() -> RpcError {
 
 /// Decides what `req` needs. Reads the keyholder briefly for piped gets;
 /// while locked, anything that would ask fails as locked instead.
-pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, RpcError> {
+/// `skel_exe`: the real skel; Ask mode only shows commands it sent, since
+/// it runs exactly what it asked about.
+pub fn need(
+    kh: &Mutex<Keyholder>,
+    peer: &Peer,
+    req: &Request,
+    skel_exe: &str,
+) -> Result<Need, RpcError> {
     let cwd = || {
         crate::rules::caller_cwd(peer.pid)
             .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
@@ -145,6 +186,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
             show: Box::new(show),
             remember: None,
             grants: None,
+            hour: None,
         })
     };
     match req.method.as_str() {
@@ -211,6 +253,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
                         }),
                         remember: program.is_some().then_some(piped),
                         grants: None,
+                        hour: None,
                     })
                 }
             }
@@ -277,6 +320,7 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
                 show: Box::new(allow_show(peer, &dir, &found)),
                 remember: None,
                 grants: Some(found.into_iter().map(|(g, _)| g).collect()),
+                hour: None,
             })
         }
         RulesMode::NAME => {
@@ -284,17 +328,57 @@ pub fn need(kh: &Mutex<Keyholder>, peer: &Peer, req: &Request) -> Result<Need, R
             if locked() {
                 return Err(locked_err());
             }
-            let dir = cwd()?;
+            let (title, detail) = if p.default {
+                (
+                    format!("Set agents to {} by default?", mode_name(&p.mode)),
+                    "For repos without a mode of their own".to_owned(),
+                )
+            } else {
+                (
+                    format!("Set agents in this repo to {}?", mode_name(&p.mode)),
+                    format!("In {}", folder_text(&cwd()?)),
+                )
+            };
             ask(Show {
                 kind: Kind::Approve,
-                detail: Some(format!("In {}", folder_text(&dir))),
+                detail: Some(detail),
                 ..confirm(
                     peer,
-                    &format!("Set agents in this repo to {}?", mode_name(&p.mode)),
+                    &title,
                     None,
                     vec![],
                     vec![choice("cancel", "Cancel"), primary("set", "Set")],
                 )
+            })
+        }
+        RunPrepare::NAME if peer.class == skel_core::policy::Class::Agent => {
+            let p: RunPrepareParams = req.params()?;
+            if locked() {
+                return Ok(Need::Nothing);
+            }
+            let dir = cwd()?;
+            let refs: Vec<(String, String)> =
+                p.refs.into_iter().map(|r| (r.name, r.path)).collect();
+            let names = kh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .would_ask(&dir, &refs, &p.argv)?;
+            let Some(names) = names else {
+                return Ok(Need::Nothing);
+            };
+            // Any program can talk to the socket and name one command,
+            // then run another. Only skel runs what it named.
+            if skel_exe.is_empty() || peer.exe != skel_exe {
+                return Err(rpc(
+                    Code::Refused,
+                    "in ask mode only `skel run` can ask for values",
+                ));
+            }
+            Ok(Need::Ask {
+                show: Box::new(run_show(peer, &dir, &p.argv, names)),
+                remember: None,
+                grants: None,
+                hour: Some((dir, command_hash(&p.argv))),
             })
         }
         _ => Ok(Need::Nothing),
@@ -315,6 +399,28 @@ fn allow_show(peer: &Peer, dir: &Path, found: &[(HomeGrant, String)]) -> Show {
                 .map(|(g, from)| format!("{} from {from}", g.env))
                 .collect(),
             vec![choice("deny", "Deny"), primary("allow", "Allow")],
+        )
+    }
+}
+
+/// Ask mode's prompt: the command, verbatim, and the names it would get.
+fn run_show(peer: &Peer, dir: &Path, argv: &[String], names: Vec<String>) -> Show {
+    let who = cut(peer.agent.as_deref().unwrap_or("An agent"), 80);
+    Show {
+        kind: Kind::Approve,
+        title: format!("{who} wants to run this"),
+        detail: Some(format!("In {}", folder_text(dir))),
+        command: Some(shell_line(argv)),
+        ..confirm(
+            peer,
+            "",
+            None,
+            names,
+            vec![
+                choice("deny", "Deny"),
+                choice("once", "Once"),
+                primary("hour", "For 1 hour"),
+            ],
         )
     }
 }
@@ -399,11 +505,15 @@ mod tests {
                 serde_json::json!({ "vault": "personal", "day": "2026-12-08" }),
             ),
             req(RulesMode::NAME, serde_json::json!({ "mode": "auto" })),
+            req(
+                RulesMode::NAME,
+                serde_json::json!({ "mode": "off", "default": true }),
+            ),
         ];
         // A parent with a very long command line still fits.
         peer.parent = Some(format!("bash {}", "y".repeat(300)));
         for r in &requests {
-            let Need::Ask { mut show, .. } = need(&kh, &peer, r).unwrap() else {
+            let Need::Ask { mut show, .. } = need(&kh, &peer, r, "").unwrap() else {
                 panic!("{} should ask", r.method);
             };
             show.version = skel_proto::prompt::VERSION;
@@ -416,7 +526,7 @@ mod tests {
         hidden.parent_exe = None;
         hidden.parent_argv = None;
         let pipe = req(ItemGet::NAME, serde_json::json!({ "path": "personal/x" }));
-        let Need::Ask { show, remember, .. } = need(&kh, &hidden, &pipe).unwrap() else {
+        let Need::Ask { show, remember, .. } = need(&kh, &hidden, &pipe, "").unwrap() else {
             panic!("a pipe outside a repo asks");
         };
         assert_eq!(remember, None);
@@ -435,16 +545,67 @@ mod tests {
         show.id = "x".into();
         assert_eq!(show.check(), Ok(()), "rules.allow");
         assert!(show.names[0].ends_with(&found[0].1), "says which vault");
+        let mut agent = crate::peer::inspect(&a, "", &[]).unwrap();
+        agent.agent = Some("claude".repeat(30));
+        let argv: Vec<String> = ["npm", "run", "it's \"odd\"", "a\nb"]
+            .map(String::from)
+            .to_vec();
+        let mut show = run_show(
+            &agent,
+            Path::new("/tmp"),
+            &argv,
+            vec!["OPENAI_API_KEY".into()],
+        );
+        show.version = skel_proto::prompt::VERSION;
+        show.id = "x".into();
+        assert_eq!(show.check(), Ok(()), "run.prepare");
+        assert_eq!(
+            show.command.as_deref(),
+            Some("npm run 'it'\\''s \"odd\"' 'a\nb'")
+        );
         // Nothing else asks; nothing asks while locked.
         assert_eq!(
-            need(&kh, &peer, &req(Status::NAME, serde_json::json!({}))).unwrap(),
+            need(&kh, &peer, &req(Status::NAME, serde_json::json!({})), "").unwrap(),
             Need::Nothing
         );
         kh.lock().unwrap().lock();
         for r in &requests {
-            let e = need(&kh, &peer, r).unwrap_err();
+            let e = need(&kh, &peer, r, "").unwrap_err();
             assert_eq!(e.kind(), Some(Code::Locked), "{}", r.method);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_command_hash_is_the_exact_argv() {
+        let h = |a: &[&str]| command_hash(&v(a));
+        assert_eq!(h(&["npm", "test"]), h(&["npm", "test"]));
+        assert_ne!(h(&["npm", "test"]), h(&["npm", "test", ""]));
+        assert_ne!(h(&["npm", "test"]), h(&["npmtest"]));
+        assert_ne!(h(&["a b"]), h(&["a", "b"]));
+        assert_ne!(h(&["bash", "-c", "x"]), h(&["bash", "-c", "y"]));
+    }
+
+    #[test]
+    fn the_command_reads_as_typed() {
+        assert_eq!(
+            shell_line(&v(&["cargo", "test", "-p", "x"])),
+            "cargo test -p x"
+        );
+        assert_eq!(shell_line(&v(&["echo", "a b", ""])), "echo 'a b' ''");
+        assert_eq!(
+            shell_line(&v(&["sh", "-c", "rm $X; ls"])),
+            "sh -c 'rm $X; ls'"
+        );
+        assert_eq!(shell_line(&v(&["it's"])), "'it'\\''s'");
     }
 }

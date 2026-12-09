@@ -421,6 +421,9 @@ method!(RulesAllow, "rules.allow", RulesAllowParams, Empty);
 pub struct RulesModeParams {
     /// `ask`, `auto` or `off`, for the repo you're in.
     pub mode: String,
+    /// Set the default for repos with no mode of their own instead.
+    #[serde(default)]
+    pub default: bool,
 }
 
 method!(RulesMode, "rules.mode", RulesModeParams, Empty);

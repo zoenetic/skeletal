@@ -599,9 +599,49 @@ fn run_scope_for_terminal_and_agents() {
         .unwrap();
     assert!(values(&r).contains("X=other-secret"));
 
-    // Agents: default mode is ask, which refuses for now.
+    // Agents: default mode is ask. Unasked, refused; asked, served.
+    let test: Vec<String> = vec!["npm".into(), "test".into()];
+    let deploy: Vec<String> = vec!["npm".into(), "run".into(), "deploy".into()];
     assert_eq!(
-        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, false)
+            .unwrap_err()
+            .kind(),
+        Some(Code::Refused)
+    );
+    assert_eq!(
+        kh.would_ask(&cwd, &[], &test).unwrap(),
+        Some(vec!["OPENAI_API_KEY".to_owned()])
+    );
+    let r = kh
+        .run_prepare_asked(&cwd, C::Agent, &[], &test, true)
+        .unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
+    assert!(r.0.scrub);
+    // "For 1 hour" covers that command in that folder only, until lock.
+    let hash = crate::gesture::command_hash(&test);
+    kh.remember_hour(&cwd, hash);
+    assert_eq!(kh.would_ask(&cwd, &[], &test).unwrap(), None);
+    kh.run_prepare_asked(&cwd, C::Agent, &[], &test, false)
+        .unwrap();
+    assert!(kh.would_ask(&cwd, &[], &deploy).unwrap().is_some());
+    assert!(kh.would_ask(&repo, &[], &test).unwrap().is_some());
+    kh.lock();
+    kh.unlock_password(b"correct horse").unwrap();
+    assert!(kh.would_ask(&cwd, &[], &test).unwrap().is_some());
+    // Nothing to ask about when it would be refused anyway.
+    assert_eq!(
+        kh.would_ask(&cwd, &[("X".into(), "personal/other".into())], &test)
+            .unwrap(),
+        None
+    );
+    // Off: refused, asked or not.
+    kh.set_mode(None, "off").unwrap();
+    kh.rules_mode(&cwd, "off").unwrap();
+    assert_eq!(kh.would_ask(&cwd, &[], &test).unwrap(), None);
+    assert_eq!(
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, true)
+            .unwrap_err()
+            .kind(),
         Some(Code::Refused)
     );
     kh.rules_mode(&cwd, "auto").unwrap();

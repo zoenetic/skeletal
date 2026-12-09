@@ -319,6 +319,9 @@ pub mod run {
         },
         /// The repo wants these and you haven't approved them yet.
         NeedsGrant(Vec<String>),
+        /// Ask mode: would serve, once you OK this command in skeletald's
+        /// own window (KH-5).
+        NeedsAsk,
         Refused(String),
     }
 
@@ -333,6 +336,9 @@ pub mod run {
         pub mode: Mode,
         /// `-e NAME=path` given on the command line.
         pub explicit: &'a [(String, String)],
+        /// In Ask mode: you OK'd this command (just now, or within the
+        /// hour you allowed).
+        pub asked: bool,
     }
 
     pub fn decide(f: &Facts<'_>) -> Decision {
@@ -364,29 +370,28 @@ pub mod run {
                 }
             }
             Class::Agent => {
-                match f.mode {
-                    Mode::Off => Decision::Refused("agent access is off for this repo".into()),
-                    // Ask needs a prompt skeletald draws (M2); until then it
-                    // refuses rather than handing values out unasked.
-                    Mode::Ask => Decision::Refused(
-                        "this repo's agent mode is ask, and asking isn't built yet".into(),
-                    ),
-                    Mode::Auto => {
-                        if !f.explicit.is_empty() {
-                            return Decision::Refused("agents can't name extra values with -e; add a `want` and approve it".into());
-                        }
-                        if !missing.is_empty() {
-                            // A want can't be granted from an agent session.
-                            return Decision::Refused(format!(
-                                "not approved for this repo yet: {}",
-                                missing.join(", ")
-                            ));
-                        }
-                        Decision::Serve {
-                            sources,
-                            scrub: true,
-                        }
-                    }
+                if f.mode == Mode::Off {
+                    return Decision::Refused("agent access is off for this repo".into());
+                }
+                if !f.explicit.is_empty() {
+                    return Decision::Refused(
+                        "agents can't name extra values with -e; add a `want` and approve it"
+                            .into(),
+                    );
+                }
+                if !missing.is_empty() {
+                    // A want can't be granted from an agent session.
+                    return Decision::Refused(format!(
+                        "not approved for this repo yet: {}",
+                        missing.join(", ")
+                    ));
+                }
+                if f.mode == Mode::Ask && !f.asked {
+                    return Decision::NeedsAsk;
+                }
+                Decision::Serve {
+                    sources,
+                    scrub: true,
                 }
             }
             Class::Helper | Class::Other => {
@@ -442,6 +447,7 @@ pub mod run {
                 grants: &grants,
                 mode: Mode::Auto,
                 explicit: &explicit,
+                asked: false,
             };
             assert_eq!(decide(&f), Decision::NeedsGrant(vec!["GH_TOKEN".into()]));
             f.class = Class::Agent;
@@ -460,8 +466,23 @@ pub mod run {
             }
             f.mode = Mode::Off;
             assert!(matches!(decide(&f), Decision::Refused(_)));
+            // Ask: the same checks, then your OK.
             f.mode = Mode::Ask;
-            assert!(matches!(decide(&f), Decision::Refused(_)));
+            assert_eq!(decide(&f), Decision::NeedsAsk);
+            f.asked = true;
+            assert!(matches!(decide(&f), Decision::Serve { scrub: true, .. }));
+            f.explicit = &explicit;
+            assert!(
+                matches!(decide(&f), Decision::Refused(_)),
+                "no -e, asked or not"
+            );
+            f.explicit = &[];
+            f.mode = Mode::Off;
+            assert!(
+                matches!(decide(&f), Decision::Refused(_)),
+                "off beats asked"
+            );
+            f.asked = false;
             f.class = Class::Terminal;
             f.explicit = &explicit;
             match decide(&f) {
