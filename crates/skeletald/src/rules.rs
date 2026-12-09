@@ -237,7 +237,9 @@ impl Guard {
     /// rules, and those become the accepted copy again.
     pub fn discard(&mut self, home: &Home) -> Result<(), RpcError> {
         let r = self.load(home)?;
-        if let Some(edited) = home.read(&path(home)).map_err(io)? {
+        if r.changed
+            && let Some(edited) = home.read(&path(home)).map_err(io)?
+        {
             home.write(&discarded_path(home), &edited).map_err(io)?;
         }
         if r.ignored {
@@ -466,6 +468,9 @@ mod tests {
         let r = g.load(&home).unwrap();
         assert!(!r.ignored && !r.changed);
         assert_eq!(r.file, empty());
+        assert_eq!(std::fs::read(discarded_path(&home)).unwrap(), kept);
+        // With nothing to discard, the undo copy stays.
+        g.discard(&home).unwrap();
         assert_eq!(std::fs::read(discarded_path(&home)).unwrap(), kept);
         // Back to where it was, for the rest.
         g.save(
