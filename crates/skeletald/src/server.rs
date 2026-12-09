@@ -266,7 +266,7 @@ impl Server {
         };
         // V1: a gesture first, with no lock held while the prompt is up.
         let mut approved_grants = None;
-        // Ask mode: the folder the OK was given for.
+        // Ask mode: the folder and command the OK was given for.
         let mut asked_in = None;
         if let crate::gesture::Need::Ask {
             show,
@@ -282,7 +282,7 @@ impl Server {
                     let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
                     kh.remember_hour(&dir, command);
                 }
-                asked_in = Some(dir);
+                asked_in = Some((dir, command));
             }
             if let (Some(piped), "lock") = (remember, choice.as_str()) {
                 let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
@@ -441,10 +441,11 @@ impl Server {
                 let dir = cwd()?;
                 note.target = Some(dir.display().to_string());
                 note.command = skel_core::audit::short_command(&p.argv);
-                // An OK counts only for the folder it was given in.
-                let asked_now = asked_in.as_ref() == Some(&dir);
+                // An OK counts only for the folder it was given in, and
+                // the command and names it showed.
+                let asked_for = asked_in.filter(|(d, _)| *d == dir).map(|(_, c)| c);
                 let (r, values) =
-                    kh.run_prepare_asked(&dir, peer.class, &refs, &p.argv, asked_now)?;
+                    kh.run_prepare_asked(&dir, peer.class, &refs, &p.argv, asked_for)?;
                 match values {
                     Some(v) => {
                         note.names = secret_names(&v);

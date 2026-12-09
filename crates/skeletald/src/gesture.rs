@@ -43,13 +43,19 @@ pub enum Need {
 /// BLAKE3 context for [`command_hash`] (X-6: one context per use).
 pub const COMMAND_CONTEXT: &str = "skeletal/ask-command/v1";
 
-/// What an Ask-mode "for 1 hour" is pinned to: the exact argv, each
-/// argument length-prefixed so no two command lines hash alike.
-pub fn command_hash(argv: &[String]) -> [u8; 32] {
+/// What an Ask-mode OK is pinned to: the exact argv and the names it was
+/// shown with (sorted), each length-prefixed so no two inputs hash alike.
+/// A repo that changes its `want`s asks again.
+pub fn command_hash(argv: &[String], names: &[String]) -> [u8; 32] {
     let mut h = blake3::Hasher::new_derive_key(COMMAND_CONTEXT);
-    for a in argv {
-        h.update(&(a.len() as u64).to_le_bytes());
-        h.update(a.as_bytes());
+    let mut names = names.to_vec();
+    names.sort();
+    for list in [argv, &names[..]] {
+        h.update(&(list.len() as u64).to_le_bytes());
+        for a in list {
+            h.update(&(a.len() as u64).to_le_bytes());
+            h.update(a.as_bytes());
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -70,6 +76,17 @@ pub fn shell_line(argv: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Ask mode, for an agent's `run.prepare`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskState {
+    /// Not Ask mode, or refused anyway (then `run.prepare` says why).
+    NotAsked,
+    /// Ask mode, and you OK'd this within the hour.
+    Approved,
+    /// Ask mode: these names, once you OK it.
+    Needed(Vec<String>),
 }
 
 /// A piped `item.get` approved until lock: which program, from where, for
@@ -356,30 +373,7 @@ pub fn need(
             if locked() {
                 return Ok(Need::Nothing);
             }
-            let dir = cwd()?;
-            let refs: Vec<(String, String)> =
-                p.refs.into_iter().map(|r| (r.name, r.path)).collect();
-            let names = kh
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .would_ask(&dir, &refs, &p.argv)?;
-            let Some(names) = names else {
-                return Ok(Need::Nothing);
-            };
-            // Any program can talk to the socket and name one command,
-            // then run another. Only skel runs what it named.
-            if skel_exe.is_empty() || peer.exe != skel_exe {
-                return Err(rpc(
-                    Code::Refused,
-                    "in ask mode only `skel run` can ask for values",
-                ));
-            }
-            Ok(Need::Ask {
-                show: Box::new(run_show(peer, &dir, &p.argv, names)),
-                remember: None,
-                grants: None,
-                hour: Some((dir, command_hash(&p.argv))),
-            })
+            run_need(kh, peer, &cwd()?, p, skel_exe)
         }
         _ => Ok(Need::Nothing),
     }
@@ -401,6 +395,45 @@ fn allow_show(peer: &Peer, dir: &Path, found: &[(HomeGrant, String)]) -> Show {
             vec![choice("deny", "Deny"), primary("allow", "Allow")],
         )
     }
+}
+
+/// An agent's `run.prepare` in `dir`: in Ask mode, only the real skel,
+/// and a prompt unless you OK'd this within the hour.
+pub(crate) fn run_need(
+    kh: &Mutex<Keyholder>,
+    peer: &Peer,
+    dir: &Path,
+    p: RunPrepareParams,
+    skel_exe: &str,
+) -> Result<Need, RpcError> {
+    let refs: Vec<(String, String)> = p.refs.into_iter().map(|r| (r.name, r.path)).collect();
+    let state = kh
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ask_state(dir, &refs, &p.argv)?;
+    if state == AskState::NotAsked {
+        return Ok(Need::Nothing);
+    }
+    // Any program can talk to the socket and name one command,
+    // then run another. Only skel runs what it named, so in Ask
+    // mode only skel gets values: asking now, or within an hour
+    // you allowed.
+    if skel_exe.is_empty() || peer.exe != skel_exe {
+        return Err(rpc(
+            Code::Refused,
+            "in ask mode only `skel run` can ask for values",
+        ));
+    }
+    let AskState::Needed(names) = state else {
+        return Ok(Need::Nothing);
+    };
+    let command = command_hash(&p.argv, &names);
+    Ok(Need::Ask {
+        show: Box::new(run_show(peer, dir, &p.argv, names)),
+        remember: None,
+        grants: None,
+        hour: Some((dir.to_path_buf(), command)),
+    })
 }
 
 /// Ask mode's prompt: the command, verbatim, and the names it would get.
@@ -587,12 +620,17 @@ mod command_tests {
 
     #[test]
     fn a_command_hash_is_the_exact_argv() {
-        let h = |a: &[&str]| command_hash(&v(a));
+        let h = |a: &[&str]| command_hash(&v(a), &[]);
         assert_eq!(h(&["npm", "test"]), h(&["npm", "test"]));
         assert_ne!(h(&["npm", "test"]), h(&["npm", "test", ""]));
         assert_ne!(h(&["npm", "test"]), h(&["npmtest"]));
         assert_ne!(h(&["a b"]), h(&["a", "b"]));
         assert_ne!(h(&["bash", "-c", "x"]), h(&["bash", "-c", "y"]));
+        // The names shown are part of it, in any order.
+        let n = |a: &[&str]| command_hash(&v(&["npm", "test"]), &v(a));
+        assert_eq!(n(&["A", "B"]), n(&["B", "A"]));
+        assert_ne!(n(&["A"]), n(&["A", "B"]));
+        assert_ne!(n(&[]), h(&["npm", "test", ""]));
     }
 
     #[test]

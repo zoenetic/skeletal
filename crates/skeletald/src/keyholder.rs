@@ -1032,34 +1032,37 @@ impl Keyholder {
         })
     }
 
-    /// Ask mode: whether an agent's `skel run` of `argv` here would be
-    /// served once you OK it. Returns the names it would get, so the
-    /// prompt can say; None if it needs no ask or would be refused anyway
-    /// (then `run.prepare` says why, with no window).
-    pub fn would_ask(
+    /// Ask mode: where an agent's `skel run` of `argv` here stands.
+    pub fn ask_state(
         &mut self,
         cwd: &Path,
         refs: &[(String, String)],
         argv: &[String],
-    ) -> Result<Option<Vec<String>>, RpcError> {
+    ) -> Result<crate::gesture::AskState, RpcError> {
+        use crate::gesture::AskState;
         let Some(repo) = Self::repo_of(cwd)? else {
-            return Ok(None);
+            return Ok(AskState::NotAsked);
         };
-        let asked = self.hour_ok(cwd, &crate::gesture::command_hash(argv));
+        let names = repo.config.wants.clone();
+        let approved = self.hour_ok(cwd, &crate::gesture::command_hash(argv, &names));
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let r = u.rules.load(&home)?;
         let grants = rules::grants(&r.file, &repo);
-        let facts = run::Facts {
+        let mode = rules::mode(&r.file, &repo);
+        let facts = |asked| run::Facts {
             class: Class::Agent,
-            wants: &repo.config.wants,
+            wants: &names,
             grants: &grants,
-            mode: rules::mode(&r.file, &repo),
+            mode,
             explicit: refs,
             asked,
         };
-        Ok(matches!(run::decide(&facts), run::Decision::NeedsAsk)
-            .then(|| repo.config.wants.clone()))
+        Ok(match run::decide(&facts(false)) {
+            run::Decision::NeedsAsk if approved => AskState::Approved,
+            run::Decision::NeedsAsk => AskState::Needed(names.clone()),
+            _ => AskState::NotAsked,
+        })
     }
 
     /// `skel run`: values for the child, within scope (R2).
@@ -1069,23 +1072,28 @@ impl Keyholder {
         class: Class,
         refs: &[(String, String)],
     ) -> Result<Prepared, RpcError> {
-        self.run_prepare_asked(cwd, class, refs, &[], false)
+        self.run_prepare_asked(cwd, class, refs, &[], None)
     }
 
-    /// [`Self::run_prepare`] for `argv`; `asked_now`: you just OK'd it in
-    /// skeletald's window (Ask mode).
+    /// [`Self::run_prepare`] for `argv`. `asked_for`: the
+    /// [`crate::gesture::command_hash`] you just OK'd in skeletald's
+    /// window (Ask mode); it counts only if argv and names still match.
     pub fn run_prepare_asked(
         &mut self,
         cwd: &Path,
         class: Class,
         refs: &[(String, String)],
         argv: &[String],
-        asked_now: bool,
+        asked_for: Option<[u8; 32]>,
     ) -> Result<Prepared, RpcError> {
-        let asked = asked_now || self.hour_ok(cwd, &crate::gesture::command_hash(argv));
         let repo = Self::repo_of(cwd)?;
         let home = self.cfg.home.clone();
         let chosen = repo.as_ref().and_then(|r| self.chosen_env(&r.id));
+        let command = crate::gesture::command_hash(
+            argv,
+            repo.as_ref().map_or(&[][..], |r| &r.config.wants[..]),
+        );
+        let hour = self.hour_ok(cwd, &command);
         let u = self.me()?;
         let r = u.rules.load(&home)?;
         let (wants, grants, mode, id) = match &repo {
@@ -1103,6 +1111,7 @@ impl Keyholder {
                 "agents can only run things inside a repo with a skeletal.kdl (R2)",
             ));
         }
+        let asked = asked_for == Some(command) || hour;
         let unserved: Vec<String> = repo
             .as_ref()
             .and_then(|r| r.config.env(chosen.as_deref()))
