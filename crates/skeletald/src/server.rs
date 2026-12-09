@@ -890,9 +890,17 @@ impl Server {
             .collect();
         out.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.folder.cmp(&b.folder)));
         out.truncate(MAX_AGENT_ROWS);
-        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
-        for row in &mut out {
-            if let Some((repo, mode)) = kh.mode_at(std::path::Path::new(&row.folder)) {
+        let folders: Vec<&std::path::Path> = out
+            .iter()
+            .map(|r| std::path::Path::new(&r.folder))
+            .collect();
+        let modes = self
+            .keyholder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .modes_at(&folders);
+        for (row, m) in out.iter_mut().zip(modes) {
+            if let Some((repo, mode)) = m {
                 row.repo = Some(repo);
                 row.mode = Some(mode.as_str().to_owned());
             }

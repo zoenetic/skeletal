@@ -1945,11 +1945,18 @@ fn want_and_agents_lists() {
         .unwrap();
     log.record(run("SKEL-E403", &[], now - 10)).unwrap();
     log.record(run("ok", &["OLD"], now - 3 * 86_400)).unwrap();
+    // No folder in the entry: no repo or mode is guessed for it.
+    let mut nowhere = run("ok", &[], now - 20);
+    nowhere.exe = "/usr/bin/codex".into();
+    nowhere.target = None;
+    log.record(nowhere).unwrap();
     let (rows, _) = t
         .call::<AgentsList>(&AgentsListParams::default(), &[])
         .unwrap();
-    assert_eq!(rows.len(), 1);
-    let r = &rows[0];
+    assert_eq!(rows.len(), 2);
+    let codex = rows.iter().find(|r| r.agent == "codex").unwrap();
+    assert_eq!((codex.repo.as_ref(), codex.mode.as_ref()), (None, None));
+    let r = rows.iter().find(|r| r.agent == "claude").unwrap();
     assert_eq!((r.agent.as_str(), r.runs, r.refused), ("claude", 2, 1));
     assert_eq!(r.values, ["OPENAI_API_KEY"]);
     assert_eq!(r.mode.as_deref(), Some("ask"));
@@ -1963,7 +1970,8 @@ fn want_and_agents_lists() {
             &[],
         )
         .unwrap();
-    assert_eq!(rows[0].values, ["OLD", "OPENAI_API_KEY"]);
+    let r = rows.iter().find(|r| r.agent == "claude").unwrap();
+    assert_eq!(r.values, ["OLD", "OPENAI_API_KEY"]);
 
     // None of it for agents.
     let mut agent = connect(&kh, Class::Agent);

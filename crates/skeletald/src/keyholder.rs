@@ -998,14 +998,26 @@ impl Keyholder {
         u.rules.save(&home, &r.file)
     }
 
-    /// The repo at `folder` and its agent mode, for `skel agents`. None
-    /// when locked, or when no repo is there now.
-    pub fn mode_at(&mut self, folder: &Path) -> Option<(String, skel_core::format::Mode)> {
-        let repo = Self::repo_of(folder).ok().flatten()?;
+    /// The repo at each folder and its agent mode, for `skel agents`: the
+    /// rules are read once. None when locked, for a folder that isn't
+    /// absolute, or where no repo is now.
+    pub fn modes_at(
+        &mut self,
+        folders: &[&Path],
+    ) -> Vec<Option<(String, skel_core::format::Mode)>> {
         let home = self.cfg.home.clone();
-        let u = self.me().ok()?;
-        let r = u.rules.load(&home).ok()?;
-        Some((repo.id.clone(), rules::mode(&r.file, &repo)))
+        let rules = self.me().ok().and_then(|u| u.rules.load(&home).ok());
+        folders
+            .iter()
+            .map(|f| {
+                let r = rules.as_ref()?;
+                if !f.is_absolute() {
+                    return None;
+                }
+                let repo = Self::repo_of(f).ok().flatten()?;
+                Some((repo.id.clone(), rules::mode(&r.file, &repo)))
+            })
+            .collect()
     }
 
     /// `agents.skel.kdl` as edited outside Skeletal, with the rules in
