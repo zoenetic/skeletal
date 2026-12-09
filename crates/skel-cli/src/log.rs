@@ -12,7 +12,7 @@ use crate::service::{Fail, Result, call, connect};
 /// Entries shown when `--since` isn't given.
 const DEFAULT_LIMIT: u32 = 50;
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -49,7 +49,7 @@ pub fn parse_since(s: &str, now: i64) -> Option<i64> {
     Some(now - n.checked_mul(secs)?)
 }
 
-fn when(t: i64) -> String {
+pub fn when(t: i64) -> String {
     let d = skel_store::backups::Day::from_unix(t);
     let secs = t.rem_euclid(86_400);
     format!("{d} {:02}:{:02}", secs / 3600, secs / 60 % 60)

@@ -430,6 +430,10 @@ pub struct RulesAllowParams {
     /// Which home vault to take them from, if more than one has them.
     #[serde(default)]
     pub vault: Option<String>,
+    /// The repo's folder (absolute), for `skel want approve` from
+    /// elsewhere. Without it, the folder you're in.
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 method!(RulesAllow, "rules.allow", RulesAllowParams, Empty);
@@ -452,6 +456,73 @@ method!(RulesAccept, "rules.accept", Empty, Empty);
 
 // Puts `agents.skel.kdl` back to the rules in force.
 method!(RulesDiscard, "rules.discard", Empty, Empty);
+
+/// A home value a repo asks for (`want`), approved or not. Names only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WantInfo {
+    /// The repo's remote, e.g. `github.com/oz/x`.
+    pub repo: String,
+    /// The clone's folder the approval is tied to.
+    #[serde(default)]
+    pub folder: Option<String>,
+    pub name: String,
+    /// The vault it's approved from; `None` while it waits for you.
+    #[serde(default)]
+    pub vault: Option<String>,
+    /// Whether the repo's `skeletal.kdl` still asks for it; `None` when
+    /// it can't be read (moved or deleted).
+    #[serde(default)]
+    pub wanted: Option<bool>,
+}
+
+// Every repo in your home rules, and the one you're in.
+method!(WantList, "want.list", Empty, Vec<WantInfo>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WantRevokeParams {
+    /// As `want.list` gives it.
+    pub repo: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    pub names: Vec<String>,
+}
+
+method!(WantRevoke, "want.revoke", WantRevokeParams, Empty);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentsListParams {
+    /// Unix seconds; without it, the last 24 hours.
+    #[serde(default)]
+    pub since: Option<i64>,
+}
+
+/// One agent program in one folder: what it ran and which values it got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRow {
+    /// The agent's program name, e.g. `claude`.
+    pub agent: String,
+    pub folder: String,
+    /// The repo there, if skeletald can still find it.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// `ask`, `auto` or `off`; `None` when locked or not in a repo.
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// Runs handed values.
+    pub runs: u32,
+    /// Runs refused.
+    pub refused: u32,
+    /// Variable names it was given, sorted. Never values.
+    pub values: Vec<String>,
+    /// Unix seconds of the latest run.
+    pub last: i64,
+}
+
+method!(AgentsList, "agents.list", AgentsListParams, Vec<AgentRow>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

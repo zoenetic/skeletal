@@ -358,7 +358,7 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
-            let dir = cwd()?;
+            let dir = allow_folder(p.folder.as_deref(), cwd)?;
             // Say where each value would come from: the same names from
             // another vault must not read the same.
             let found = kh.lock().unwrap_or_else(|e| e.into_inner()).resolve_allow(
@@ -485,6 +485,19 @@ pub fn need(
             run_need(kh, peer, &cwd()?, p, skel_exe)
         }
         _ => Ok(Need::Nothing),
+    }
+}
+
+/// The folder `rules.allow` is for: the one named (absolute, for `skel
+/// want approve`), or else the caller's.
+pub(crate) fn allow_folder(
+    folder: Option<&str>,
+    cwd: impl FnOnce() -> Result<std::path::PathBuf, RpcError>,
+) -> Result<std::path::PathBuf, RpcError> {
+    match folder {
+        Some(f) if Path::new(f).is_absolute() => Ok(std::path::PathBuf::from(f)),
+        Some(_) => Err(rpc(Code::Invalid, "the repo's folder must be absolute")),
+        None => cwd(),
     }
 }
 

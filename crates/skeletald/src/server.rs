@@ -474,7 +474,7 @@ impl Server {
             }
             RulesAllow::NAME => {
                 let p: RulesAllowParams = req.params()?;
-                let dir = cwd()?;
+                let dir = crate::gesture::allow_folder(p.folder.as_deref(), cwd)?;
                 note.target = Some(dir.display().to_string());
                 if p.names.len() > MAX_NAMES {
                     return Err(rpc(Code::Invalid, "too many names at once"));
@@ -520,6 +520,25 @@ impl Server {
             RulesDiscard::NAME => {
                 kh.rules_discard()?;
                 ok(id, &Empty {})
+            }
+            WantList::NAME => {
+                let _: Empty = req.params()?;
+                ok(id, &kh.want_list(&cwd()?)?)
+            }
+            WantRevoke::NAME => {
+                let p: WantRevokeParams = req.params()?;
+                if p.names.is_empty() || p.names.len() > MAX_NAMES {
+                    return Err(rpc(Code::Invalid, "name 1 to 64 variables"));
+                }
+                note.target = Some(p.folder.clone().unwrap_or_else(|| p.repo.clone()));
+                note.names = p.names.clone();
+                kh.want_revoke(&p.repo, p.folder.as_deref(), &p.names)?;
+                ok(id, &Empty {})
+            }
+            AgentsList::NAME => {
+                let p: AgentsListParams = req.params()?;
+                drop(kh);
+                ok(id, &self.agents_list(&p)?)
             }
             EnvUse::NAME => {
                 let p: EnvUseParams = req.params()?;
@@ -607,6 +626,8 @@ fn secret_names(buf: &[u8]) -> Vec<String> {
 
 /// Most agent rows the applet is sent.
 const MAX_APPLET_AGENTS: usize = 20;
+/// Rows `skel agents` shows at most.
+const MAX_AGENT_ROWS: usize = 200;
 
 /// Most variable names one call may name.
 const MAX_NAMES: usize = 64;
@@ -811,6 +832,72 @@ impl Server {
             runs_today,
             log_broken: r.broken_at.is_some(),
         })
+    }
+
+    /// Each agent program and folder since `p.since` (24 hours without
+    /// it), from the audit log, with the mode in force there now.
+    fn agents_list(&self, p: &AgentsListParams) -> Result<Vec<AgentRow>, RpcError> {
+        let r = self
+            .audit
+            .read()
+            .map_err(|e| rpc(Code::Internal, format!("couldn't read the audit log: {e}")))?;
+        let since = p
+            .since
+            .unwrap_or_else(|| crate::keyholder::now() - 24 * 60 * 60);
+        let mut rows: std::collections::HashMap<
+            (String, String),
+            (AgentRow, std::collections::BTreeSet<String>),
+        > = std::collections::HashMap::new();
+        for e in r.entries.iter().map(|l| &l.entry) {
+            if e.time < since || e.class != "agent" || e.method != "run.prepare" {
+                continue;
+            }
+            let agent = e.exe.rsplit('/').next().unwrap_or(&e.exe).to_owned();
+            let folder = e.target.clone().unwrap_or_default();
+            let (row, names) = rows
+                .entry((agent.clone(), folder.clone()))
+                .or_insert_with(|| {
+                    (
+                        AgentRow {
+                            agent,
+                            folder,
+                            repo: None,
+                            mode: None,
+                            runs: 0,
+                            refused: 0,
+                            values: Vec::new(),
+                            last: e.time,
+                        },
+                        std::collections::BTreeSet::new(),
+                    )
+                });
+            if e.outcome == "ok" {
+                row.runs = row.runs.saturating_add(1);
+                if names.len() < MAX_NAMES {
+                    names.extend(e.names.iter().cloned());
+                }
+            } else {
+                row.refused = row.refused.saturating_add(1);
+            }
+            row.last = row.last.max(e.time);
+        }
+        let mut out: Vec<AgentRow> = rows
+            .into_values()
+            .map(|(mut row, names)| {
+                row.values = names.into_iter().take(MAX_NAMES).collect();
+                row
+            })
+            .collect();
+        out.sort_by(|a, b| b.last.cmp(&a.last).then_with(|| a.folder.cmp(&b.folder)));
+        out.truncate(MAX_AGENT_ROWS);
+        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        for row in &mut out {
+            if let Some((repo, mode)) = kh.mode_at(std::path::Path::new(&row.folder)) {
+                row.repo = Some(repo);
+                row.mode = Some(mode.as_str().to_owned());
+            }
+        }
+        Ok(out)
     }
 
     fn audit_list(&self, p: &AuditListParams) -> Result<AuditListResult, RpcError> {

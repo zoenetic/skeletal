@@ -1809,3 +1809,178 @@ fn sensitive_vaults_and_mcp_servers_ask_once() {
         Code::Refused
     );
 }
+
+/// `skel want`: every repo's asks with where each is approved from;
+/// approve from elsewhere (with the prompt), revoke even for a repo that's
+/// gone. `skel agents`: runs, refusals and value names per agent and
+/// folder, with the mode there now. Agents can't call any of it.
+#[test]
+fn want_and_agents_lists() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/openai",
+        None,
+        Some("OPENAI_API_KEY"),
+        &[("value", "sk-live-123456")],
+    )
+    .unwrap();
+    let clone = |name: &str, wants: &str| {
+        let repo = home.0.join(name);
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            format!("[remote \"origin\"]\n\turl = git@github.com:oz/{name}.git\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("skeletal.kdl"),
+            format!("skeletal format=1\n\nwant {wants}\n"),
+        )
+        .unwrap();
+        repo
+    };
+    let a = clone("a", "\"OPENAI_API_KEY\" \"STRIPE_KEY\"");
+    let b = clone("b", "\"OPENAI_API_KEY\"");
+    kh.lock()
+        .unwrap()
+        .rules_allow(&b, &["OPENAI_API_KEY".into()], None)
+        .unwrap();
+
+    // Approve for `a` from outside it: the prompt names a's folder.
+    let shown = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Terminal, shown.clone());
+    p.call::<RulesAllow>(
+        &RulesAllowParams {
+            names: vec!["OPENAI_API_KEY".into()],
+            vault: None,
+            folder: Some(a.display().to_string()),
+        },
+        &[],
+    )
+    .unwrap();
+    let detail = shown.shown.lock().unwrap()[0].detail.clone().unwrap();
+    assert!(detail.ends_with("/a"), "{detail}");
+    // A relative folder is refused.
+    let e = p
+        .call::<RulesAllow>(
+            &RulesAllowParams {
+                names: vec!["OPENAI_API_KEY".into()],
+                vault: None,
+                folder: Some("a".into()),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(e), Code::Invalid);
+
+    let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
+    let row = |repo: &str, name: &str| {
+        ws.iter()
+            .find(|w| w.repo.ends_with(repo) && w.name == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{repo} {name} in {ws:?}"))
+    };
+    assert_eq!(
+        row("oz/a", "OPENAI_API_KEY").vault.as_deref(),
+        Some("personal")
+    );
+    assert_eq!(row("oz/a", "STRIPE_KEY").vault, None, "waiting");
+    assert_eq!(row("oz/b", "OPENAI_API_KEY").wanted, Some(true));
+    assert_eq!(row("oz/a", "OPENAI_API_KEY").folder.as_deref(), a.to_str());
+
+    // b stops asking, then disappears: its approval still lists, and
+    // can still be revoked.
+    std::fs::write(b.join("skeletal.kdl"), "skeletal format=1\n").unwrap();
+    let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
+    let w = ws.iter().find(|w| w.repo.ends_with("oz/b")).unwrap();
+    assert_eq!(w.wanted, Some(false));
+    std::fs::remove_dir_all(&b).unwrap();
+    let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
+    let w = ws
+        .iter()
+        .find(|w| w.repo.ends_with("oz/b"))
+        .unwrap()
+        .clone();
+    assert_eq!((w.wanted, w.vault.as_deref()), (None, Some("personal")));
+    let revoke = |c: &mut Client, w: &WantInfo, name: &str| {
+        c.call::<WantRevoke>(
+            &WantRevokeParams {
+                repo: w.repo.clone(),
+                folder: w.folder.clone(),
+                names: vec![name.into()],
+            },
+            &[],
+        )
+    };
+    revoke(&mut t, &w, "OPENAI_API_KEY").unwrap();
+    let (ws, _) = t.call::<WantList>(&Empty {}, &[]).unwrap();
+    assert!(!ws.iter().any(|x| x.repo.ends_with("oz/b")), "{ws:?}");
+    // Revoking what isn't approved says so.
+    assert_eq!(
+        code(revoke(&mut t, &w, "OPENAI_API_KEY").unwrap_err()),
+        Code::NotFound
+    );
+
+    // Agent runs, from the audit log, with the mode in force now.
+    let log = kh.lock().unwrap().audit_log().unwrap();
+    let now = crate::keyholder::now();
+    let a_dir = a.display().to_string();
+    let run = |outcome: &str, names: &[&str], time: i64| skel_core::audit::Entry {
+        time,
+        class: "agent".into(),
+        exe: "/usr/bin/claude".into(),
+        method: "run.prepare".into(),
+        target: Some(a_dir.clone()),
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+        outcome: outcome.into(),
+        ..Default::default()
+    };
+    log.record(run("ok", &["OPENAI_API_KEY"], now - 60))
+        .unwrap();
+    log.record(run("ok", &["OPENAI_API_KEY"], now - 30))
+        .unwrap();
+    log.record(run("SKEL-E403", &[], now - 10)).unwrap();
+    log.record(run("ok", &["OLD"], now - 3 * 86_400)).unwrap();
+    let (rows, _) = t
+        .call::<AgentsList>(&AgentsListParams::default(), &[])
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let r = &rows[0];
+    assert_eq!((r.agent.as_str(), r.runs, r.refused), ("claude", 2, 1));
+    assert_eq!(r.values, ["OPENAI_API_KEY"]);
+    assert_eq!(r.mode.as_deref(), Some("ask"));
+    assert!(r.repo.as_deref().unwrap().ends_with("oz/a"));
+    // Further back, the old run counts too.
+    let (rows, _) = t
+        .call::<AgentsList>(
+            &AgentsListParams {
+                since: Some(now - 7 * 86_400),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rows[0].values, ["OLD", "OPENAI_API_KEY"]);
+
+    // None of it for agents.
+    let mut agent = connect(&kh, Class::Agent);
+    assert_eq!(
+        code(agent.call::<WantList>(&Empty {}, &[]).unwrap_err()),
+        Code::Refused
+    );
+    assert_eq!(
+        code(revoke(&mut agent, &w, "OPENAI_API_KEY").unwrap_err()),
+        Code::Refused
+    );
+    assert_eq!(
+        code(
+            agent
+                .call::<AgentsList>(&AgentsListParams::default(), &[])
+                .unwrap_err()
+        ),
+        Code::Refused
+    );
+}
