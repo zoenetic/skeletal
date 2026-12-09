@@ -10,11 +10,44 @@
     in
     {
       packages = forAll (pkgs: rec {
+        # The desktop helpers (Skeletal's own prompt window and the COSMIC
+        # panel applet). Their own workspace, so libcosmic never enters the
+        # core crates' builds.
+        helpers = pkgs.rustPlatform.buildRustPackage {
+          pname = "skeletal-helpers";
+          version = "0.0.1";
+          src = pkgs.lib.cleanSource ./.;
+          cargoRoot = "helpers";
+          buildAndTestSubdir = "helpers";
+          # libcosmic and its forks come from GitHub. Update this hash when
+          # helpers/Cargo.lock changes: `nix build .#helpers` prints the new one.
+          cargoHash = pkgs.lib.fakeHash;
+          nativeBuildInputs = [ pkgs.pkg-config ];
+          buildInputs = with pkgs; [ libxkbcommon wayland expat fontconfig freetype ];
+          # The windowing and GPU libraries are loaded at run time.
+          postFixup = ''
+            for f in $out/bin/*; do
+              patchelf --add-rpath ${pkgs.lib.makeLibraryPath (with pkgs; [
+                wayland libxkbcommon vulkan-loader libGL
+                xorg.libX11 xorg.libXcursor xorg.libXi xorg.libXrandr
+              ])} "$f"
+            done
+          '';
+          meta.license = pkgs.lib.licenses.agpl3Only;
+        };
+
         skeletal = pkgs.rustPlatform.buildRustPackage {
           pname = "skeletal";
           version = "0.0.1";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
+          # skeletald starts skel-prompt, and trusts skel-applet, only from
+          # its own folder, so they're copied in, not linked.
+          postInstall = ''
+            cp ${helpers}/bin/skel-prompt ${helpers}/bin/skel-applet $out/bin/
+            install -Dm644 helpers/skel-applet/data/dev.skeletal.Applet.desktop \
+              $out/share/applications/dev.skeletal.Applet.desktop
+          '';
           meta = {
             description = "Secrets and password management for Linux";
             license = with pkgs.lib.licenses; [ agpl3Only mit asl20 ];
@@ -26,7 +59,8 @@
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
-          packages = with pkgs; [ cargo rustc rustfmt clippy cargo-deny cargo-vet cargo-fuzz ];
+          packages = with pkgs; [ cargo rustc rustfmt clippy cargo-deny cargo-vet cargo-fuzz pkg-config ];
+          buildInputs = with pkgs; [ libxkbcommon wayland expat fontconfig freetype ];
         };
       });
 
