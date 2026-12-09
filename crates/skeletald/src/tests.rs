@@ -606,36 +606,44 @@ fn run_scope_for_terminal_and_agents() {
     let names = vec!["OPENAI_API_KEY".to_owned()];
     let shown = command_hash(&test, &names);
     assert_eq!(
-        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, None)
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, None, None, false)
             .unwrap_err()
             .kind(),
         Some(Code::Refused)
     );
     assert_eq!(
-        kh.ask_state(&cwd, &[], &test).unwrap(),
-        AskState::Needed(names.clone())
+        kh.ask_state(&cwd, &[], &test, None, false).unwrap(),
+        AskState::Needed(crate::gesture::Asks {
+            names: names.clone(),
+            command: true,
+            mcp: false,
+            sensitive: vec![],
+        })
     );
     let r = kh
-        .run_prepare_asked(&cwd, C::Agent, &[], &test, Some(shown))
+        .run_prepare_asked(&cwd, C::Agent, &[], &test, Some(shown), None, false)
         .unwrap();
     assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
     assert!(r.0.scrub);
     // An OK for another command doesn't count.
     assert!(
-        kh.run_prepare_asked(&cwd, C::Agent, &[], &deploy, Some(shown))
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &deploy, Some(shown), None, false)
             .is_err()
     );
     // "For 1 hour" covers that command in that folder only, until lock.
     kh.remember_hour(&cwd, shown);
-    assert_eq!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::Approved);
-    kh.run_prepare_asked(&cwd, C::Agent, &[], &test, None)
+    assert_eq!(
+        kh.ask_state(&cwd, &[], &test, None, false).unwrap(),
+        AskState::Approved
+    );
+    kh.run_prepare_asked(&cwd, C::Agent, &[], &test, None, None, false)
         .unwrap();
     assert!(matches!(
-        kh.ask_state(&cwd, &[], &deploy).unwrap(),
+        kh.ask_state(&cwd, &[], &deploy, None, false).unwrap(),
         AskState::Needed(_)
     ));
     assert!(matches!(
-        kh.ask_state(&repo, &[], &test).unwrap(),
+        kh.ask_state(&repo, &[], &test, None, false).unwrap(),
         AskState::Needed(_)
     ));
     // Only the real skel gets values in Ask mode, approved or not.
@@ -678,7 +686,10 @@ fn run_scope_for_terminal_and_agents() {
             let e = crate::gesture::ask(p, *show).unwrap_err();
             assert_eq!(e.kind(), Some(Code::Refused));
             assert!(matches!(
-                k.lock().unwrap().ask_state(&cwd, &[], &deploy).unwrap(),
+                k.lock()
+                    .unwrap()
+                    .ask_state(&cwd, &[], &deploy, None, false)
+                    .unwrap(),
                 AskState::Needed(_)
             ));
         }
@@ -691,31 +702,46 @@ fn run_scope_for_terminal_and_agents() {
         "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\nwant \"OTHER\"\n",
     )
     .unwrap();
-    assert_ne!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::Approved);
+    assert_ne!(
+        kh.ask_state(&cwd, &[], &test, None, false).unwrap(),
+        AskState::Approved
+    );
     std::fs::write(
         repo.join("skeletal.kdl"),
         "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
     )
     .unwrap();
-    assert_eq!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::Approved);
+    assert_eq!(
+        kh.ask_state(&cwd, &[], &test, None, false).unwrap(),
+        AskState::Approved
+    );
     kh.lock();
     kh.unlock_password(b"correct horse").unwrap();
     assert!(matches!(
-        kh.ask_state(&cwd, &[], &test).unwrap(),
+        kh.ask_state(&cwd, &[], &test, None, false).unwrap(),
         AskState::Needed(_)
     ));
     // Nothing to ask about when it would be refused anyway.
     assert_eq!(
-        kh.ask_state(&cwd, &[("X".into(), "personal/other".into())], &test)
-            .unwrap(),
+        kh.ask_state(
+            &cwd,
+            &[("X".into(), "personal/other".into())],
+            &test,
+            None,
+            false
+        )
+        .unwrap(),
         AskState::NotAsked
     );
     // Off: refused, asked or not.
     kh.set_mode(None, "off").unwrap();
     kh.rules_mode(&cwd, "off").unwrap();
-    assert_eq!(kh.ask_state(&cwd, &[], &test).unwrap(), AskState::NotAsked);
     assert_eq!(
-        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, Some(shown))
+        kh.ask_state(&cwd, &[], &test, None, false).unwrap(),
+        AskState::NotAsked
+    );
+    assert_eq!(
+        kh.run_prepare_asked(&cwd, C::Agent, &[], &test, Some(shown), None, false)
             .unwrap_err()
             .kind(),
         Some(Code::Refused)
@@ -1564,8 +1590,7 @@ fn edited_rules_wait_for_your_ok() {
         remote: format!("github.com/oz/{}", "x".repeat(120)),
         path: Some("/srv/x".into()),
         mode: Some(skel_core::format::Mode::Auto),
-        allow: vec![],
-        allow_home: vec![],
+        ..Default::default()
     });
     std::fs::write(&rules, skel_core::format::agents_text(&file)).unwrap();
     assert!(pending().is_some());
@@ -1593,4 +1618,194 @@ fn rules_file(kh: &Arc<Mutex<Keyholder>>) -> skel_core::format::AgentsFile {
         skel_core::format::SkelFile::Agents(a) => a,
         _ => unreachable!(),
     }
+}
+
+/// R2: a sensitive vault asks once per agent session, whatever the mode;
+/// an MCP server command asks once, and again when it changes; a piped
+/// get from a sensitive vault always asks.
+#[test]
+fn sensitive_vaults_and_mcp_servers_ask_once() {
+    use crate::gesture::{AskState, Piped};
+    use skel_core::policy::Class as C;
+    use zeroize::Zeroizing;
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut kh = kh.lock().unwrap();
+    kh.init("personal", b"correct horse").unwrap();
+    kh.put(
+        &ItemPutParams {
+            path: "personal/openai".into(),
+            env: Some("OPENAI_API_KEY".into()),
+            values: Some(0),
+            ..ItemPutParams::default()
+        },
+        vec![("value".into(), Zeroizing::new(b"sk-live-123456".to_vec()))],
+    )
+    .unwrap();
+    let repo = home.0.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:oz/demo.git\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+    )
+    .unwrap();
+    kh.rules_allow(&repo, &["OPENAI_API_KEY".into()], None)
+        .unwrap();
+    kh.rules_mode(&repo, "auto").unwrap();
+    let argv: Vec<String> = vec!["npm".into(), "test".into()];
+    let claude = Some((10, 1));
+    let state = |kh: &mut Keyholder, s, mcp, argv: &[String]| {
+        kh.ask_state(&repo, &[], argv, s, mcp).unwrap()
+    };
+    let run = |kh: &mut Keyholder, s, mcp, argv: &[String]| {
+        kh.run_prepare_asked(&repo, C::Agent, &[], argv, None, s, mcp)
+    };
+
+    // Auto, nothing sensitive: nothing to ask.
+    assert_eq!(state(&mut kh, claude, false, &argv), AskState::NotAsked);
+    run(&mut kh, claude, false, &argv).unwrap();
+
+    // Sensitive: asks once per agent session, and says which vault.
+    kh.set_sensitive("personal", true).unwrap();
+    assert!(kh.vaults().unwrap()[0].sensitive);
+    let AskState::Needed(a) = state(&mut kh, claude, false, &argv) else {
+        panic!("asks");
+    };
+    assert!(!a.command && !a.mcp);
+    assert_eq!(a.sensitive[0].1, "personal");
+    assert_eq!(
+        code(run(&mut kh, claude, false, &argv).unwrap_err()),
+        Code::Refused
+    );
+    let id = a.sensitive[0].0.clone();
+    kh.remember_sensitive((10, 1), std::slice::from_ref(&id));
+    assert_eq!(state(&mut kh, claude, false, &argv), AskState::Approved);
+    run(&mut kh, claude, false, &argv).unwrap();
+    // Any command, same session; another session asks again.
+    run(&mut kh, claude, false, &["make".into()]).unwrap();
+    assert_eq!(
+        code(run(&mut kh, Some((11, 1)), false, &argv).unwrap_err()),
+        Code::Refused
+    );
+    assert_eq!(
+        code(run(&mut kh, None, false, &argv).unwrap_err()),
+        Code::Refused
+    );
+    // Gone with the lock.
+    kh.lock();
+    kh.unlock_password(b"correct horse").unwrap();
+    assert!(matches!(
+        state(&mut kh, claude, false, &argv),
+        AskState::Needed(_)
+    ));
+    kh.remember_sensitive((10, 1), std::slice::from_ref(&id));
+
+    // A piped get from a sensitive vault always asks, even for a want
+    // this repo may have, even "until locked".
+    let piped = Piped {
+        program: "/usr/bin/bash\0bash".into(),
+        folder: repo.display().to_string(),
+        path: "personal/openai".into(),
+    };
+    assert!(!kh.piped_ok(&repo, &piped, true).unwrap());
+    kh.remember_piped(piped.clone());
+    assert!(!kh.piped_ok(&repo, &piped, true).unwrap());
+
+    // MCP servers: a new command asks once, and is kept in home rules.
+    let server: Vec<String> = vec!["npx".into(), "-y".into(), "@x/server".into()];
+    let AskState::Needed(a) = state(&mut kh, claude, true, &server) else {
+        panic!("asks");
+    };
+    assert!(a.mcp && !a.command && a.sensitive.is_empty());
+    assert_eq!(
+        code(run(&mut kh, claude, true, &server).unwrap_err()),
+        Code::Refused
+    );
+    kh.remember_mcp(&repo, &server, &a.names).unwrap();
+    assert_eq!(state(&mut kh, claude, true, &server), AskState::Approved);
+    run(&mut kh, claude, true, &server).unwrap();
+    let text = std::fs::read_to_string(home.0.join("agents.skel.kdl")).unwrap();
+    assert!(
+        text.contains("mcp \"npx\" \"-y\" \"@x/server\" wants=\"OPENAI_API_KEY\""),
+        "{text}"
+    );
+    // More wants ask again, even for an OK'd command; the same ones don't.
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\nwant \"GH_TOKEN\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        state(&mut kh, claude, true, &server),
+        AskState::NotAsked | AskState::Needed(_)
+    ));
+    assert_eq!(
+        code(run(&mut kh, claude, true, &server).unwrap_err()),
+        Code::Refused
+    );
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"OPENAI_API_KEY\"\n",
+    )
+    .unwrap();
+    run(&mut kh, claude, true, &server).unwrap();
+    // Kept across a lock, unlike the session OK.
+    kh.lock();
+    kh.unlock_password(b"correct horse").unwrap();
+    let AskState::Needed(a) = state(&mut kh, claude, true, &server) else {
+        panic!("still asks for the sensitive vault");
+    };
+    assert!(!a.mcp && !a.sensitive.is_empty());
+    kh.set_sensitive("personal", false).unwrap();
+    assert_eq!(state(&mut kh, claude, true, &server), AskState::Approved);
+    // A changed command asks again.
+    let changed: Vec<String> = vec!["npx".into(), "-y".into(), "@x/server@2".into()];
+    assert!(matches!(state(&mut kh, claude, true, &changed), AskState::Needed(a) if a.mcp));
+    // In Ask mode, an OK'd MCP server doesn't ask per launch.
+    kh.rules_mode(&repo, "ask").unwrap();
+    assert_eq!(state(&mut kh, claude, true, &server), AskState::Approved);
+    run(&mut kh, claude, true, &server).unwrap();
+    // A new server using a sensitive vault: one prompt for both, titled
+    // for the server and naming the vault. Saying no keeps nothing.
+    kh.rules_mode(&repo, "auto").unwrap();
+    kh.set_sensitive("personal", true).unwrap();
+    let fresh = Some((12, 1));
+    let AskState::Needed(a) = state(&mut kh, fresh, true, &changed) else {
+        panic!("asks");
+    };
+    assert!(a.mcp && !a.command && a.sensitive.len() == 1);
+    let (s1, _s2) = UnixStream::pair().unwrap();
+    let mut me = crate::peer::inspect(&s1, "", &[]).unwrap();
+    me.agent = Some("claude".into());
+    let show = crate::gesture::run_show(&me, &repo, &changed, &a);
+    assert!(show.title.contains("MCP server"), "{}", show.title);
+    assert!(
+        show.detail
+            .as_deref()
+            .unwrap()
+            .contains("personal, a sensitive vault")
+    );
+    let deny = Scripted {
+        answer: Some("deny"),
+        ..Default::default()
+    };
+    let e = crate::gesture::ask(&deny, show).unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Refused));
+    assert_eq!(state(&mut kh, fresh, true, &changed), AskState::Needed(a));
+    assert_eq!(
+        code(run(&mut kh, fresh, true, &changed).unwrap_err()),
+        Code::Refused
+    );
+    // Off still refuses it.
+    kh.rules_mode(&repo, "off").unwrap();
+    assert_eq!(state(&mut kh, claude, true, &server), AskState::NotAsked);
+    assert_eq!(
+        code(run(&mut kh, claude, true, &server).unwrap_err()),
+        Code::Refused
+    );
 }

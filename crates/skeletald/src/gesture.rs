@@ -35,8 +35,8 @@ pub enum Need {
         show: Box<Show>,
         remember: Option<Piped>,
         grants: Option<Vec<HomeGrant>>,
-        /// Ask mode: where and which command a "for 1 hour" answer covers.
-        hour: Option<(std::path::PathBuf, [u8; 32])>,
+        /// An agent's run: what a yes covers.
+        agent: Option<Box<AgentOk>>,
         /// `rules.accept`: exactly the rules whose changes the prompt
         /// showed, which is what goes in force.
         rules: Option<Box<AgentsFile>>,
@@ -81,15 +81,40 @@ pub fn shell_line(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// Ask mode, for an agent's `run.prepare`.
+/// What an agent's `run.prepare` would ask (R2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskState {
-    /// Not Ask mode, or refused anyway (then `run.prepare` says why).
+    /// Nothing to ask: Auto with nothing sensitive, or refused anyway
+    /// (then `run.prepare` says why).
     NotAsked,
-    /// Ask mode, and you OK'd this within the hour.
+    /// It would ask, and you already OK'd it.
     Approved,
-    /// Ask mode: these names, once you OK it.
-    Needed(Vec<String>),
+    Needed(Asks),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asks {
+    /// The repo's `want`s, which the command would get.
+    pub names: Vec<String>,
+    /// Ask mode: this command, not OK'd within the hour.
+    pub command: bool,
+    /// A new or changed MCP server command.
+    pub mcp: bool,
+    /// Sensitive vaults (id, name) this agent session hasn't OK'd.
+    pub sensitive: Vec<(String, String)>,
+}
+
+/// What a yes to an agent's run covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentOk {
+    pub dir: std::path::PathBuf,
+    /// [`command_hash`] of what was shown: "Once" counts for this request,
+    /// "For 1 hour" for the hour.
+    pub command: [u8; 32],
+    /// The MCP server command to keep in home rules, with the names shown.
+    pub mcp: Option<(Vec<String>, Vec<String>)>,
+    /// The session and sensitive vaults it OK'd.
+    pub sensitive: Option<((i32, u64), Vec<String>)>,
 }
 
 /// A piped `item.get` approved until lock: which program, from where, for
@@ -206,7 +231,7 @@ pub fn need(
             show: Box::new(show),
             remember: None,
             grants: None,
-            hour: None,
+            agent: None,
             rules: None,
         })
     };
@@ -249,6 +274,9 @@ pub fn need(
                     if k.piped_ok(&dir, &piped, program.is_some())? {
                         return Ok(Need::Nothing);
                     }
+                    // A sensitive vault asks every time (W1).
+                    let (vname, _, _) = crate::vault::split_path(&p.path)?;
+                    let program = program.filter(|_| !k.is_sensitive(&vname).unwrap_or(true));
                     drop(k);
                     let who = cut(peer.parent.as_deref().unwrap_or("A program"), 100);
                     Ok(Need::Ask {
@@ -274,7 +302,7 @@ pub fn need(
                         }),
                         remember: program.is_some().then_some(piped),
                         grants: None,
-                        hour: None,
+                        agent: None,
                         rules: None,
                     })
                 }
@@ -342,7 +370,7 @@ pub fn need(
                 show: Box::new(allow_show(peer, &dir, &found)),
                 remember: None,
                 grants: Some(found.into_iter().map(|(g, _)| g).collect()),
-                hour: None,
+                agent: None,
                 rules: None,
             })
         }
@@ -372,6 +400,33 @@ pub fn need(
                     vec![],
                     vec![choice("cancel", "Cancel"), primary("set", "Set")],
                 )
+            })
+        }
+        VaultSensitive::NAME => {
+            let p: VaultSensitiveParams = req.params()?;
+            if locked() {
+                return Err(locked_err());
+            }
+            let show = if p.on {
+                confirm(
+                    peer,
+                    "Mark this vault sensitive?",
+                    Some("Agents then need your OK once per session".into()),
+                    vec![p.vault],
+                    vec![choice("cancel", "Cancel"), primary("mark", "Mark")],
+                )
+            } else {
+                confirm(
+                    peer,
+                    "Stop treating this vault as sensitive?",
+                    Some("Agents in Auto mode then get its values without asking".into()),
+                    vec![p.vault],
+                    vec![choice("cancel", "Cancel"), danger("unmark", "Stop")],
+                )
+            };
+            ask(Show {
+                kind: Kind::Approve,
+                ..show
             })
         }
         RulesAccept::NAME => {
@@ -418,7 +473,7 @@ pub fn need(
                 show: Box::new(accept_show(peer, changes)),
                 remember: None,
                 grants: None,
-                hour: None,
+                agent: None,
                 rules: Some(Box::new(edited)),
             })
         }
@@ -492,6 +547,22 @@ pub(crate) fn rules_changes(
             mode_name(edited.default_mode.as_str())
         ));
     }
+    let vault = |id: &String| {
+        names
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| "a vault that's gone".to_owned())
+    };
+    for v in &edited.sensitive {
+        if !now.sensitive.contains(v) {
+            out.push(format!("{} becomes sensitive", vault(v)));
+        }
+    }
+    for v in &now.sensitive {
+        if !edited.sensitive.contains(v) {
+            out.push(format!("{} is no longer sensitive", vault(v)));
+        }
+    }
     let key = |r: &RepoRule| (r.remote.clone(), r.path.clone());
     let mut keys: Vec<(String, Option<String>)> = Vec::new();
     for r in now.repos.iter().chain(&edited.repos) {
@@ -502,9 +573,7 @@ pub(crate) fn rules_changes(
     let blank = |remote: &str, path: &Option<String>| RepoRule {
         remote: remote.to_owned(),
         path: path.clone(),
-        mode: None,
-        allow: vec![],
-        allow_home: vec![],
+        ..RepoRule::default()
     };
     for (remote, path) in keys {
         let find = |f: &AgentsFile| {
@@ -549,6 +618,20 @@ pub(crate) fn rules_changes(
                 line(format!("- {}", p.as_str()));
             }
         }
+        let server = |m: &skel_core::format::McpServer| match m.wants.as_slice() {
+            [] => format!("MCP server {}", shell_line(&m.argv)),
+            w => format!("MCP server {} with {}", shell_line(&m.argv), w.join(", ")),
+        };
+        for m in &b.mcp {
+            if !a.mcp.contains(m) {
+                line(format!("+ {}", server(m)));
+            }
+        }
+        for m in &a.mcp {
+            if !b.mcp.contains(m) {
+                line(format!("- {}", server(m)));
+            }
+        }
     }
     out
 }
@@ -563,55 +646,93 @@ pub(crate) fn run_need(
     skel_exe: &str,
 ) -> Result<Need, RpcError> {
     let refs: Vec<(String, String)> = p.refs.into_iter().map(|r| (r.name, r.path)).collect();
-    let state = kh
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .ask_state(dir, &refs, &p.argv)?;
+    let state = kh.lock().unwrap_or_else(|e| e.into_inner()).ask_state(
+        dir,
+        &refs,
+        &p.argv,
+        peer.session,
+        peer.mcp,
+    )?;
     if state == AskState::NotAsked {
         return Ok(Need::Nothing);
     }
-    // Any program can talk to the socket and name one command,
-    // then run another. Only skel runs what it named, so in Ask
-    // mode only skel gets values: asking now, or within an hour
-    // you allowed.
+    // Any program can talk to the socket and name one command, then run
+    // another. Only skel runs what it named, so whatever asks, only skel
+    // gets values: asking now, or after you said yes.
     if skel_exe.is_empty() || peer.exe != skel_exe {
         return Err(rpc(
             Code::Refused,
-            "in ask mode only `skel run` can ask for values",
+            "only `skel run` can ask for values here",
         ));
     }
-    let AskState::Needed(names) = state else {
+    let AskState::Needed(asks) = state else {
         return Ok(Need::Nothing);
     };
-    let command = command_hash(&p.argv, &names);
+    let sensitive = if asks.sensitive.is_empty() {
+        None
+    } else {
+        let session = peer
+            .session
+            .ok_or_else(|| rpc(Code::Refused, "can't tell which agent session this is"))?;
+        Some((
+            session,
+            asks.sensitive.iter().map(|(id, _)| id.clone()).collect(),
+        ))
+    };
+    let command = command_hash(&p.argv, &asks.names);
     Ok(Need::Ask {
-        show: Box::new(run_show(peer, dir, &p.argv, names)),
+        show: Box::new(run_show(peer, dir, &p.argv, &asks)),
         remember: None,
         grants: None,
-        hour: Some((dir.to_path_buf(), command)),
+        agent: Some(Box::new(AgentOk {
+            dir: dir.to_path_buf(),
+            command,
+            mcp: asks.mcp.then(|| (p.argv.clone(), asks.names.clone())),
+            sensitive,
+        })),
         rules: None,
     })
 }
 
-/// Ask mode's prompt: the command, verbatim, and the names it would get.
-fn run_show(peer: &Peer, dir: &Path, argv: &[String], names: Vec<String>) -> Show {
+/// An agent's run prompt: the command, verbatim, the names it would get,
+/// and any sensitive vault they come from.
+pub(crate) fn run_show(peer: &Peer, dir: &Path, argv: &[String], asks: &Asks) -> Show {
     let who = cut(peer.agent.as_deref().unwrap_or("An agent"), 80);
-    Show {
-        kind: Kind::Approve,
-        title: format!("{who} wants to run this"),
-        detail: Some(format!("In {}", folder_text(dir))),
-        command: Some(shell_line(argv)),
-        ..confirm(
-            peer,
-            "",
-            None,
-            names,
+    let (title, choices) = if asks.command {
+        (
+            format!("{who} wants to run this"),
             vec![
                 choice("deny", "Deny"),
                 choice("once", "Once"),
                 primary("hour", "For 1 hour"),
             ],
         )
+    } else if asks.mcp {
+        (
+            format!("{who} wants to start this MCP server"),
+            vec![choice("deny", "Deny"), primary("allow", "Allow")],
+        )
+    } else {
+        (
+            format!("{who} wants a sensitive vault"),
+            vec![choice("deny", "Deny"), primary("allow", "Allow")],
+        )
+    };
+    let vaults: Vec<&str> = asks.sensitive.iter().map(|(_, n)| n.as_str()).collect();
+    let uses = match vaults.as_slice() {
+        [] => String::new(),
+        [one] => format!(". Uses {one}, a sensitive vault"),
+        [rest @ .., last] => format!(". Uses {} and {last}, sensitive vaults", rest.join(", ")),
+    };
+    // The vaults are what this asks about: the folder gives way first.
+    let room = skel_proto::prompt::MAX_DETAIL.saturating_sub(uses.len() + 3);
+    let detail = format!("In {}{uses}", cut(&folder_text(dir), room.max(16)));
+    Show {
+        kind: Kind::Approve,
+        title,
+        detail: Some(cut(&detail, skel_proto::prompt::MAX_DETAIL)),
+        command: Some(shell_line(argv)),
+        ..confirm(peer, "", None, asks.names.clone(), choices)
     }
 }
 
@@ -696,6 +817,14 @@ mod tests {
             ),
             req(RulesMode::NAME, serde_json::json!({ "mode": "auto" })),
             req(
+                VaultSensitive::NAME,
+                serde_json::json!({ "vault": "personal", "on": true }),
+            ),
+            req(
+                VaultSensitive::NAME,
+                serde_json::json!({ "vault": "personal", "on": false }),
+            ),
+            req(
                 RulesMode::NAME,
                 serde_json::json!({ "mode": "off", "default": true }),
             ),
@@ -744,11 +873,37 @@ mod tests {
             &agent,
             Path::new("/tmp"),
             &argv,
-            vec!["OPENAI_API_KEY".into()],
+            &Asks {
+                names: vec!["OPENAI_API_KEY".into()],
+                command: true,
+                mcp: false,
+                sensitive: vec![("v".into(), "x".repeat(60)); 3],
+            },
         );
         show.version = skel_proto::prompt::VERSION;
         show.id = "x".into();
         assert_eq!(show.check(), Ok(()), "run.prepare");
+        assert!(show.detail.as_deref().unwrap().contains("sensitive vaults"));
+        for (mcp, title) in [(true, "MCP server"), (false, "sensitive vault")] {
+            let asks = Asks {
+                names: vec![],
+                command: false,
+                mcp,
+                sensitive: vec![("v".into(), "prod".into())],
+            };
+            let mut show = run_show(&agent, Path::new("/tmp"), &argv, &asks);
+            show.version = skel_proto::prompt::VERSION;
+            show.id = "x".into();
+            assert_eq!(show.check(), Ok(()), "{title}");
+            assert!(show.title.contains(title), "{}", show.title);
+            assert_eq!(show.choices.len(), 2, "no hour outside Ask mode");
+            assert!(
+                show.detail
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("Uses prod, a sensitive vault")
+            );
+        }
         assert_eq!(
             show.command.as_deref(),
             Some("npm run 'it'\\''s \"odd\"' 'a\nb'")
@@ -814,10 +969,12 @@ mod command_tests {
                     vault_id: "vlt_1".into(),
                 })
                 .collect(),
+            mcp: vec![],
         };
         let file = |default, repos| AgentsFile {
             format: FORMAT,
             default_mode: default,
+            sensitive: vec![],
             repos,
         };
         let names = [("vlt_1".to_owned(), "personal".to_owned())].into();
@@ -832,6 +989,24 @@ mod command_tests {
                 "/srv/demo (github.com/oz/demo): - A from personal",
                 "/srv/demo (github.com/oz/demo): + dev/*",
             ]
+        );
+        // Sensitive flags and MCP servers read plainly too.
+        let mut more = now.clone();
+        more.sensitive.push("vlt_1".into());
+        more.repos[0].mcp.push(skel_core::format::McpServer::new(
+            &["npx".into(), "-y".into(), "@x/s".into()],
+            &["B".into(), "A".into()],
+        ));
+        assert_eq!(
+            rules_changes(&now, &more, &names),
+            [
+                "personal becomes sensitive",
+                "/srv/demo (github.com/oz/demo): + MCP server npx -y @x/s with A, B",
+            ]
+        );
+        assert_eq!(
+            rules_changes(&more, &now, &names)[0],
+            "personal is no longer sensitive"
         );
         // A rule for the same remote in another folder is another rule.
         let mut moved = now.clone();

@@ -204,10 +204,14 @@ impl Mode {
 pub struct AgentsFile {
     pub format: u32,
     pub default_mode: Mode,
+    /// Vault ids you marked sensitive (D18): agents get their values only
+    /// after an OK once per agent session, and a piped `skel get` always
+    /// asks. Kept here, not in a repo file, so a commit can't lower it (P8).
+    pub sensitive: Vec<String>,
     pub repos: Vec<RepoRule>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RepoRule {
     /// The repo's remote, e.g. `github.com/oz/skeletal`.
     pub remote: String,
@@ -218,6 +222,35 @@ pub struct RepoRule {
     pub mode: Option<Mode>,
     pub allow: Vec<Pattern>,
     pub allow_home: Vec<HomeGrant>,
+    /// MCP server commands you OK'd here (R2: a new or changed one asks
+    /// once).
+    pub mcp: Vec<McpServer>,
+}
+
+/// An MCP server command you OK'd: its exact argv, and the `want`s the
+/// repo had then. More wants, or other ones, ask again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct McpServer {
+    pub argv: Vec<String>,
+    /// Sorted.
+    pub wants: Vec<String>,
+}
+
+impl McpServer {
+    pub fn new(argv: &[String], wants: &[String]) -> McpServer {
+        let mut wants = wants.to_vec();
+        wants.sort();
+        wants.dedup();
+        McpServer {
+            argv: argv.to_vec(),
+            wants,
+        }
+    }
+
+    /// The same command, getting the same names.
+    pub fn covers(&self, argv: &[String], wants: &[String]) -> bool {
+        *self == McpServer::new(argv, wants)
+    }
 }
 
 /// An approved `want`: this repo may receive `env` from the vault with `vault_id`.

@@ -46,6 +46,9 @@ struct Unlocked {
     /// Ask mode: commands OK'd "for 1 hour", by folder and command hash,
     /// until when. Gone with the keys.
     hour: BTreeMap<(String, [u8; 32]), i64>,
+    /// Sensitive vaults OK'd for an agent session: (session, vault id).
+    /// Gone with the keys.
+    sensitive_ok: std::collections::BTreeSet<((i32, u64), String)>,
 }
 
 #[derive(Debug)]
@@ -247,6 +250,7 @@ impl Keyholder {
             rules,
             piped: Default::default(),
             hour: Default::default(),
+            sensitive_ok: Default::default(),
         });
         Ok(())
     }
@@ -262,6 +266,7 @@ impl Keyholder {
     pub fn vaults(&mut self) -> Result<Vec<VaultInfo>, RpcError> {
         let home = self.cfg.home.clone();
         let u = self.me()?;
+        let sensitive = u.rules.load(&home)?.file.sensitive;
         let mut out = Vec::new();
         for v in u.vaults.values_mut() {
             v.refresh(&home)?;
@@ -272,6 +277,7 @@ impl Keyholder {
                 format: v.state.format,
                 read_only: v.read_only(),
                 items: v.items().len() as u32,
+                sensitive: sensitive.contains(&v.id),
             });
         }
         Ok(out)
@@ -1013,6 +1019,11 @@ impl Keyholder {
         piped: &crate::gesture::Piped,
         known_program: bool,
     ) -> Result<bool, RpcError> {
+        let (vname, _, _) = split_path(&piped.path)?;
+        // Sensitive vaults always ask (W1).
+        if self.is_sensitive(&vname)? {
+            return Ok(false);
+        }
         let home = self.cfg.home.clone();
         let u = self.me()?;
         if known_program && u.piped.contains(piped) {
@@ -1066,24 +1077,30 @@ impl Keyholder {
         })
     }
 
-    /// Ask mode: where an agent's `skel run` of `argv` here stands.
+    /// What an agent's `skel run` of `argv` here would ask (R2): the
+    /// command in Ask mode, a new MCP server command (`mcp`), or a
+    /// sensitive vault this `session` hasn't OK'd.
     pub fn ask_state(
         &mut self,
         cwd: &Path,
         refs: &[(String, String)],
         argv: &[String],
+        session: Option<(i32, u64)>,
+        mcp: bool,
     ) -> Result<crate::gesture::AskState, RpcError> {
-        use crate::gesture::AskState;
+        use crate::gesture::{AskState, Asks};
         let Some(repo) = Self::repo_of(cwd)? else {
             return Ok(AskState::NotAsked);
         };
         let names = repo.config.wants.clone();
-        let approved = self.hour_ok(cwd, &crate::gesture::command_hash(argv, &names));
+        let hour = self.hour_ok(cwd, &crate::gesture::command_hash(argv, &names));
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let r = u.rules.load(&home)?;
         let grants = rules::grants(&r.file, &repo);
         let mode = rules::mode(&r.file, &repo);
+        let mcp_ok = rules::rule_for(&r.file, &repo)
+            .is_some_and(|x| x.mcp.iter().any(|m| m.covers(argv, &names)));
         let facts = |asked| run::Facts {
             class: Class::Agent,
             wants: &names,
@@ -1092,11 +1109,99 @@ impl Keyholder {
             explicit: refs,
             asked,
         };
-        Ok(match run::decide(&facts(false)) {
-            run::Decision::NeedsAsk if approved => AskState::Approved,
-            run::Decision::NeedsAsk => AskState::Needed(names.clone()),
-            _ => AskState::NotAsked,
-        })
+        let (ask_mode, sources) = match run::decide(&facts(false)) {
+            run::Decision::Serve { sources, .. } => (false, sources),
+            run::Decision::NeedsAsk => match run::decide(&facts(true)) {
+                run::Decision::Serve { sources, .. } => (true, sources),
+                _ => return Ok(AskState::NotAsked),
+            },
+            _ => return Ok(AskState::NotAsked),
+        };
+        let sensitive: Vec<String> = sensitive_in(&sources, &r.file.sensitive);
+        let pending: Vec<(String, String)> = sensitive
+            .iter()
+            .filter(|v| !session.is_some_and(|s| u.sensitive_ok.contains(&(s, (*v).clone()))))
+            .map(|v| {
+                let name = u
+                    .vaults
+                    .get(v)
+                    .map_or_else(|| v.clone(), |x| x.name.clone());
+                (v.clone(), name)
+            })
+            .collect();
+        if !mcp && !ask_mode && sensitive.is_empty() {
+            return Ok(AskState::NotAsked);
+        }
+        let command = if mcp { !mcp_ok } else { ask_mode && !hour };
+        if !command && pending.is_empty() {
+            return Ok(AskState::Approved);
+        }
+        Ok(AskState::Needed(Asks {
+            names,
+            command: command && !mcp,
+            mcp: command && mcp,
+            sensitive: pending,
+        }))
+    }
+
+    /// Keeps an OK for sensitive vaults for this agent session.
+    pub fn remember_sensitive(&mut self, session: (i32, u64), vaults: &[String]) {
+        if let Some(u) = self.unlocked.as_mut() {
+            for v in vaults {
+                u.sensitive_ok.insert((session, v.clone()));
+            }
+        }
+    }
+
+    /// Keeps an OK for an MCP server command in this repo, in home rules,
+    /// so it asks once, and again only when the command changes.
+    /// `names`: the `want`s the prompt showed; other wants ask again.
+    pub fn remember_mcp(
+        &mut self,
+        cwd: &Path,
+        argv: &[String],
+        names: &[String],
+    ) -> Result<(), RpcError> {
+        let repo = Self::need_repo(cwd)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
+        let rule = rules::rule_mut(&mut r.file, &repo);
+        let server = skel_core::format::McpServer::new(argv, names);
+        if !rule.mcp.contains(&server) {
+            rule.mcp.push(server);
+        }
+        u.rules.save(&home, &r.file)
+    }
+
+    /// Marks the home vault `name` sensitive, or not (D18).
+    pub fn set_sensitive(&mut self, name: &str, on: bool) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let id = u
+            .vaults
+            .values()
+            .find(|v| v.name == name)
+            .map(|v| v.id.clone())
+            .ok_or_else(|| rpc(Code::NotFound, format!("no vault named `{name}`")))?;
+        let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
+        r.file.sensitive.retain(|v| *v != id);
+        if on {
+            r.file.sensitive.push(id);
+        }
+        u.rules.save(&home, &r.file)
+    }
+
+    /// Whether the home vault `name` is marked sensitive.
+    pub fn is_sensitive(&mut self, name: &str) -> Result<bool, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let r = u.rules.load(&home)?;
+        Ok(u.vaults
+            .values()
+            .any(|v| v.name == name && r.file.sensitive.contains(&v.id)))
     }
 
     /// `skel run`: values for the child, within scope (R2).
@@ -1106,12 +1211,16 @@ impl Keyholder {
         class: Class,
         refs: &[(String, String)],
     ) -> Result<Prepared, RpcError> {
-        self.run_prepare_asked(cwd, class, refs, &[], None)
+        self.run_prepare_asked(cwd, class, refs, &[], None, None, false)
     }
 
     /// [`Self::run_prepare`] for `argv`. `asked_for`: the
     /// [`crate::gesture::command_hash`] you just OK'd in skeletald's
     /// window (Ask mode); it counts only if argv and names still match.
+    /// For an agent, `session` and `mcp` are as [`crate::peer::Peer`] has
+    /// them: an MCP server command and sensitive vaults need their OKs on
+    /// record first.
+    #[allow(clippy::too_many_arguments)]
     pub fn run_prepare_asked(
         &mut self,
         cwd: &Path,
@@ -1119,6 +1228,8 @@ impl Keyholder {
         refs: &[(String, String)],
         argv: &[String],
         asked_for: Option<[u8; 32]>,
+        session: Option<(i32, u64)>,
+        mcp: bool,
     ) -> Result<Prepared, RpcError> {
         let repo = Self::repo_of(cwd)?;
         let home = self.cfg.home.clone();
@@ -1145,7 +1256,22 @@ impl Keyholder {
                 "agents can only run things inside a repo with a skeletal.kdl (R2)",
             ));
         }
-        let asked = asked_for == Some(command) || hour;
+        let mcp_ok = repo.as_ref().is_some_and(|repo| {
+            rules::rule_for(&r.file, repo)
+                .is_some_and(|x| x.mcp.iter().any(|m| m.covers(argv, &repo.config.wants)))
+        });
+        let agent = class == Class::Agent;
+        if agent && mcp && !mcp_ok {
+            return Err(rpc(
+                Code::Refused,
+                "a new or changed MCP server command needs your OK once",
+            ));
+        }
+        let asked = if agent && mcp {
+            mcp_ok
+        } else {
+            asked_for == Some(command) || hour
+        };
         let unserved: Vec<String> = repo
             .as_ref()
             .and_then(|r| r.config.env(chosen.as_deref()))
@@ -1190,6 +1316,19 @@ impl Keyholder {
             run::Decision::Serve { sources, scrub } => (sources, scrub),
         };
         let (sources, scrub) = sources;
+        if agent {
+            for v in sensitive_in(&sources, &r.file.sensitive) {
+                if !session.is_some_and(|s| u.sensitive_ok.contains(&(s, v.clone()))) {
+                    let name = u.vaults.get(&v).map_or(v.clone(), |x| x.name.clone());
+                    return Err(rpc(
+                        Code::Refused,
+                        format!(
+                            "{name} is a sensitive vault: it needs your OK once per agent session"
+                        ),
+                    ));
+                }
+            }
+        }
         let mut pairs: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
         for s in sources {
             match s {
@@ -1266,6 +1405,20 @@ fn unchanged(r: &rules::Rules) -> Result<(), RpcError> {
         .fix("run `skel agents accept` to review the changes, or `skel agents discard`"));
     }
     Ok(())
+}
+
+/// The sensitive vaults among `sources`, each once.
+fn sensitive_in(sources: &[run::Source], sensitive: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in sources {
+        if let run::Source::Want { vault_id, .. } = s
+            && sensitive.contains(vault_id)
+            && !out.contains(vault_id)
+        {
+            out.push(vault_id.clone());
+        }
+    }
+    out
 }
 
 fn plain_text(values: &[Value]) -> String {

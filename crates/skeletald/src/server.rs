@@ -273,19 +273,25 @@ impl Server {
             show,
             remember,
             grants,
-            hour,
+            agent,
             rules,
         } = crate::gesture::need(&self.keyholder, peer, req, &self.skel_exe)?
         {
             let choice = crate::gesture::ask(&*self.prompter, *show)?;
             approved_grants = grants;
             approved_rules = rules;
-            if let Some((dir, command)) = hour {
+            if let Some(ok) = agent {
+                let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
                 if choice == "hour" {
-                    let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
-                    kh.remember_hour(&dir, command);
+                    kh.remember_hour(&ok.dir, ok.command);
                 }
-                asked_in = Some((dir, command));
+                if let Some((argv, names)) = &ok.mcp {
+                    kh.remember_mcp(&ok.dir, argv, names)?;
+                }
+                if let Some((session, vaults)) = &ok.sensitive {
+                    kh.remember_sensitive(*session, vaults);
+                }
+                asked_in = Some((ok.dir, ok.command));
             }
             if let (Some(piped), "lock") = (remember, choice.as_str()) {
                 let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
@@ -447,8 +453,15 @@ impl Server {
                 // An OK counts only for the folder it was given in, and
                 // the command and names it showed.
                 let asked_for = asked_in.filter(|(d, _)| *d == dir).map(|(_, c)| c);
-                let (r, values) =
-                    kh.run_prepare_asked(&dir, peer.class, &refs, &p.argv, asked_for)?;
+                let (r, values) = kh.run_prepare_asked(
+                    &dir,
+                    peer.class,
+                    &refs,
+                    &p.argv,
+                    asked_for,
+                    peer.session,
+                    peer.mcp,
+                )?;
                 match values {
                     Some(v) => {
                         note.names = secret_names(&v);
@@ -489,6 +502,12 @@ impl Server {
                     note.target = Some(dir.display().to_string());
                     kh.set_mode(Some(&dir), &p.mode)?;
                 }
+                ok(id, &Empty {})
+            }
+            VaultSensitive::NAME => {
+                let p: VaultSensitiveParams = req.params()?;
+                note.target = Some(p.vault.clone());
+                kh.set_sensitive(&p.vault, p.on)?;
                 ok(id, &Empty {})
             }
             RulesAccept::NAME => {

@@ -693,6 +693,7 @@ impl<'a> Checker<'a> {
         let mut file = AgentsFile {
             format,
             default_mode: Mode::Ask,
+            sensitive: Vec::new(),
             repos: Vec::new(),
         };
         let mut seen_default = false;
@@ -721,6 +722,25 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
+                "sensitive" => {
+                    self.no_type(node);
+                    self.no_children(node);
+                    self.props(node, &[]);
+                    for (s, o) in self.string_args(node, "vault id") {
+                        if !is_vault_id(&s) {
+                            self.err(
+                                Code::VaultId,
+                                o,
+                                "the vault id is damaged",
+                                "mark it again with `skel vaults sensitive <name> on`",
+                            );
+                        } else if file.sensitive.contains(&s) {
+                            self.err(Code::Duplicate, o, "a vault named twice", "keep one");
+                        } else {
+                            file.sensitive.push(s);
+                        }
+                    }
+                }
                 "repo" => {
                     if let Some(rule) = self.repo_rule(node) {
                         if !remotes.insert(rule.remote.clone()) {
@@ -739,7 +759,7 @@ impl<'a> Checker<'a> {
                     Code::UnknownNode,
                     off(node),
                     "unknown node".to_owned(),
-                    "agents.skel.kdl holds `default` and `repo` nodes",
+                    "agents.skel.kdl holds `default`, `sensitive` and `repo` nodes",
                 ),
             }
         }
@@ -774,10 +794,7 @@ impl<'a> Checker<'a> {
         }
         let mut rule = RepoRule {
             remote,
-            path: None,
-            mode: None,
-            allow: Vec::new(),
-            allow_home: Vec::new(),
+            ..RepoRule::default()
         };
         for (key, e) in self.props(node, &["mode", "path"]) {
             if key == "path" {
@@ -855,11 +872,49 @@ impl<'a> Checker<'a> {
                         None => {}
                     }
                 }
+                "mcp" => {
+                    let mut wants = Vec::new();
+                    for (key, e) in self.props(c, &["wants"]) {
+                        if let Some(s) = self.prop_str(e, key) {
+                            for w in s.split(' ').filter(|w| !w.is_empty()) {
+                                if is_env_name(w) {
+                                    wants.push(w.to_owned());
+                                } else {
+                                    self.err(
+                                        Code::Name,
+                                        eoff(e),
+                                        "this isn't a list of variable names".to_owned(),
+                                        "write wants=\"A B\"",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let argv: Vec<String> = self
+                        .string_args(c, "command word")
+                        .into_iter()
+                        .map(|(s, _)| s)
+                        .collect();
+                    if argv.is_empty() {
+                        continue;
+                    }
+                    let server = McpServer::new(&argv, &wants);
+                    if rule.mcp.contains(&server) {
+                        self.err(
+                            Code::Duplicate,
+                            off(c),
+                            "a command listed twice",
+                            "keep one",
+                        );
+                    } else {
+                        rule.mcp.push(server);
+                    }
+                }
                 _ => self.err(
                     Code::UnknownNode,
                     off(c),
                     "unknown rule".to_owned(),
-                    "repo rules are `allow` and `allow-home`",
+                    "repo rules are `allow`, `allow-home` and `mcp`",
                 ),
             }
         }

@@ -59,6 +59,17 @@ enum AgentsCommand {
 }
 
 #[derive(Subcommand, Debug)]
+enum VaultsCommand {
+    /// Mark a vault sensitive (on) or not (off). Agents need your OK once
+    /// per session for its values, and piped gets always ask.
+    Sensitive {
+        vault: String,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Command {
     /// First run: device key, recovery words and your first vault.
     Init {
@@ -171,6 +182,11 @@ enum Command {
         #[arg(long)]
         vault: Option<String>,
     },
+    /// Vaults: which need extra care.
+    Vaults {
+        #[command(subcommand)]
+        command: VaultsCommand,
+    },
     /// Agents: how they get values.
     Agents {
         #[command(subcommand)]
@@ -247,6 +263,9 @@ fn main() -> ExitCode {
         Command::Agents {
             command: AgentsCommand::Accept,
         } => run::rules_accept(),
+        Command::Vaults {
+            command: VaultsCommand::Sensitive { vault, state },
+        } => run::vault_sensitive(&vault, state == "on"),
         Command::Agents {
             command: AgentsCommand::Discard,
         } => run::rules_discard(),

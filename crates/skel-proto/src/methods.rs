@@ -163,9 +163,27 @@ pub struct VaultInfo {
     pub format: u32,
     pub read_only: bool,
     pub items: u32,
+    /// Marked sensitive (D18).
+    #[serde(default)]
+    pub sensitive: bool,
 }
 
 method!(VaultList, "vault.list", Empty, Vec<VaultInfo>);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VaultSensitiveParams {
+    pub vault: String,
+    pub on: bool,
+}
+
+// Marks a home vault sensitive or not, after an OK in Skeletal's window.
+method!(
+    VaultSensitive,
+    "vault.sensitive",
+    VaultSensitiveParams,
+    Empty
+);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

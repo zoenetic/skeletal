@@ -271,6 +271,10 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
         super::FORMAT,
         a.default_mode.as_str()
     );
+    if !a.sensitive.is_empty() {
+        let ids: Vec<String> = a.sensitive.iter().map(|s| quote(s)).collect();
+        out.push_str(&format!("\nsensitive {}\n", ids.join(" ")));
+    }
     for r in &a.repos {
         out.push_str(&format!("\nrepo {}", quote(&r.remote)));
         if let Some(p) = &r.path {
@@ -279,7 +283,7 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
         if let Some(m) = r.mode {
             out.push_str(&format!(" mode=\"{}\"", m.as_str()));
         }
-        if r.allow.is_empty() && r.allow_home.is_empty() {
+        if r.allow.is_empty() && r.allow_home.is_empty() && r.mcp.is_empty() {
             out.push('\n');
             continue;
         }
@@ -293,6 +297,14 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
                 quote(&g.env),
                 quote(&g.vault_id)
             ));
+        }
+        for m in &r.mcp {
+            let words: Vec<String> = m.argv.iter().map(|w| quote(w)).collect();
+            out.push_str(&format!("    mcp {}", words.join(" ")));
+            if !m.wants.is_empty() {
+                out.push_str(&format!(" wants={}", quote(&m.wants.join(" "))));
+            }
+            out.push('\n');
         }
         out.push_str("}\n");
     }
@@ -314,6 +326,7 @@ mod tests {
         let a = AgentsFile {
             format: 1,
             default_mode: Mode::Ask,
+            sensitive: vec![ID.into()],
             repos: vec![RepoRule {
                 path: Some("/home/oz/src/skeletal".into()),
                 remote: "github.com/oz/skeletal".into(),
@@ -323,6 +336,15 @@ mod tests {
                     env: "OPENAI_API_KEY".into(),
                     vault_id: ID.into(),
                 }],
+                mcp: vec![super::super::McpServer::new(
+                    &[
+                        "npx".into(),
+                        "-y".into(),
+                        "@modelcontextprotocol/server-github".into(),
+                        "say \"hi\"".into(),
+                    ],
+                    &["GITHUB_TOKEN".into(), "A".into()],
+                )],
             }],
         };
         let text = agents_text(&a);

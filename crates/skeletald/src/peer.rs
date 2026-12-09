@@ -29,6 +29,13 @@ pub struct Peer {
     /// The agent the caller runs under (itself or its nearest agent
     /// ancestor), as a short command, for prompts.
     pub agent: Option<String>,
+    /// The agent session the caller belongs to: the outermost agent
+    /// process above it, as (pid, start time), so a restarted agent is a
+    /// new session. Sensitive vaults ask once per session (R2).
+    pub session: Option<(i32, u64)>,
+    /// Started straight by the agent program, not through a shell: how
+    /// agents start MCP servers from their config (`skel run -- server`).
+    pub mcp: bool,
     /// Held for the connection's life (T7).
     _pidfd: Option<OwnedFd>,
 }
@@ -81,6 +88,30 @@ fn adopts_orphans(ppid: i32) -> bool {
             .is_ok_and(|p| p.file_name().is_some_and(|n| n == "systemd"))
 }
 
+/// The agent session (the outermost agent process, by pid and start
+/// time) and whether the caller was started straight by the agent
+/// program, as agents start MCP servers. `ids` lines up with `ancestors`.
+fn agent_facts(
+    caller: &Proc,
+    me: (i32, u64),
+    ancestors: &[Proc],
+    ids: &[Option<(i32, u64)>],
+) -> (Option<(i32, u64)>, bool) {
+    let top = ancestors
+        .iter()
+        .zip(ids)
+        .rev()
+        .find(|(p, _)| policy::is_agent(p));
+    let session = match top {
+        Some((_, id)) => *id,
+        None => policy::is_agent(caller).then_some(me),
+    };
+    let mcp = session.is_some()
+        && !policy::is_agent_program(caller)
+        && ancestors.first().is_some_and(policy::is_agent_program);
+    (session, mcp)
+}
+
 /// Reads the peer of `stream` and decides its class.
 pub fn inspect(
     stream: &UnixStream,
@@ -97,13 +128,19 @@ pub fn inspect(
     let orphaned = adopts_orphans(ppid);
     let caller = read_proc(pid);
     let mut ancestors = Vec::new();
+    let mut ids = Vec::new();
     let mut cur = pid;
     for _ in 0..MAX_DEPTH {
         let Some((ppid, _)) = stat(cur) else { break };
         if ppid <= 1 {
             break;
         }
+        // The id must name the process just read: a pid reused between
+        // the reads gives no id, so it can't be anyone's session.
+        let before = stat(ppid).map(|(_, s)| s);
         ancestors.push(read_proc(ppid));
+        let after = stat(ppid).map(|(_, s)| s);
+        ids.push(before.filter(|s| after == Some(*s)).map(|s| (ppid, s)));
         cur = ppid;
     }
     // Same process still? (pid reuse check)
@@ -111,6 +148,7 @@ pub fn inspect(
         return Err(std::io::Error::other("the caller went away"));
     }
     let class = policy::classify(&caller, &ancestors, skel_exe, helper_exes, orphaned);
+    let (session, mcp) = agent_facts(&caller, (pid, start), &ancestors, &ids);
     let up = ancestors.first().filter(|p| !p.unreadable);
     Ok(Peer {
         uid: cred.uid.as_raw(),
@@ -124,6 +162,8 @@ pub fn inspect(
             .chain(&ancestors)
             .find(|p| policy::is_agent(p))
             .and_then(|p| skel_core::audit::short_command(&p.args)),
+        session,
+        mcp,
         _pidfd: pidfd,
     })
 }
@@ -149,5 +189,57 @@ mod tests {
             p.class
         );
         assert!(stat(p.pid).is_some());
+    }
+
+    #[test]
+    fn sessions_and_mcp_servers() {
+        let proc_ = |exe: &str, args: &[&str], env: bool| Proc {
+            exe: exe.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            agent_env: env,
+            unreadable: false,
+        };
+        let skel = proc_("/usr/bin/skel", &["skel", "run", "--", "srv"], true);
+        let claude = proc_("/usr/bin/claude", &["claude"], false);
+        let bash = proc_("/usr/bin/bash", &["bash", "-c", "skel run -- x"], true);
+        let term = proc_("/usr/bin/bash", &["bash"], false);
+        let me = (50, 5);
+        // claude -> skel: an MCP server, in claude's session.
+        let (s, mcp) = agent_facts(
+            &skel,
+            me,
+            &[claude.clone(), term.clone()],
+            &[Some((10, 1)), Some((2, 0))],
+        );
+        assert_eq!(s, Some((10, 1)));
+        assert!(mcp);
+        // claude -> bash -> skel: a command, same session.
+        let (s, mcp) = agent_facts(
+            &skel,
+            me,
+            &[bash.clone(), claude.clone(), term.clone()],
+            &[Some((20, 3)), Some((10, 1)), Some((2, 0))],
+        );
+        assert_eq!(s, Some((10, 1)));
+        assert!(!mcp);
+        // An agent inside an agent shares the outer one's session.
+        let (s, _) = agent_facts(
+            &skel,
+            me,
+            &[
+                bash,
+                claude.clone(),
+                proc_("/usr/bin/node", &["node", "x"], true),
+                claude,
+            ],
+            &[Some((20, 3)), Some((10, 1)), Some((8, 0)), Some((7, 0))],
+        );
+        assert_eq!(s, Some((7, 0)));
+        // No agent anywhere: no session, not an MCP server.
+        let plain = proc_("/usr/bin/skel", &["skel", "run"], false);
+        assert_eq!(
+            agent_facts(&plain, me, &[term], &[Some((2, 0))]),
+            (None, false)
+        );
     }
 }

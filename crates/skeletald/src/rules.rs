@@ -53,6 +53,7 @@ fn empty() -> AgentsFile {
     AgentsFile {
         format: format::FORMAT,
         default_mode: Mode::Ask,
+        sensitive: vec![],
         repos: vec![],
     }
 }
@@ -267,9 +268,7 @@ pub fn rule_mut<'a>(file: &'a mut AgentsFile, repo: &Repo) -> &'a mut RepoRule {
     file.repos.push(RepoRule {
         remote: repo.id.clone(),
         path: repo.root.to_str().map(str::to_owned),
-        mode: None,
-        allow: vec![],
-        allow_home: vec![],
+        ..RepoRule::default()
     });
     let last = file.repos.len() - 1;
     &mut file.repos[last]
