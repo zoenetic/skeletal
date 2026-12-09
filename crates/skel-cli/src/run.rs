@@ -241,6 +241,20 @@ pub fn agent_mode(mode: &str, default: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn rules_accept() -> Result<()> {
+    let mut c = connect()?;
+    call::<RulesAccept>(&mut c, &Empty {}, &[])?;
+    eprintln!("Accepted. Agents now follow agents.skel.kdl as it is.");
+    Ok(())
+}
+
+pub fn rules_discard() -> Result<()> {
+    let mut c = connect()?;
+    call::<RulesDiscard>(&mut c, &Empty {}, &[])?;
+    eprintln!("agents.skel.kdl is back to the rules in force.");
+    Ok(())
+}
+
 /// `skel import .env`: each variable becomes an `env` item exported under
 /// its own name. Then offers to delete the file, checking git history
 /// first (W9).

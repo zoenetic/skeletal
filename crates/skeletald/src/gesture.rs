@@ -12,7 +12,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use skel_core::format::HomeGrant;
+use skel_core::format::{AgentsFile, HomeGrant, RepoRule};
 use skel_proto::RpcError;
 use skel_proto::error::Code;
 use skel_proto::methods::*;
@@ -25,7 +25,7 @@ use crate::prompt::{NoAnswer, Prompter};
 use crate::vault::rpc;
 
 /// What a request needs before it runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Need {
     Nothing,
     /// Ask; on `remember`, keep the answer until lock (piped gets).
@@ -37,6 +37,9 @@ pub enum Need {
         grants: Option<Vec<HomeGrant>>,
         /// Ask mode: where and which command a "for 1 hour" answer covers.
         hour: Option<(std::path::PathBuf, [u8; 32])>,
+        /// `rules.accept`: exactly the rules whose changes the prompt
+        /// showed, which is what goes in force.
+        rules: Option<Box<AgentsFile>>,
     },
 }
 
@@ -204,6 +207,7 @@ pub fn need(
             remember: None,
             grants: None,
             hour: None,
+            rules: None,
         })
     };
     match req.method.as_str() {
@@ -271,6 +275,7 @@ pub fn need(
                         remember: program.is_some().then_some(piped),
                         grants: None,
                         hour: None,
+                        rules: None,
                     })
                 }
             }
@@ -338,6 +343,7 @@ pub fn need(
                 remember: None,
                 grants: Some(found.into_iter().map(|(g, _)| g).collect()),
                 hour: None,
+                rules: None,
             })
         }
         RulesMode::NAME => {
@@ -368,6 +374,40 @@ pub fn need(
                 )
             })
         }
+        RulesAccept::NAME => {
+            if locked() {
+                return Err(locked_err());
+            }
+            let mut k = kh.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((now, edited)) = k.rules_pending()? else {
+                return Err(rpc(
+                    Code::NotFound,
+                    "agents.skel.kdl has no changes to accept",
+                ));
+            };
+            let names = k.vault_names()?;
+            drop(k);
+            let changes = rules_changes(&now, &edited, &names);
+            if changes.len() > skel_proto::prompt::MAX_NAMES {
+                return Err(rpc(
+                    Code::Invalid,
+                    format!(
+                        "{} changes are more than one prompt can show",
+                        changes.len()
+                    ),
+                )
+                .fix(
+                    "make some with `skel allow` or `skel agents mode`, or `skel agents discard`",
+                ));
+            }
+            Ok(Need::Ask {
+                show: Box::new(accept_show(peer, changes)),
+                remember: None,
+                grants: None,
+                hour: None,
+                rules: Some(Box::new(edited)),
+            })
+        }
         RunPrepare::NAME if peer.class == skel_core::policy::Class::Agent => {
             let p: RunPrepareParams = req.params()?;
             if locked() {
@@ -395,6 +435,112 @@ fn allow_show(peer: &Peer, dir: &Path, found: &[(HomeGrant, String)]) -> Show {
             vec![choice("deny", "Deny"), primary("allow", "Allow")],
         )
     }
+}
+
+/// `rules.accept`'s prompt: each change, one per line.
+fn accept_show(peer: &Peer, changes: Vec<String>) -> Show {
+    let detail = if changes.is_empty() {
+        "Only the layout changed".to_owned()
+    } else {
+        "Changed outside Skeletal".to_owned()
+    };
+    Show {
+        kind: Kind::Approve,
+        detail: Some(detail),
+        ..confirm(
+            peer,
+            "Accept these changes to agent rules?",
+            None,
+            changes,
+            vec![choice("cancel", "Cancel"), primary("accept", "Accept")],
+        )
+    }
+}
+
+/// What going from `now` to `edited` changes, as the prompt says it.
+/// `names`: vault names by id. Rules are matched by remote and folder,
+/// as they are when applied.
+pub(crate) fn rules_changes(
+    now: &AgentsFile,
+    edited: &AgentsFile,
+    names: &std::collections::HashMap<String, String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mode_text = |m: Option<skel_core::format::Mode>| match m {
+        Some(m) => mode_name(m.as_str()),
+        None => "the default",
+    };
+    if now.default_mode != edited.default_mode {
+        out.push(format!(
+            "Default: {} to {}",
+            mode_name(now.default_mode.as_str()),
+            mode_name(edited.default_mode.as_str())
+        ));
+    }
+    let key = |r: &RepoRule| (r.remote.clone(), r.path.clone());
+    let mut keys: Vec<(String, Option<String>)> = Vec::new();
+    for r in now.repos.iter().chain(&edited.repos) {
+        if !keys.contains(&key(r)) {
+            keys.push(key(r));
+        }
+    }
+    let blank = |remote: &str, path: &Option<String>| RepoRule {
+        remote: remote.to_owned(),
+        path: path.clone(),
+        mode: None,
+        allow: vec![],
+        allow_home: vec![],
+    };
+    for (remote, path) in keys {
+        let find = |f: &AgentsFile| {
+            f.repos
+                .iter()
+                .find(|r| r.remote == remote && r.path == path)
+                .cloned()
+                .unwrap_or_else(|| blank(&remote, &path))
+        };
+        let (a, b) = (find(now), find(edited));
+        let label = match &path {
+            Some(p) => format!("{} ({remote})", folder_text(Path::new(p))),
+            None => remote.clone(),
+        };
+        let mut line = |what: String| {
+            let room = skel_proto::prompt::MAX_NAME.saturating_sub(what.len() + 2);
+            out.push(format!("{}: {what}", cut(&label, room.max(16))));
+        };
+        if a.mode != b.mode {
+            line(format!("{} to {}", mode_text(a.mode), mode_text(b.mode)));
+        }
+        let from = |g: &HomeGrant| {
+            names
+                .get(&g.vault_id)
+                .cloned()
+                .unwrap_or_else(|| "a vault that's gone".to_owned())
+        };
+        for g in &b.allow_home {
+            if !a.allow_home.contains(g) {
+                line(format!("+ {} from {}", g.env, from(g)));
+            }
+        }
+        for g in &a.allow_home {
+            if !b.allow_home.contains(g) {
+                line(format!("- {} from {}", g.env, from(g)));
+            }
+        }
+        for p in &b.allow {
+            if !a.allow.contains(p) {
+                line(format!("+ {}", p.as_str()));
+            }
+        }
+        for p in &a.allow {
+            if !b.allow.contains(p) {
+                line(format!("- {}", p.as_str()));
+            }
+        }
+    }
+    out.into_iter()
+        .map(|l| cut(&l, skel_proto::prompt::MAX_NAME))
+        .collect()
 }
 
 /// An agent's `run.prepare` in `dir`: in Ask mode, only the real skel,
@@ -433,6 +579,7 @@ pub(crate) fn run_need(
         remember: None,
         grants: None,
         hour: Some((dir.to_path_buf(), command)),
+        rules: None,
     })
 }
 
@@ -601,8 +748,36 @@ mod tests {
             need(&kh, &peer, &req(Status::NAME, serde_json::json!({})), "").unwrap(),
             Need::Nothing
         );
+        // No edits to accept: nothing to show.
+        let e = need(
+            &kh,
+            &peer,
+            &req(RulesAccept::NAME, serde_json::json!({})),
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), Some(Code::NotFound));
+        // The most changes one prompt takes, each as long as it gets, draw.
+        let long = (0..skel_proto::prompt::MAX_NAMES)
+            .map(|i| {
+                format!(
+                    "/home/x/{}/{i} (github.com/{}): + {}_{i} from personal",
+                    "d".repeat(90),
+                    "o".repeat(60),
+                    "K".repeat(60)
+                )
+            })
+            .map(|l| cut(&l, skel_proto::prompt::MAX_NAME))
+            .collect();
+        let mut show = accept_show(&peer, long);
+        show.version = skel_proto::prompt::VERSION;
+        show.id = "x".into();
+        assert_eq!(show.check(), Ok(()), "rules.accept");
         kh.lock().unwrap().lock();
-        for r in &requests {
+        for r in requests
+            .iter()
+            .chain([&req(RulesAccept::NAME, serde_json::json!({}))])
+        {
             let e = need(&kh, &peer, r, "").unwrap_err();
             assert_eq!(e.kind(), Some(Code::Locked), "{}", r.method);
         }
@@ -613,6 +788,48 @@ mod tests {
 #[cfg(test)]
 mod command_tests {
     use super::*;
+
+    #[test]
+    fn rule_changes_read_plainly() {
+        use skel_core::format::{FORMAT, Mode, Pattern};
+        let rule = |mode, grants: &[&str], allow: &[&str]| RepoRule {
+            remote: "github.com/oz/demo".into(),
+            path: Some("/srv/demo".into()),
+            mode,
+            allow: allow.iter().map(|p| Pattern::parse(p).unwrap()).collect(),
+            allow_home: grants
+                .iter()
+                .map(|g| HomeGrant {
+                    env: g.to_string(),
+                    vault_id: "vlt_1".into(),
+                })
+                .collect(),
+        };
+        let file = |default, repos| AgentsFile {
+            format: FORMAT,
+            default_mode: default,
+            repos,
+        };
+        let names = [("vlt_1".to_owned(), "personal".to_owned())].into();
+        let now = file(Mode::Ask, vec![rule(Some(Mode::Off), &["A", "B"], &[])]);
+        let edited = file(Mode::Auto, vec![rule(None, &["B", "C"], &["dev/*"])]);
+        assert_eq!(
+            rules_changes(&now, &edited, &names),
+            [
+                "Default: Ask to Auto",
+                "/srv/demo (github.com/oz/demo): Off to the default",
+                "/srv/demo (github.com/oz/demo): + C from personal",
+                "/srv/demo (github.com/oz/demo): - A from personal",
+                "/srv/demo (github.com/oz/demo): + dev/*",
+            ]
+        );
+        // A rule for the same remote in another folder is another rule.
+        let mut moved = now.clone();
+        moved.repos[0].path = Some("/tmp/demo".into());
+        let c = rules_changes(&now, &moved, &names);
+        assert_eq!(c.len(), 6, "{c:?}");
+        assert!(rules_changes(&now, &now, &names).is_empty());
+    }
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()

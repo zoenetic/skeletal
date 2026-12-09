@@ -735,21 +735,55 @@ fn run_scope_for_terminal_and_agents() {
         kh.run_prepare(&home.0, C::Agent, &[]).unwrap_err().kind(),
         Some(Code::Refused)
     );
-    // An agent granting itself more by editing home rules gets nothing.
+    // E2: an agent editing home rules changes nothing. Turned off, it
+    // stays off; the grants in force stay as they were.
+    kh.rules_mode(&cwd, "off").unwrap();
     let rules = home.0.join("agents.skel.kdl");
     let text = std::fs::read_to_string(&rules).unwrap();
+    assert!(text.contains("off"));
     std::fs::write(
         &rules,
-        text.replace(
+        text.replace("off", "auto").replace(
             "allow-home",
-            "allow-home \"GH_TOKEN\" vault=\"x\"\n    allow-home",
+            "allow-home \"GH_TOKEN\" vault=\"vlt_aaaaaaaaaaaaaaaaaaaaaaaaaa\"\n    allow-home",
         ),
     )
     .unwrap();
+    let e = kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Refused));
+    assert!(format!("{e:?}").contains("skel agents accept"));
+    // Nothing saves over the edit until it's accepted or discarded.
     assert_eq!(
-        kh.run_prepare(&cwd, C::Agent, &[]).unwrap_err().kind(),
-        Some(Code::Refused)
+        kh.rules_mode(&cwd, "auto").unwrap_err().kind(),
+        Some(Code::Conflict)
     );
+    let (now, edited) = kh.rules_pending().unwrap().unwrap();
+    let changes = crate::gesture::rules_changes(&now, &edited, &kh.vault_names().unwrap());
+    assert!(
+        changes.iter().any(|c| c.ends_with("Off to Auto")),
+        "{changes:?}"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c.ends_with("+ GH_TOKEN from a vault that's gone")),
+        "{changes:?}"
+    );
+    kh.rules_discard().unwrap();
+    assert_eq!(kh.rules_pending().unwrap(), None);
+    // Accepting puts exactly what was shown in force.
+    kh.rules_mode(&cwd, "off").unwrap();
+    std::fs::write(
+        &rules,
+        std::fs::read_to_string(&rules)
+            .unwrap()
+            .replace("off", "auto"),
+    )
+    .unwrap();
+    let (_, edited) = kh.rules_pending().unwrap().unwrap();
+    kh.rules_accept(&edited).unwrap();
+    let r = kh.run_prepare(&cwd, C::Agent, &[]).unwrap();
+    assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
 }
 
 #[test]

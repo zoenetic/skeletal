@@ -428,6 +428,13 @@ pub struct RulesModeParams {
 
 method!(RulesMode, "rules.mode", RulesModeParams, Empty);
 
+// Puts `agents.skel.kdl`, as edited outside Skeletal, in force, after
+// showing the changes in Skeletal's own window (E2).
+method!(RulesAccept, "rules.accept", Empty, Empty);
+
+// Puts `agents.skel.kdl` back to the rules in force.
+method!(RulesDiscard, "rules.discard", Empty, Empty);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnvUseParams {

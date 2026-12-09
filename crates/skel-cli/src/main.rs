@@ -51,6 +51,11 @@ enum AgentsCommand {
         #[arg(long)]
         default: bool,
     },
+    /// Review changes made to agents.skel.kdl outside Skeletal, and put
+    /// them in force.
+    Accept,
+    /// Undo changes made to agents.skel.kdl outside Skeletal.
+    Discard,
 }
 
 #[derive(Subcommand, Debug)]
@@ -239,6 +244,12 @@ fn main() -> ExitCode {
         Command::Agents {
             command: AgentsCommand::Mode { mode, default },
         } => run::agent_mode(&mode, default),
+        Command::Agents {
+            command: AgentsCommand::Accept,
+        } => run::rules_accept(),
+        Command::Agents {
+            command: AgentsCommand::Discard,
+        } => run::rules_discard(),
         Command::Import { file, vault } => run::import(&file, vault),
         Command::Init { vault } => commands::init(&vault, json),
         Command::Unlock => commands::unlock(),
