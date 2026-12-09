@@ -13,6 +13,7 @@ use skel_proto::secret;
 use skel_proto::{Code, Conn, Request, Response, RpcError};
 use zeroize::Zeroizing;
 
+use crate::audit::AuditLog;
 use crate::keyholder::Keyholder;
 use crate::peer::{self, Peer};
 use crate::vault::rpc;
@@ -28,6 +29,10 @@ const IDLE: Duration = Duration::from_secs(600);
 #[derive(Debug, Clone)]
 pub struct Server {
     pub keyholder: Arc<Mutex<Keyholder>>,
+    /// Every call is written here before it's answered (KH-8).
+    pub audit: Arc<AuditLog>,
+    /// Holds back floods of failed calls (see [`Refusals`]).
+    pub refusals: Arc<Refusals>,
     /// Set when logind asked for the keys to go while a request held them
     /// (see [`crate::session::drop_keys`]).
     pub drop_pending: Arc<std::sync::atomic::AtomicBool>,
@@ -166,7 +171,8 @@ impl Server {
                 Err(_) => return,
             };
             conn.clear_fds();
-            let (resp, out) = if !said_hello && req.method != "hello" {
+            let mut note = Note::from_params(&req.params);
+            let (mut resp, mut out) = if !said_hello && req.method != "hello" {
                 (
                     Response::err(req.id, rpc(Code::NoHello, "say hello first")),
                     vec![],
@@ -184,7 +190,11 @@ impl Server {
                 };
                 (Response::err(req.id, e), vec![])
             } else {
-                let r = match self.dispatch(&peer, &req, fds) {
+                // Don't start anything the log can't record (KH-8).
+                let r = match self
+                    .audit_ready(&req.method)
+                    .and_then(|()| self.dispatch(&peer, &req, fds, &mut note))
+                {
                     Ok((resp, out)) => (resp, out),
                     Err(e) => (Response::err(req.id, e), vec![]),
                 };
@@ -204,7 +214,23 @@ impl Server {
                     let _ = s.set_read_timeout(Some(IDLE));
                 }
             }
-            audit(&peer, &req.method, resp.error.as_ref());
+            if let Err(e) = self.record(&peer, &req.method, resp.error.as_ref(), note) {
+                // Too late to undo a change, but never too late to keep a
+                // value back.
+                eprintln!("skeletald: couldn't write the audit log: {e}");
+                // Fail closed: nothing that carries a value leaves unlogged.
+                if !out.is_empty() {
+                    out.clear();
+                    resp = Response::err(
+                        req.id,
+                        rpc(
+                            Code::Internal,
+                            "couldn't write the audit log, so nothing was handed out",
+                        )
+                        .fix("check the disk isn't full, then try again"),
+                    );
+                }
+            }
             if send(&mut conn, &resp, out).is_err() {
                 return;
             }
@@ -216,6 +242,7 @@ impl Server {
         peer: &Peer,
         req: &Request,
         fds: Vec<OwnedFd>,
+        note: &mut Note,
     ) -> Result<(Response, Vec<OwnedFd>), RpcError> {
         let id = req.id;
         let fd_arg = |i: Fd| -> Result<Zeroizing<Vec<u8>>, RpcError> {
@@ -379,9 +406,13 @@ impl Server {
                         return Err(rpc(Code::Invalid, format!("`{n}` isn't a variable name")));
                     }
                 }
-                let (r, values) = kh.run_prepare(&cwd()?, peer.class, &refs)?;
+                let dir = cwd()?;
+                note.target = Some(dir.display().to_string());
+                note.command = skel_core::audit::short_command(&p.argv);
+                let (r, values) = kh.run_prepare(&dir, peer.class, &refs)?;
                 match values {
                     Some(v) => {
+                        note.names = secret_names(&v);
                         let fd =
                             secret::to_fd(&v).map_err(|e| rpc(Code::Internal, e.to_string()))?;
                         Ok((Response::ok(id, &r, 1), vec![fd]))
@@ -391,17 +422,36 @@ impl Server {
             }
             RulesAllow::NAME => {
                 let p: RulesAllowParams = req.params()?;
-                kh.rules_allow(&cwd()?, &p.names, p.vault.as_deref())?;
+                let dir = cwd()?;
+                note.target = Some(dir.display().to_string());
+                if p.names.len() > MAX_NAMES {
+                    return Err(rpc(Code::Invalid, "too many names at once"));
+                }
+                if let Some(bad) = p.names.iter().find(|n| !skel_core::format::is_env_name(n)) {
+                    return Err(rpc(
+                        Code::Invalid,
+                        format!("`{}` isn't a variable name", printable(bad)),
+                    ));
+                }
+                note.names = p.names.clone();
+                kh.rules_allow(&dir, &p.names, p.vault.as_deref())?;
                 ok(id, &Empty {})
             }
             RulesMode::NAME => {
                 let p: RulesModeParams = req.params()?;
+                note.target = Some(cwd()?.display().to_string());
                 kh.rules_mode(&cwd()?, &p.mode)?;
                 ok(id, &Empty {})
             }
             EnvUse::NAME => {
                 let p: EnvUseParams = req.params()?;
+                note.target = Some(cwd()?.display().to_string());
                 ok(id, &kh.env_use(&cwd()?, p.env)?)
+            }
+            AuditList::NAME => {
+                let p: AuditListParams = req.params()?;
+                drop(kh);
+                ok(id, &self.audit_list(&p)?)
             }
             other => Err(rpc(Code::Invalid, format!("unknown method `{other}`"))),
         }
@@ -424,13 +474,298 @@ fn send(conn: &mut Conn, resp: &Response, fds: Vec<OwnedFd>) -> std::io::Result<
     conn.send(&body, &borrowed)
 }
 
-/// One line per call: who, what, allowed or refused. Never values (T7).
-fn audit(peer: &Peer, method: &str, err: Option<&RpcError>) {
-    let outcome = err.map_or("ok", |e| e.data.skel.as_str());
-    eprintln!(
-        "skeletald: {} pid={} exe={} {method} {outcome}",
-        class_of(peer.class).as_str(),
-        peer.pid,
-        peer.exe
-    );
+/// What a call was about, for its audit entry. Never values.
+#[derive(Debug, Default)]
+pub struct Note {
+    target: Option<String>,
+    names: Vec<String>,
+    command: Option<String>,
+}
+
+impl Note {
+    /// The item path or vault named in the params, if any. Params never
+    /// hold values (those travel as fds), so this reads names only.
+    fn from_params(params: &serde_json::Value) -> Note {
+        let pick = |k: &str| params.get(k).and_then(|v| v.as_str()).map(printable);
+        Note {
+            target: pick("path").or_else(|| pick("vault")),
+            ..Note::default()
+        }
+    }
+}
+
+/// Keeps a name readable in the log: control characters become `?` and
+/// it's cut at 256 bytes.
+fn printable(s: &str) -> String {
+    let mut out: String = s
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect();
+    if out.len() > 256 {
+        let mut end = 256;
+        while !out.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.truncate(end);
+    }
+    out
+}
+
+/// The variable names in a `NAME=value\0…` buffer, without copying values.
+fn secret_names(buf: &[u8]) -> Vec<String> {
+    buf.split(|b| *b == 0)
+        .filter_map(|kv| {
+            let eq = kv.iter().position(|b| *b == b'=')?;
+            std::str::from_utf8(&kv[..eq]).ok().map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Most variable names one call may name.
+const MAX_NAMES: usize = 64;
+
+/// Failed calls logged per caller kind per minute. Past that they're
+/// counted, and one entry sums them up when the minute ends, so a loop of
+/// refused calls (from one process or many) can't flood the log and push
+/// older entries out. Terminals get a much larger budget, so a person
+/// mistyping a passphrase is always logged but a looping script isn't.
+const REFUSALS_PER_MINUTE: u32 = 30;
+const TERMINAL_REFUSALS_PER_MINUTE: u32 = 600;
+const REFUSAL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Who a budget belongs to: user and caller kind.
+type Caller = (u32, &'static str);
+
+/// Per-caller failure counts: window start, logged, held back.
+#[derive(Debug, Default)]
+pub struct Refusals(Mutex<std::collections::HashMap<Caller, (std::time::Instant, u32, u32)>>);
+
+impl Refusals {
+    /// Whether to log this failure (false: it's counted instead).
+    fn admit(&self, who: Caller, now: std::time::Instant) -> bool {
+        let budget = if who.1 == CallerClass::Terminal.as_str() {
+            TERMINAL_REFUSALS_PER_MINUTE
+        } else {
+            REFUSALS_PER_MINUTE
+        };
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(who).or_insert((now, 0, 0));
+        if now.duration_since(e.0) >= REFUSAL_WINDOW {
+            // `due` writes the count before this runs.
+            *e = (now, 0, 0);
+        }
+        if e.1 < budget {
+            e.1 += 1;
+            true
+        } else {
+            e.2 += 1;
+            false
+        }
+    }
+
+    /// Callers whose minute has ended with failures held back, and how
+    /// many; their windows close.
+    fn due(&self, now: std::time::Instant) -> Vec<(Caller, u32)> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        m.retain(|who, (start, _, held)| {
+            if now.duration_since(*start) < REFUSAL_WINDOW {
+                return true;
+            }
+            if *held > 0 {
+                out.push((*who, *held));
+            }
+            false
+        });
+        out
+    }
+
+    /// Puts back counts that couldn't be written, to try again later.
+    fn restore(&self, who: Caller, held: u32, now: std::time::Instant) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(who).or_insert((now, 0, 0));
+        e.2 = e.2.saturating_add(held);
+    }
+}
+
+/// Writes one entry for each caller whose minute ended with failures held
+/// back. Called on every logged call, and once a minute from a timer so a
+/// count is written even when nothing else happens.
+pub fn flush_refusals(audit: &AuditLog, refusals: &Refusals) -> std::io::Result<()> {
+    let now = std::time::Instant::now();
+    let mut due = refusals.due(now).into_iter();
+    while let Some(((uid, class), held)) = due.next() {
+        let r = audit.record(skel_core::audit::Entry {
+            time: crate::keyholder::now(),
+            class: class.to_owned(),
+            method: "refusals".into(),
+            target: Some(format!("uid {uid}")),
+            command: Some(format!("{held} more failed calls not logged")),
+            outcome: "SKEL-E320".into(),
+            ..skel_core::audit::Entry::default()
+        });
+        if let Err(e) = r {
+            refusals.restore((uid, class), held, now);
+            for (who, held) in due {
+                refusals.restore(who, held, now);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Calls too routine to log when they succeed.
+fn quiet(method: &str) -> bool {
+    matches!(method, "hello" | "status")
+}
+
+impl Server {
+    /// Writes the call's audit entry, plus one line on stderr for the
+    /// journal. Who, what, allowed or refused; never values (T7, X-5).
+    fn record(
+        &self,
+        peer: &Peer,
+        method: &str,
+        err: Option<&RpcError>,
+        note: Note,
+    ) -> std::io::Result<()> {
+        let outcome = err.map_or("ok", |e| e.data.skel.as_str());
+        let class = class_of(peer.class).as_str();
+        eprintln!(
+            "skeletald: {class} pid={} exe={} {method} {outcome}",
+            peer.pid, peer.exe
+        );
+        if err.is_none() && quiet(method) {
+            return Ok(());
+        }
+        flush_refusals(&self.audit, &self.refusals)?;
+        if err.is_some()
+            && !self
+                .refusals
+                .admit((peer.uid, class), std::time::Instant::now())
+        {
+            return Ok(());
+        }
+        self.audit
+            .record(skel_core::audit::Entry {
+                seq: 0,
+                time: crate::keyholder::now(),
+                class: class.to_owned(),
+                pid: peer.pid,
+                exe: peer.exe.clone(),
+                method: printable(method),
+                target: note.target,
+                names: note.names,
+                command: note.command,
+                outcome: outcome.to_owned(),
+            })
+            .map(|_| ())
+    }
+
+    /// Refuses up front when the audit log can't be written, so a change
+    /// isn't made unlogged. Routine reads skip the check.
+    fn audit_ready(&self, method: &str) -> Result<(), RpcError> {
+        // Reading the log changes nothing, and is how you'd find out why
+        // it can't be written.
+        if quiet(method) || method == "audit.list" {
+            return Ok(());
+        }
+        self.audit.writable().map_err(|e| {
+            rpc(
+                Code::Internal,
+                format!("can't write the audit log ({e}), so nothing was done"),
+            )
+            .fix("check ~/.skeletal/state can be written, then try again")
+        })
+    }
+
+    fn audit_list(&self, p: &AuditListParams) -> Result<AuditListResult, RpcError> {
+        let r = self
+            .audit
+            .read()
+            .map_err(|e| rpc(Code::Internal, format!("couldn't read the audit log: {e}")))?;
+        let mut entries: Vec<AuditEntry> = r
+            .entries
+            .into_iter()
+            .map(|l| l.entry)
+            .filter(|e| p.since.is_none_or(|t| e.time >= t))
+            .filter(|e| match (&p.target, &e.target) {
+                (None, _) => true,
+                (Some(want), Some(t)) => t.starts_with(want.as_str()),
+                (Some(_), None) => false,
+            })
+            .map(|e| AuditEntry {
+                seq: e.seq,
+                time: e.time,
+                class: e.class,
+                pid: e.pid,
+                exe: e.exe,
+                method: e.method,
+                target: e.target,
+                names: e.names,
+                command: e.command,
+                outcome: e.outcome,
+            })
+            .collect();
+        if let Some(n) = p.limit {
+            let n = n as usize;
+            if entries.len() > n {
+                entries.drain(..entries.len() - n);
+            }
+        }
+        Ok(AuditListResult {
+            entries,
+            broken_at: r.broken_at,
+        })
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_budget_is_per_caller_kind_and_sums_up_when_the_minute_ends() {
+        let r = Refusals::default();
+        let t0 = Instant::now();
+        let agent = (1000, "agent");
+        let logged = (0..40).filter(|_| r.admit(agent, t0)).count();
+        assert_eq!(logged, REFUSALS_PER_MINUTE as usize);
+        // Another kind of caller has its own budget.
+        assert!(r.admit((1000, "other"), t0));
+        // Nothing is due until the minute ends.
+        assert!(r.due(t0 + Duration::from_secs(30)).is_empty());
+        let later = t0 + REFUSAL_WINDOW;
+        assert_eq!(r.due(later), vec![(agent, 10)]);
+        // The window starts afresh, and nothing is summed twice.
+        assert!(r.admit(agent, later));
+        assert!(r.due(later).is_empty());
+    }
+
+    #[test]
+    fn terminals_get_a_larger_budget() {
+        let r = Refusals::default();
+        let t0 = Instant::now();
+        let logged = (0..1000)
+            .filter(|_| r.admit((1000, "terminal"), t0))
+            .count();
+        assert_eq!(logged, TERMINAL_REFUSALS_PER_MINUTE as usize);
+    }
+
+    #[test]
+    fn a_count_that_couldnt_be_written_is_kept() {
+        let r = Refusals::default();
+        let t0 = Instant::now();
+        let agent = (1000, "agent");
+        for _ in 0..35 {
+            r.admit(agent, t0);
+        }
+        let later = t0 + REFUSAL_WINDOW;
+        let due = r.due(later);
+        assert_eq!(due, vec![(agent, 5)]);
+        r.restore(agent, 5, later);
+        assert_eq!(r.due(later + REFUSAL_WINDOW), vec![(agent, 5)]);
+    }
 }

@@ -422,6 +422,53 @@ pub struct EnvUseResult {
 
 method!(EnvUse, "env.use", EnvUseParams, EnvUseResult);
 
+// Audit
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditListParams {
+    /// Unix seconds: only entries at or after this time.
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// Only entries about this item path, vault or folder (prefix match).
+    #[serde(default)]
+    pub target: Option<String>,
+    /// At most this many of the newest matching entries.
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One audit entry (KH-8). Names and callers only, never values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub time: i64,
+    pub class: String,
+    pub pid: i32,
+    pub exe: String,
+    pub method: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    /// `ok`, or the refusal's `SKEL-E…` code.
+    pub outcome: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditListResult {
+    /// Oldest first.
+    pub entries: Vec<AuditEntry>,
+    /// Where the hash chain stops holding together, if it does.
+    pub broken_at: Option<u64>,
+}
+
+method!(AuditList, "audit.list", AuditListParams, AuditListResult);
+
 #[cfg(test)]
 mod tests {
     use super::*;

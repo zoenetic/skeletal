@@ -45,9 +45,20 @@ fn keyholder(home: &TempHome) -> Arc<Mutex<Keyholder>> {
 }
 
 fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
+    connect_with(kh, class, Default::default())
+}
+
+/// Like [`connect`], sharing the server-wide refusal budget.
+fn connect_with(
+    kh: &Arc<Mutex<Keyholder>>,
+    class: Class,
+    refusals: Arc<crate::server::Refusals>,
+) -> Client {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
         drop_pending: Default::default(),
+        audit: kh.lock().unwrap().audit_log().unwrap(),
+        refusals,
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -407,7 +418,9 @@ fn hello_comes_first_and_schema_is_strict() {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
         drop_pending: Default::default(),
-        keyholder: kh,
+        audit: kh.lock().unwrap().audit_log().unwrap(),
+        refusals: Default::default(),
+        keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(Class::Terminal),
@@ -845,6 +858,8 @@ fn a_drop_during_a_request_happens_before_the_next_one() {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
         drop_pending: pending.clone(),
+        audit: kh.lock().unwrap().audit_log().unwrap(),
+        refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
         uid: rustix::process::getuid().as_raw(),
@@ -872,4 +887,198 @@ fn a_drop_during_a_request_happens_before_the_next_one() {
     assert!(s.locked, "keys must be gone before the next request runs");
     assert!(!pending.load(Ordering::SeqCst));
     assert!(!kh.lock().unwrap().is_unlocked());
+}
+
+/// Every call is logged with who, what and whether it was allowed, and
+/// no value ever reaches the log file (KH-8, X-5).
+#[test]
+fn calls_are_audited_without_values() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    init(&mut c);
+    put(
+        &mut c,
+        "personal/stripe",
+        None,
+        None,
+        &[("value", "sk_live_SECRET42")],
+    )
+    .unwrap();
+    assert_eq!(get(&mut c, "personal/stripe").unwrap(), "sk_live_SECRET42");
+    assert_eq!(
+        code(get(&mut c, "personal/nothing").unwrap_err()),
+        Code::NotFound
+    );
+
+    // Agents can't read the log, and trying is logged too.
+    let mut agent = connect(&kh, Class::Agent);
+    assert_eq!(
+        code(
+            agent
+                .call::<AuditList>(&AuditListParams::default(), &[])
+                .unwrap_err()
+        ),
+        Code::Refused
+    );
+
+    let (r, _) = c
+        .call::<AuditList>(&AuditListParams::default(), &[])
+        .unwrap();
+    assert_eq!(r.broken_at, None);
+    let seen: Vec<(String, String, Option<String>, String)> = r
+        .entries
+        .iter()
+        .map(|e| {
+            (
+                e.class.clone(),
+                e.method.clone(),
+                e.target.clone(),
+                e.outcome.clone(),
+            )
+        })
+        .collect();
+    let has = |class: &str, method: &str, target: Option<&str>, outcome: &str| {
+        seen.iter()
+            .any(|(c, m, t, o)| c == class && m == method && t.as_deref() == target && o == outcome)
+    };
+    assert!(has("terminal", "init", Some("personal"), "ok"), "{seen:?}");
+    assert!(has("terminal", "item.put", Some("personal/stripe"), "ok"));
+    assert!(has("terminal", "item.get", Some("personal/stripe"), "ok"));
+    assert!(has(
+        "terminal",
+        "item.get",
+        Some("personal/nothing"),
+        "SKEL-E330"
+    ));
+    assert!(has("agent", "audit.list", None, "SKEL-E320"));
+    // Routine successful calls stay out of it.
+    assert!(
+        !seen
+            .iter()
+            .any(|(_, m, _, _)| m == "hello" || m == "status")
+    );
+    // Seqs are in order with no gaps.
+    let seqs: Vec<u64> = r.entries.iter().map(|e| e.seq).collect();
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+
+    // Filters: by target prefix and by count.
+    let p = AuditListParams {
+        target: Some("personal/stripe".into()),
+        limit: Some(1),
+        ..AuditListParams::default()
+    };
+    let (r, _) = c.call::<AuditList>(&p, &[]).unwrap();
+    assert_eq!(r.entries.len(), 1);
+    assert_eq!(r.entries[0].method, "item.get");
+
+    let log = std::fs::read_to_string(home.0.join("state").join("audit.log")).unwrap();
+    assert!(!log.contains("SECRET42"));
+    assert!(!log.contains("correct horse"));
+}
+
+/// When the log can't be written, no value goes out and no change is made.
+#[test]
+fn an_unwritable_log_fails_closed() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut c = connect(&kh, Class::Terminal);
+    init(&mut c);
+    put(&mut c, "personal/stripe", None, None, &[("value", "v1")]).unwrap();
+    let log = kh.lock().unwrap().audit_log().unwrap();
+    log.fail_writes.store(true, Ordering::SeqCst);
+    let e = c
+        .call::<ItemGet>(
+            &PathParams {
+                path: "personal/stripe".into(),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(e), Code::Internal);
+    assert_eq!(
+        code(put(&mut c, "personal/new", None, None, &[("value", "v")]).unwrap_err()),
+        Code::Internal
+    );
+    log.fail_writes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code(get(&mut c, "personal/new").unwrap_err()),
+        Code::NotFound
+    );
+    assert_eq!(get(&mut c, "personal/stripe").unwrap(), "v1");
+}
+
+/// A loop of refused calls is summed up instead of filling the log.
+#[test]
+fn a_flood_of_refusals_is_summed_up() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    let budget = Arc::<crate::server::Refusals>::default();
+    let mut agent = connect_with(&kh, Class::Agent, budget.clone());
+    for _ in 0..200 {
+        let _ = agent.call::<ItemGet>(
+            &PathParams {
+                path: "personal/x".into(),
+            },
+            &[],
+        );
+    }
+    let (r, _) = t
+        .call::<AuditList>(&AuditListParams::default(), &[])
+        .unwrap();
+    let refused = r
+        .entries
+        .iter()
+        .filter(|e| e.class == "agent" && e.method == "item.get")
+        .count();
+    assert!(refused <= 30, "{refused}");
+    // New processes don't get a new budget.
+    let mut again = connect_with(&kh, Class::Agent, budget);
+    for _ in 0..10 {
+        let _ = again.call::<ItemGet>(
+            &PathParams {
+                path: "personal/x".into(),
+            },
+            &[],
+        );
+    }
+    let (r, _) = t
+        .call::<AuditList>(&AuditListParams::default(), &[])
+        .unwrap();
+    let refused = r
+        .entries
+        .iter()
+        .filter(|e| e.class == "agent" && e.method == "item.get")
+        .count();
+    assert!(refused <= 30, "{refused}");
+}
+
+/// A terminal's failures are never held back: wrong passphrases stay
+/// visible however many there are.
+#[test]
+fn a_terminals_failures_are_all_logged() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    for _ in 0..40 {
+        assert!(get(&mut t, "personal/missing").is_err());
+    }
+    let (r, _) = t
+        .call::<AuditList>(
+            &AuditListParams {
+                limit: Some(1000),
+                ..Default::default()
+            },
+            &[],
+        )
+        .unwrap();
+    let failed = r
+        .entries
+        .iter()
+        .filter(|e| e.class == "terminal" && e.method == "item.get" && e.outcome != "ok")
+        .count();
+    assert_eq!(failed, 40);
 }
