@@ -264,6 +264,21 @@ impl Server {
             crate::rules::caller_cwd(peer.pid)
                 .ok_or_else(|| rpc(Code::Internal, "can't see the caller's folder"))
         };
+        // V1: a gesture first, with no lock held while the prompt is up.
+        let mut approved_grants = None;
+        if let crate::gesture::Need::Ask {
+            show,
+            remember,
+            grants,
+        } = crate::gesture::need(&self.keyholder, peer, req)?
+        {
+            let choice = crate::gesture::ask(&*self.prompter, *show)?;
+            approved_grants = grants;
+            if let (Some(piped), "lock") = (remember, choice.as_str()) {
+                let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                kh.remember_piped(piped);
+            }
+        }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::apply_pending(&mut *kh, &self.drop_pending);
         match req.method.as_str() {
@@ -341,7 +356,7 @@ impl Server {
                 ok(id, &kh.list(&p)?)
             }
             ItemGet::NAME => {
-                let p: PathParams = req.params()?;
+                let p: ItemGetParams = req.params()?;
                 let v = kh.get(&p.path)?;
                 let fd = secret::to_fd(&v).map_err(|e| rpc(Code::Internal, e.to_string()))?;
                 Ok((Response::ok(id, &ValueResult { value: 0 }, 1), vec![fd]))
@@ -441,7 +456,11 @@ impl Server {
                     ));
                 }
                 note.names = p.names.clone();
-                kh.rules_allow(&dir, &p.names, p.vault.as_deref())?;
+                match approved_grants {
+                    // What the prompt showed, not a second lookup.
+                    Some(g) => kh.apply_allow(&dir, g)?,
+                    None => kh.rules_allow(&dir, &p.names, p.vault.as_deref())?,
+                }
                 ok(id, &Empty {})
             }
             RulesMode::NAME => {

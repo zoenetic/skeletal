@@ -123,12 +123,14 @@ enum Command {
     /// Delete an item (its values stay in history).
     Rm {
         path: String,
+        /// Accepted for old scripts; Skeletal's own window still asks.
         #[arg(short, long)]
         yes: bool,
     },
     /// Delete an item's old versions everywhere, backups too.
     Purge {
         path: String,
+        /// Accepted for old scripts; Skeletal's own window still asks.
         #[arg(short, long)]
         yes: bool,
     },

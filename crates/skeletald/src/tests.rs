@@ -48,17 +48,58 @@ fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
     connect_with(kh, class, Default::default())
 }
 
+/// Stands in for the prompt window: answers with `answer` (None: the last
+/// choice, which is a yes) and keeps every show, checked as the real
+/// window would check it.
+#[derive(Debug, Default)]
+struct Scripted {
+    answer: Option<&'static str>,
+    shown: Mutex<Vec<skel_proto::prompt::Show>>,
+}
+
+impl crate::prompt::Prompter for Scripted {
+    fn ask(&self, mut show: skel_proto::prompt::Show) -> Result<String, crate::prompt::NoAnswer> {
+        show.version = skel_proto::prompt::VERSION;
+        show.id = "test".into();
+        show.check().map_err(crate::prompt::NoAnswer::Invalid)?;
+        let pick = match self.answer {
+            Some(a) => a.to_owned(),
+            None => show.choices.last().unwrap().id.clone(),
+        };
+        self.shown.lock().unwrap().push(show);
+        Ok(pick)
+    }
+}
+
+/// Like [`connect`], with this prompt window.
+fn connect_prompted(
+    kh: &Arc<Mutex<Keyholder>>,
+    class: Class,
+    prompter: Arc<dyn crate::prompt::Prompter>,
+) -> Client {
+    connect_full(kh, class, Default::default(), prompter)
+}
+
 /// Like [`connect`], sharing the server-wide refusal budget.
 fn connect_with(
     kh: &Arc<Mutex<Keyholder>>,
     class: Class,
     refusals: Arc<crate::server::Refusals>,
 ) -> Client {
+    connect_full(kh, class, refusals, Arc::new(Scripted::default()))
+}
+
+fn connect_full(
+    kh: &Arc<Mutex<Keyholder>>,
+    class: Class,
+    refusals: Arc<crate::server::Refusals>,
+    prompter: Arc<dyn crate::prompt::Prompter>,
+) -> Client {
     let (a, b) = UnixStream::pair().unwrap();
     let server = Server {
         drop_pending: Default::default(),
         audit: kh.lock().unwrap().audit_log().unwrap(),
-        prompter: Arc::new(crate::prompt::NoPrompter("no desktop in tests".into())),
+        prompter,
         refusals,
         keyholder: kh.clone(),
         skel_exe: String::new(),
@@ -112,7 +153,13 @@ fn put(
 }
 
 fn get(c: &mut Client, path: &str) -> Result<String, skel_proto::RpcError> {
-    let (_, fds) = c.call::<ItemGet>(&PathParams { path: path.into() }, &[])?;
+    let (_, fds) = c.call::<ItemGet>(
+        &ItemGetParams {
+            path: path.into(),
+            to: GetTo::Pipe,
+        },
+        &[],
+    )?;
     Ok(String::from_utf8(secret::from_fd(&fds[0]).unwrap().to_vec()).unwrap())
 }
 
@@ -515,11 +562,37 @@ fn run_scope_for_terminal_and_agents() {
     let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
     assert_eq!(r.0.needs, ["OPENAI_API_KEY"]);
     assert_eq!(r.0.repo.as_deref(), Some("github.com/oz/demo"));
+    let piped = |path: &str| crate::gesture::Piped {
+        program: "/usr/bin/bash\0bash".into(),
+        folder: cwd.display().to_string(),
+        path: path.into(),
+    };
+    assert!(!kh.piped_ok(&cwd, &piped("personal/openai"), true).unwrap());
     kh.rules_allow(&cwd, &["OPENAI_API_KEY".into()], None)
         .unwrap();
     let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
     assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
     assert!(!r.0.scrub);
+    // W1: a pipe gets what `skel run` would give here with no prompt...
+    assert!(kh.piped_ok(&cwd, &piped("personal/openai"), true).unwrap());
+    assert!(
+        kh.piped_ok(&cwd, &piped("personal/openai#value"), true)
+            .unwrap()
+    );
+    // ...but not other home items, nor the same item outside the repo,
+    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
+    assert!(
+        !kh.piped_ok(&home.0, &piped("personal/openai"), true)
+            .unwrap()
+    );
+    // until you say "until locked", which lasts until the lock.
+    kh.remember_piped(piped("personal/other"));
+    assert!(kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
+    // A caller whose parent we couldn't read never matches one.
+    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), false).unwrap());
+    kh.lock();
+    kh.unlock_password(b"correct horse").unwrap();
+    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
     // Terminal may add -e refs.
     let r = kh
         .run_prepare(&cwd, C::Terminal, &[("X".into(), "personal/other".into())])
@@ -995,8 +1068,9 @@ fn an_unwritable_log_fails_closed() {
     log.fail_writes.store(true, Ordering::SeqCst);
     let e = c
         .call::<ItemGet>(
-            &PathParams {
+            &ItemGetParams {
                 path: "personal/stripe".into(),
+                to: GetTo::Pipe,
             },
             &[],
         )
@@ -1025,8 +1099,9 @@ fn a_flood_of_refusals_is_summed_up() {
     let mut agent = connect_with(&kh, Class::Agent, budget.clone());
     for _ in 0..200 {
         let _ = agent.call::<ItemGet>(
-            &PathParams {
+            &ItemGetParams {
                 path: "personal/x".into(),
+                to: GetTo::Pipe,
             },
             &[],
         );
@@ -1044,8 +1119,9 @@ fn a_flood_of_refusals_is_summed_up() {
     let mut again = connect_with(&kh, Class::Agent, budget);
     for _ in 0..10 {
         let _ = again.call::<ItemGet>(
-            &PathParams {
+            &ItemGetParams {
                 path: "personal/x".into(),
+                to: GetTo::Pipe,
             },
             &[],
         );
@@ -1133,8 +1209,9 @@ fn the_applet_sees_state_and_can_lock() {
     for refused in [
         applet
             .call::<ItemGet>(
-                &PathParams {
+                &ItemGetParams {
                     path: "personal/x".into(),
+                    to: GetTo::Pipe,
                 },
                 &[],
             )
@@ -1160,4 +1237,132 @@ fn the_applet_sees_state_and_can_lock() {
     std::fs::write(&file, text.replacen("/home/oz/blog", "/home/oz/blag", 1)).unwrap();
     let (s, _) = applet.call::<AppletStateGet>(&Empty {}, &[]).unwrap();
     assert!(s.log_broken);
+}
+
+/// V1: values on screen or clipboard, deletes, purges, backup restores and
+/// agent rules all wait for a yes in skeletald's own window. No window,
+/// or any other answer, is a refusal; `--yes` can't skip it.
+#[test]
+fn gestures_come_from_our_own_window() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let yes = Arc::new(Scripted::default());
+    let mut c = connect_prompted(&kh, Class::Terminal, yes.clone());
+    init(&mut c);
+    put(
+        &mut c,
+        "personal/stripe",
+        None,
+        None,
+        &[("value", "sk_live_SECRET42")],
+    )
+    .unwrap();
+    let to = |to| ItemGetParams {
+        path: "personal/stripe".into(),
+        to,
+    };
+    for t in [GetTo::Screen, GetTo::Clipboard, GetTo::Pipe] {
+        c.call::<ItemGet>(&to(t), &[]).unwrap();
+    }
+    c.call::<ItemDelete>(
+        &PathParams {
+            path: "personal/stripe".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    c.call::<ItemPurge>(
+        &PathParams {
+            path: "personal/stripe".into(),
+        },
+        &[],
+    )
+    .unwrap();
+    let shown = yes.shown.lock().unwrap().clone();
+    let titles: Vec<&str> = shown.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Show this value on screen?",
+            "Copy this value?",
+            "test wants a value",
+            "Delete this item?",
+            "Purge every old version?",
+        ]
+        .map(|t| t.replace("test", shown[2].title.trim_end_matches(" wants a value")))
+    );
+    for s in &shown {
+        assert_eq!(s.names, ["personal/stripe"]);
+        assert!(!s.choices[0].danger, "the safe choice first");
+        // Never a value.
+        assert!(!serde_json::to_string(s).unwrap().contains("SECRET42"));
+    }
+    assert!(shown[3].choices[1].danger && shown[4].choices[1].danger);
+
+    // Saying no, closing it, or no window at all: refused, nothing done.
+    put(&mut c, "personal/keep", None, None, &[("value", "v")]).unwrap();
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Default::default()
+    });
+    let none = Arc::new(crate::prompt::NoPrompter("no desktop".into()));
+    for p in [no as Arc<dyn crate::prompt::Prompter>, none] {
+        let mut c = connect_prompted(&kh, Class::Terminal, p);
+        for e in [
+            c.call::<ItemDelete>(
+                &PathParams {
+                    path: "personal/keep".into(),
+                },
+                &[],
+            )
+            .unwrap_err(),
+            c.call::<ItemGet>(
+                &ItemGetParams {
+                    path: "personal/keep".into(),
+                    to: GetTo::Screen,
+                },
+                &[],
+            )
+            .unwrap_err(),
+        ] {
+            assert_eq!(code(e), Code::Refused);
+        }
+    }
+
+    // A piped get answered "until locked" isn't asked again; a lock ends it.
+    let until = Arc::new(Scripted {
+        answer: Some("lock"),
+        ..Default::default()
+    });
+    let mut p = connect_prompted(&kh, Class::Terminal, until.clone());
+    assert_eq!(get(&mut p, "personal/keep").unwrap(), "v", "not deleted");
+    get(&mut p, "personal/keep").unwrap();
+    assert_eq!(until.shown.lock().unwrap().len(), 1);
+    p.call::<Lock>(&Empty {}, &[]).unwrap();
+    unlock(&mut p, b"correct horse").unwrap();
+    get(&mut p, "personal/keep").unwrap();
+    assert_eq!(until.shown.lock().unwrap().len(), 2);
+
+    // Locked: no prompt, just "locked".
+    p.call::<Lock>(&Empty {}, &[]).unwrap();
+    assert_eq!(
+        code(get(&mut p, "personal/keep").unwrap_err()),
+        Code::Locked
+    );
+    assert_eq!(until.shown.lock().unwrap().len(), 2);
+
+    // Agents are refused before any window opens.
+    unlock(&mut p, b"correct horse").unwrap();
+    let watch = Arc::new(Scripted::default());
+    let mut agent = connect_prompted(&kh, Class::Agent, watch.clone());
+    let e = agent
+        .call::<ItemDelete>(
+            &PathParams {
+                path: "personal/keep".into(),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(e), Code::Refused);
+    assert!(watch.shown.lock().unwrap().is_empty());
 }

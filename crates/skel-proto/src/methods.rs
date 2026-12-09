@@ -218,7 +218,30 @@ pub struct ValueResult {
     pub value: Fd,
 }
 
-method!(ItemGet, "item.get", PathParams, ValueResult);
+/// Where `item.get`'s value is going, as `skel` says. Screen and clipboard
+/// always take a gesture in skeletald's own prompt. A pipe takes none for
+/// what `skel run` could give in the caller's folder; anything else asks
+/// once per calling program (SPEC-004 C-Q1, W1). Saying "pipe" to dodge
+/// the prompt only gets the pipe rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GetTo {
+    #[default]
+    Pipe,
+    Screen,
+    Clipboard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemGetParams {
+    /// `vault/item` or `vault/item#field`.
+    pub path: String,
+    #[serde(default)]
+    pub to: GetTo,
+}
+
+method!(ItemGet, "item.get", ItemGetParams, ValueResult);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
