@@ -8,6 +8,8 @@ members = [
     "crates/skeletald",
     "crates/skel-cli",
 ]
+# The desktop helpers are their own workspace (helpers/Cargo.toml).
+exclude = ["helpers"]
 
 [workspace.package]
 version = "0.0.1"
