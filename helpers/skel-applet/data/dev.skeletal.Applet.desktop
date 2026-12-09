@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Skeletal
+Comment=Lock Skeletal and see which agents used it today
+Type=Application
+Exec=skel-applet
+Terminal=false
+Categories=COSMIC;
+Keywords=Skeletal;Secrets;Lock;
+Icon=changes-prevent-symbolic
+StartupNotify=true
+NoDisplay=true
+X-CosmicApplet=true
+X-CosmicHoverPopup=Auto
+X-OverflowPriority=10

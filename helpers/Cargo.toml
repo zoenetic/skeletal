@@ -3,7 +3,7 @@
 # or audits. They talk to skeletald only through skel-proto.
 [workspace]
 resolver = "3"
-members = ["skel-prompt"]
+members = ["skel-applet", "skel-prompt"]
 
 [workspace.package]
 version = "0.0.1"

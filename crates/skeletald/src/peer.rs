@@ -70,7 +70,11 @@ fn adopts_orphans(ppid: i32) -> bool {
 }
 
 /// Reads the peer of `stream` and decides its class.
-pub fn inspect(stream: &UnixStream, skel_exe: &str) -> std::io::Result<Peer> {
+pub fn inspect(
+    stream: &UnixStream,
+    skel_exe: &str,
+    helper_exes: &[String],
+) -> std::io::Result<Peer> {
     let cred = rustix::net::sockopt::socket_peercred(stream)?;
     let pid = cred.pid.as_raw_nonzero().get();
     // Known gap: a pid reused before this pidfd_open can't be caught here.
@@ -94,7 +98,7 @@ pub fn inspect(stream: &UnixStream, skel_exe: &str) -> std::io::Result<Peer> {
     if stat(pid).map(|s| s.1) != Some(start) {
         return Err(std::io::Error::other("the caller went away"));
     }
-    let class = policy::classify(&caller, &ancestors, skel_exe, orphaned);
+    let class = policy::classify(&caller, &ancestors, skel_exe, helper_exes, orphaned);
     Ok(Peer {
         uid: cred.uid.as_raw(),
         pid,
@@ -115,7 +119,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let p = inspect(&a, &me).unwrap();
+        let p = inspect(&a, &me, &[]).unwrap();
         assert_eq!(p.pid as u32, std::process::id());
         assert_eq!(p.uid, rustix::process::getuid().as_raw());
         // Run under an agent or not, the class is one of these two.

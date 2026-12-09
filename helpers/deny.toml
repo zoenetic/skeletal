@@ -71,6 +71,28 @@ crate = "apply"
 expression = "Unlicense"
 license-files = [{ path = "License.md", hash = 0xb75068f2 }]
 
+# The applet feature reads the panel's settings through cosmic-panel's
+# config crates. Their manifests name no licence; the repository's is
+# GPLv3 (its workspace manifest says GPL-3.0-only, the licence file reads
+# as "or later"). GPLv3 combines with our AGPL-3.0-only (AGPL section 13),
+# and only skel-applet links them. Allowed for these two crates alone.
+[[licenses.clarify]]
+crate = "cosmic-panel-config"
+expression = "GPL-3.0-only"
+license-files = [{ path = "../LICENSE.md", hash = 0x7b3ac2a3 }]
+
+[[licenses.clarify]]
+crate = "xdg-shell-wrapper-config"
+expression = "GPL-3.0-only"
+license-files = [{ path = "../LICENSE.md", hash = 0x7b3ac2a3 }]
+
+[[licenses.exceptions]]
+crate = "cosmic-panel-config"
+allow = ["GPL-3.0-only", "GPL-3.0-or-later"]
+
+[[licenses.exceptions]]
+crate = "xdg-shell-wrapper-config"
+allow = ["GPL-3.0-only", "GPL-3.0-or-later"]
 
 [bans]
 multiple-versions = "allow"
@@ -84,6 +106,7 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # Exact repositories, not whole organisations.
 allow-git = [
     "https://github.com/pop-os/libcosmic",
+    "https://github.com/pop-os/cosmic-panel",
     "https://github.com/pop-os/cosmic-protocols",
     "https://github.com/pop-os/dbus-settings-bindings",
     "https://github.com/pop-os/freedesktop-icons",

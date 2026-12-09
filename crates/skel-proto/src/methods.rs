@@ -489,3 +489,33 @@ mod tests {
         assert_eq!(Hello::NAME, "hello");
     }
 }
+
+/// What the panel applet shows: lock state and what agents did today.
+/// Helpers (the applet) and terminals may ask; never values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppletState {
+    pub initialised: bool,
+    pub locked: bool,
+    /// One row per agent program and folder that ran with values in the
+    /// last 24 hours, most recent first.
+    pub agents: Vec<AgentActivity>,
+    /// Runs handed values in the last 24 hours, all agents.
+    pub runs_today: u32,
+    /// The audit log's chain is broken (`skel log` says where).
+    pub log_broken: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentActivity {
+    /// The agent's program name, e.g. `claude`.
+    pub agent: String,
+    /// The folder it ran in.
+    pub folder: String,
+    pub runs: u32,
+    /// Unix seconds of the latest run.
+    pub last: i64,
+}
+
+method!(AppletStateGet, "applet.state", Empty, AppletState);
