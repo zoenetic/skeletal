@@ -269,6 +269,14 @@ fn end_to_end() {
 
     let o = e.run(&["purge", "-y", "personal/openai"], b"");
     assert!(o.status.success(), "{}", text(&o));
+
+    // Nothing asked for yet, and no agent runs: both say so plainly.
+    let o = e.run(&["want"], b"");
+    assert!(text(&o).contains("No repo has asked"), "{}", text(&o));
+    let o = e.run(&["agents", "--since", "1w"], b"");
+    assert!(text(&o).contains("No agent runs"), "{}", text(&o));
+    let o = e.run(&["want", "revoke", "github.com/nobody/x", "A"], b"");
+    assert!(text(&o).contains("no repo"), "{}", text(&o));
     let _ = daemon.kill();
     let _ = daemon.wait();
 }

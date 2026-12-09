@@ -69,6 +69,7 @@ pub fn run(env: &[String], argv: &[String]) -> Result<u8> {
             &RulesAllowParams {
                 names: r.needs.clone(),
                 vault: None,
+                folder: None,
             },
             &[],
         )
@@ -216,6 +217,7 @@ pub fn allow(names: &[String], vault: Option<String>) -> Result<()> {
         &RulesAllowParams {
             names: names.to_vec(),
             vault,
+            folder: None,
         },
         &[],
     )?;

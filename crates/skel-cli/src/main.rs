@@ -11,6 +11,7 @@ mod files;
 mod log;
 mod run;
 mod service;
+mod want;
 
 /// Exit codes (SPEC-004 section 5).
 pub(crate) mod exit {
@@ -56,6 +57,25 @@ enum AgentsCommand {
     Accept,
     /// Undo changes made to agents.skel.kdl outside Skeletal.
     Discard,
+}
+
+#[derive(Subcommand, Debug)]
+enum WantCommand {
+    /// Approve a repo's `want`s from anywhere. The repo is its folder, or
+    /// its remote as `skel want` lists it.
+    Approve {
+        repo: String,
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(long)]
+        vault: Option<String>,
+    },
+    /// Take back approved `want`s. Works for repos that are gone, too.
+    Revoke {
+        repo: String,
+        #[arg(required = true)]
+        names: Vec<String>,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -187,10 +207,20 @@ enum Command {
         #[command(subcommand)]
         command: VaultsCommand,
     },
-    /// Agents: how they get values.
-    Agents {
+    /// Home values repos ask for (`want`), approved or waiting.
+    Want {
         #[command(subcommand)]
-        command: AgentsCommand,
+        command: Option<WantCommand>,
+    },
+    /// Agents: what they ran and which values they got; how they get them.
+    #[command(args_conflicts_with_subcommands = true)]
+    Agents {
+        /// Since: 30m, 2h, 3d, 1w, or a day like 2026-12-08 (UTC).
+        /// Without it, the last 24 hours.
+        #[arg(long)]
+        since: Option<String>,
+        #[command(subcommand)]
+        command: Option<AgentsCommand>,
     },
     /// Old name for `skel agents mode`.
     #[command(hide = true)]
@@ -257,17 +287,31 @@ fn main() -> ExitCode {
         }
         Command::Allow { names, vault } => run::allow(&names, vault),
         Command::AgentMode { mode } => run::agent_mode(&mode, false),
+        Command::Want { command: None } => want::list(json),
+        Command::Want {
+            command: Some(WantCommand::Approve { repo, names, vault }),
+        } => want::approve(&repo, &names, vault),
+        Command::Want {
+            command: Some(WantCommand::Revoke { repo, names }),
+        } => want::revoke(&repo, &names),
         Command::Agents {
-            command: AgentsCommand::Mode { mode, default },
+            since,
+            command: None,
+        } => want::agents(since.as_deref(), json),
+        Command::Agents {
+            command: Some(AgentsCommand::Mode { mode, default }),
+            ..
         } => run::agent_mode(&mode, default),
         Command::Agents {
-            command: AgentsCommand::Accept,
+            command: Some(AgentsCommand::Accept),
+            ..
         } => run::rules_accept(),
         Command::Vaults {
             command: VaultsCommand::Sensitive { vault, state },
         } => run::vault_sensitive(&vault, state == "on"),
         Command::Agents {
-            command: AgentsCommand::Discard,
+            command: Some(AgentsCommand::Discard),
+            ..
         } => run::rules_discard(),
         Command::Import { file, vault } => run::import(&file, vault),
         Command::Init { vault } => commands::init(&vault, json),

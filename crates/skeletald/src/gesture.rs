@@ -358,7 +358,7 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
-            let dir = cwd()?;
+            let dir = allow_folder(p.folder.as_deref(), cwd)?;
             // Say where each value would come from: the same names from
             // another vault must not read the same.
             let found = kh.lock().unwrap_or_else(|e| e.into_inner()).resolve_allow(
@@ -486,6 +486,32 @@ pub fn need(
         }
         _ => Ok(Need::Nothing),
     }
+}
+
+/// The folder `rules.allow` is for: the caller's, or for `skel want
+/// approve` the root of the repo at a named folder. Plain absolute paths
+/// only (no `..`), and the root is what's shown and saved.
+pub(crate) fn allow_folder(
+    folder: Option<&str>,
+    cwd: impl FnOnce() -> Result<std::path::PathBuf, RpcError>,
+) -> Result<std::path::PathBuf, RpcError> {
+    use std::path::Component;
+    let Some(f) = folder else {
+        return cwd();
+    };
+    let p = Path::new(f);
+    if !p.is_absolute()
+        || p.components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(rpc(
+            Code::Invalid,
+            "the repo's folder must be a plain absolute path",
+        ));
+    }
+    let repo = crate::rules::find_repo(p)?
+        .ok_or_else(|| rpc(Code::NotFound, "no skeletal.kdl in or above that folder"))?;
+    Ok(repo.root)
 }
 
 /// `rules.allow`'s prompt: each name with the item it would come from.

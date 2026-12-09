@@ -12,7 +12,7 @@ use skel_core::recovery::Recovery;
 use skel_core::vault::history::Version;
 use skel_proto::methods::{
     FieldInfo, HistoryEntry, ItemGenerateParams, ItemInfo, ItemListParams, ItemPutParams,
-    PurgeResult, RecipeParams, VaultInfo,
+    PurgeResult, RecipeParams, VaultInfo, WantInfo,
 };
 use skel_proto::{Code, RpcError};
 use skel_store::Backups;
@@ -891,6 +891,133 @@ impl Keyholder {
             None => r.file.default_mode = m,
         }
         u.rules.save(&home, &r.file)
+    }
+
+    /// Every `want` your home rules know of, approved or waiting, plus
+    /// those of the repo at `cwd`. Names only.
+    pub fn want_list(&mut self, cwd: &Path) -> Result<Vec<WantInfo>, RpcError> {
+        let home = self.cfg.home.clone();
+        let here = Self::repo_of(cwd).ok().flatten();
+        let u = self.me()?;
+        let r = u.rules.load(&home)?;
+        let names: std::collections::HashMap<&str, &str> = u
+            .vaults
+            .values()
+            .map(|v| (v.id.as_str(), v.name.as_str()))
+            .collect();
+        let mut out = Vec::new();
+        let mut seen_here = false;
+        for rule in &r.file.repos {
+            // What the clone asks for now: the folder the rule is tied
+            // to, read fresh. A repo that's gone keeps its approvals.
+            let repo = rule
+                .path
+                .as_deref()
+                .and_then(|p| rules::find_repo(Path::new(p)).ok().flatten())
+                .filter(|repo| {
+                    repo.id == rule.remote && repo.root.to_str() == rule.path.as_deref()
+                });
+            if let (Some(h), Some(repo)) = (&here, &repo) {
+                seen_here |= h.root == repo.root && h.id == repo.id;
+            }
+            let wants = repo.as_ref().map(|r| r.config.wants.clone());
+            let vault_of = |n: &str| {
+                rule.allow_home.iter().find(|g| g.env == n).map(|g| {
+                    names
+                        .get(g.vault_id.as_str())
+                        .map_or(g.vault_id.clone(), |v| (*v).to_owned())
+                })
+            };
+            for n in wants.iter().flatten() {
+                out.push(WantInfo {
+                    repo: rule.remote.clone(),
+                    folder: rule.path.clone(),
+                    name: n.clone(),
+                    vault: vault_of(n),
+                    wanted: Some(true),
+                });
+            }
+            for g in &rule.allow_home {
+                if wants.as_ref().is_some_and(|w| w.contains(&g.env)) {
+                    continue;
+                }
+                out.push(WantInfo {
+                    repo: rule.remote.clone(),
+                    folder: rule.path.clone(),
+                    name: g.env.clone(),
+                    vault: vault_of(&g.env),
+                    wanted: wants.as_ref().map(|_| false),
+                });
+            }
+        }
+        if let Some(h) = here.filter(|_| !seen_here) {
+            for n in &h.config.wants {
+                out.push(WantInfo {
+                    repo: h.id.clone(),
+                    folder: h.root.to_str().map(str::to_owned),
+                    name: n.clone(),
+                    vault: None,
+                    wanted: Some(true),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Takes back approved `want`s from the rule for `repo` at `folder`
+    /// (terminal only). The repo need not exist any more.
+    pub fn want_revoke(
+        &mut self,
+        repo: &str,
+        folder: Option<&str>,
+        names: &[String],
+    ) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
+        let rule = r
+            .file
+            .repos
+            .iter_mut()
+            .find(|x| x.remote == repo && x.path.as_deref() == folder)
+            .ok_or_else(|| {
+                rpc(Code::NotFound, format!("no approvals for {repo}"))
+                    .fix("see them with `skel want`")
+            })?;
+        if let Some(n) = names
+            .iter()
+            .find(|n| !rule.allow_home.iter().any(|g| &g.env == *n))
+        {
+            return Err(rpc(
+                Code::NotFound,
+                format!("{n} isn't approved for {repo}"),
+            ));
+        }
+        rule.allow_home.retain(|g| !names.contains(&g.env));
+        u.rules.save(&home, &r.file)
+    }
+
+    /// The repo at each folder and its agent mode, for `skel agents`: the
+    /// rules are read once. None when locked, for a folder that isn't
+    /// absolute, or where no repo is now.
+    pub fn modes_at(
+        &mut self,
+        folders: &[&Path],
+    ) -> Vec<Option<(String, skel_core::format::Mode)>> {
+        let home = self.cfg.home.clone();
+        let rules = self.me().ok().and_then(|u| u.rules.load(&home).ok());
+        folders
+            .iter()
+            .map(|f| {
+                let r = rules.as_ref()?;
+                if !f.is_absolute() {
+                    return None;
+                }
+                let repo = Self::repo_of(f).ok().flatten()?;
+                Some((repo.id.clone(), rules::mode(&r.file, &repo)))
+            })
+            .collect()
     }
 
     /// `agents.skel.kdl` as edited outside Skeletal, with the rules in
