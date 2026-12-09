@@ -67,6 +67,11 @@ fn accepted_path(home: &Home) -> PathBuf {
     home.root().join("state").join("rules.accepted")
 }
 
+/// The last edits `skel agents discard` threw away, for an undo by hand.
+fn discarded_path(home: &Home) -> PathBuf {
+    home.root().join("state").join("rules.discarded")
+}
+
 fn mac_path(home: &Home) -> PathBuf {
     home.root().join("state").join("rules.mac")
 }
@@ -226,15 +231,17 @@ impl Guard {
         Ok(Some((r.file, edited)))
     }
 
-    /// Puts `agents.skel.kdl` back to the rules in force.
+    /// Puts `agents.skel.kdl` back to the rules in force. The edited
+    /// text is kept in `state/rules.discarded` until the next discard.
+    /// With a copy that didn't check out, the rules in force are empty
+    /// rules, and those become the accepted copy again.
     pub fn discard(&mut self, home: &Home) -> Result<(), RpcError> {
         let r = self.load(home)?;
+        if let Some(edited) = home.read(&path(home)).map_err(io)? {
+            home.write(&discarded_path(home), &edited).map_err(io)?;
+        }
         if r.ignored {
-            return Err(rpc(
-                Code::Tampered,
-                "Skeletal's copy of your home rules didn't check out",
-            )
-            .fix("approve again from your terminal"));
+            return self.save(home, &empty());
         }
         home.write(&path(home), format::agents_text(&r.file).as_bytes())
             .map_err(io)
@@ -446,6 +453,31 @@ mod tests {
         assert_eq!(g.pending(&home).unwrap_err().kind(), Some(Code::Invalid));
         g.discard(&home).unwrap();
         assert!(!g.load(&home).unwrap().changed);
+
+        // A copy that doesn't check out: empty rules in force, and the
+        // file is a change you can accept or discard, not a dead end.
+        let good = std::fs::read(accepted_path(&home)).unwrap();
+        std::fs::write(accepted_path(&home), b"skeletal-agents format=1\n").unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(r.ignored && r.changed);
+        assert_eq!(g.pending(&home).unwrap().unwrap().0, empty());
+        let kept = std::fs::read(path(&home)).unwrap();
+        g.discard(&home).unwrap();
+        let r = g.load(&home).unwrap();
+        assert!(!r.ignored && !r.changed);
+        assert_eq!(r.file, empty());
+        assert_eq!(std::fs::read(discarded_path(&home)).unwrap(), kept);
+        // Back to where it was, for the rest.
+        g.save(
+            &home,
+            &format::parse(std::str::from_utf8(&good).unwrap())
+                .map(|p| match p.file {
+                    SkelFile::Agents(a) => a,
+                    _ => unreachable!(),
+                })
+                .unwrap(),
+        )
+        .unwrap();
 
         // Homes from before the copy existed: the MAC'd file is in force.
         std::fs::remove_file(accepted_path(&home)).unwrap();

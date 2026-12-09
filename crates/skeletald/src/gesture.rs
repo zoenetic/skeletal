@@ -388,6 +388,20 @@ pub fn need(
             let names = k.vault_names()?;
             drop(k);
             let changes = rules_changes(&now, &edited, &names);
+            // Nothing is accepted unseen: every change, each in full.
+            if let Some(long) = changes
+                .iter()
+                .find(|c| c.len() > skel_proto::prompt::MAX_NAME)
+            {
+                return Err(rpc(
+                    Code::Invalid,
+                    format!(
+                        "a change is too long to show in full: {}",
+                        cut(long, skel_proto::prompt::MAX_NAME)
+                    ),
+                )
+                .fix("shorten it, or run `skel agents discard`"));
+            }
             if changes.len() > skel_proto::prompt::MAX_NAMES {
                 return Err(rpc(
                     Code::Invalid,
@@ -457,7 +471,8 @@ fn accept_show(peer: &Peer, changes: Vec<String>) -> Show {
     }
 }
 
-/// What going from `now` to `edited` changes, as the prompt says it.
+/// What going from `now` to `edited` changes, as the prompt says it,
+/// never shortened: a line too long to show is refused, not cut.
 /// `names`: vault names by id. Rules are matched by remote and folder,
 /// as they are when applied.
 pub(crate) fn rules_changes(
@@ -504,10 +519,7 @@ pub(crate) fn rules_changes(
             Some(p) => format!("{} ({remote})", folder_text(Path::new(p))),
             None => remote.clone(),
         };
-        let mut line = |what: String| {
-            let room = skel_proto::prompt::MAX_NAME.saturating_sub(what.len() + 2);
-            out.push(format!("{}: {what}", cut(&label, room.max(16))));
-        };
+        let mut line = |what: String| out.push(format!("{label}: {what}"));
         if a.mode != b.mode {
             line(format!("{} to {}", mode_text(a.mode), mode_text(b.mode)));
         }
@@ -538,9 +550,7 @@ pub(crate) fn rules_changes(
             }
         }
     }
-    out.into_iter()
-        .map(|l| cut(&l, skel_proto::prompt::MAX_NAME))
-        .collect()
+    out
 }
 
 /// An agent's `run.prepare` in `dir`: in Ask mode, only the real skel,
@@ -767,7 +777,7 @@ mod tests {
                     "K".repeat(60)
                 )
             })
-            .map(|l| cut(&l, skel_proto::prompt::MAX_NAME))
+            .map(|l| l[..skel_proto::prompt::MAX_NAME].to_owned())
             .collect();
         let mut show = accept_show(&peer, long);
         show.version = skel_proto::prompt::VERSION;
