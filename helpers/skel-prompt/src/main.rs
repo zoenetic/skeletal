@@ -21,6 +21,8 @@ use skel_proto::prompt::{Kind, Show, client};
 /// dialog width.
 const WIDTH: f32 = 570.;
 const HEIGHT: f32 = 260.;
+/// Tallest the window gets; fits a 768-pixel-high screen with the panel.
+const MAX_HEIGHT: f32 = 600.;
 /// Icon size beside the title, as in COSMIC's dialogs.
 const ICON: u16 = 64;
 
@@ -59,12 +61,13 @@ fn main() -> std::process::ExitCode {
 }
 
 /// The window's height for what it shows. Its size is fixed (see `main`),
-/// so this makes room ahead of time, by a rough count of lines.
+/// so this makes room ahead of time, by a rough count of wrapped lines,
+/// up to [`MAX_HEIGHT`]. Past that the text scrolls; the buttons never
+/// leave the window (see `view`).
 fn height(show: &Show) -> f32 {
     // Characters per line in the text column, beside the icon.
     const BODY: usize = 60;
     const MONO: usize = 52;
-    let lines = |s: &str, per: usize| s.len().div_ceil(per).max(1) as f32;
     let mut h = HEIGHT;
     if let Some(d) = &show.detail {
         h += 22. * (lines(d, BODY) - 1.);
@@ -75,7 +78,15 @@ fn height(show: &Show) -> f32 {
     if !show.names.is_empty() {
         h += 20. * lines(&show.names.join("  "), MONO);
     }
-    h
+    h.min(MAX_HEIGHT)
+}
+
+/// Lines `s` takes when wrapped at `per` characters, counting each of its
+/// own lines (a command may hold newlines).
+fn lines(s: &str, per: usize) -> f32 {
+    s.split('\n')
+        .map(|l| l.chars().count().div_ceil(per).max(1))
+        .sum::<usize>() as f32
 }
 
 /// What `main` read, handed to the window once.
@@ -241,9 +252,11 @@ impl cosmic::Application for Prompt {
         }
 
         widget::container(
-            widget::column::with_capacity(3)
-                .push(content)
-                .push(widget::space::vertical().height(Length::Fill).width(space_l))
+            // The text scrolls when it doesn't fit, so the end of a long
+            // command can always be read, and the buttons always show.
+            widget::column::with_capacity(2)
+                .spacing(space_l)
+                .push(widget::scrollable(content).height(Length::Fill))
                 .push(buttons),
         )
         .padding(space_m)
@@ -331,5 +344,27 @@ mod tests {
         assert_eq!(l[1].style, Style::Suggested);
         // A risky first choice never gets focus, even if one slips past.
         assert!(!looks(&[choice("purge", false, true)])[0].focus);
+    }
+
+    #[test]
+    fn height_counts_lines_and_stops_at_the_screen() {
+        assert_eq!(lines("abc", 52), 1.);
+        assert_eq!(lines("a\nb\nc", 52), 3.);
+        assert_eq!(lines(&"é".repeat(60), 52), 2.);
+        let show = |cmd: String| Show {
+            version: skel_proto::prompt::VERSION,
+            id: "p1".into(),
+            kind: Kind::Approve,
+            title: "claude wants to run this".into(),
+            detail: None,
+            command: Some(cmd),
+            names: vec![],
+            from: "claude".into(),
+            choices: vec![choice("deny", false, false)],
+        };
+        let short = height(&show("deploy".into()));
+        let tall = height(&show("x\n".repeat(8)));
+        assert!(tall > short);
+        assert_eq!(height(&show("x\n".repeat(200))), MAX_HEIGHT);
     }
 }
