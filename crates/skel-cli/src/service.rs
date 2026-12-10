@@ -157,15 +157,26 @@ pub fn connect() -> Result<Client> {
                 }
                 // It refused to start (from an agent's session, say), or
                 // another copy already holds the socket and this one quit.
-                if let Ok(Some(_)) = daemon.try_wait()
+                // It quit: refused to start here, or failed. (Or another
+                // copy holds the socket now, which the next try finds.)
+                if let Ok(Some(st)) = daemon.try_wait()
                     && connect_checked(&path).is_err()
                 {
-                    return Err(Fail::new(
-                        "SKEL-E410",
-                        exit::SERVICE,
-                        "skeletald isn't running and wouldn't start from here",
-                    )
-                    .fix("start it from your own terminal with `skeletald &`, or `systemctl --user start skeletald`"));
+                    return Err(if st.code() == Some(skel_proto::EXIT_UNDER_AGENT) {
+                        Fail::new(
+                            "SKEL-E410",
+                            exit::SERVICE,
+                            "skeletald isn't running and won't start from an agent's session",
+                        )
+                        .fix("start it from your own terminal with `skeletald &`, or `systemctl --user start skeletald`")
+                    } else {
+                        Fail::new(
+                            "SKEL-E410",
+                            exit::SERVICE,
+                            format!("skeletald exited at start ({st})"),
+                        )
+                        .fix("run `skeletald` in a terminal to see why")
+                    });
                 }
                 if Instant::now() > deadline {
                     return Err(

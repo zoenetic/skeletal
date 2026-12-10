@@ -150,13 +150,14 @@ fn end_to_end() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
-    if let Ok(Some(_)) = daemon.try_wait() {
+    if let Ok(Some(st)) = daemon.try_wait() {
+        assert_eq!(st.code(), Some(skel_proto::EXIT_UNDER_AGENT));
         // Under an agent: skeletald won't start, and neither will the one
         // skel tries to start for you.
         let o = e.run(&["status"], b"");
         assert_eq!(o.status.code(), Some(10), "{}", text(&o));
         assert!(
-            text(&o).contains("wouldn't start from here"),
+            text(&o).contains("won't start from an agent's session"),
             "{}",
             text(&o)
         );
