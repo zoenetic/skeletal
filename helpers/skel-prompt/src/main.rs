@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Alignment, Length, Size};
+use cosmic::iced::{Alignment, Length, Limits, Size};
 use cosmic::widget::{self, button, text};
 use cosmic::{ApplicationExt, Element, executor};
 use skel_proto::Conn;
@@ -40,8 +40,13 @@ fn main() -> std::process::ExitCode {
     } else {
         HEIGHT
     };
+    // A fixed size (smallest = largest) is how COSMIC's tiling knows a
+    // window is a dialog and floats it (cosmic-comp `is_dialog`), as other
+    // tiling compositors do too.
+    let size = Size::new(WIDTH, height);
     let settings = Settings::default()
-        .size(Size::new(WIDTH, height))
+        .size(size)
+        .size_limits(Limits::new(size, size))
         .resizable(None)
         .exit_on_close(true);
     let flags = Flags(Arc::new(Mutex::new(Some(Pending { conn, show, hash }))));
