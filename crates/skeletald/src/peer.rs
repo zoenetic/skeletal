@@ -474,7 +474,7 @@ mod tests {
                 .unwrap();
             let pid = sh.id() as i32;
             let mut p = read_proc(pid);
-            for _ in 0..200 {
+            for _ in 0..500 {
                 if p.args.get(1).map(String::as_str) == Some(arg) {
                     break;
                 }
@@ -493,14 +493,16 @@ mod tests {
         let mut c = std::process::Command::new(&mine).arg("30").spawn().unwrap();
         let pid = c.id() as i32;
         let mut p = read_proc(pid);
-        for _ in 0..100 {
+        // Wait (generously: the suite runs in parallel) for the exec.
+        for _ in 0..500 {
             if p.exe == mine.to_str().unwrap() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
             p = read_proc(pid);
         }
-        let got = program_of(pid, &p.exe, &p.args).unwrap();
+        let got = program_of(pid, &p.exe, &p.args)
+            .unwrap_or_else(|| panic!("not named: {:?} {:?} {}", p.exe, p.args, p.unreadable));
         assert_eq!(got.path, mine.to_str().unwrap());
         let bytes = std::fs::read(&mine).unwrap();
         assert_eq!(got.hash, blake3::hash(&bytes).to_hex().to_string());
