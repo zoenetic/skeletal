@@ -489,7 +489,15 @@ mod tests {
         }
         // A program of your own is named by its running image.
         let mine = dir.join("mytool");
-        std::fs::copy("/bin/sleep", &mine).unwrap();
+        // `sleep` from PATH: the Nix build has no /bin/sleep.
+        let sleep = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("sleep"))
+                    .find(|f| f.is_file())
+            })
+            .expect("sleep on PATH");
+        std::fs::copy(&sleep, &mine).unwrap();
         let mut c = std::process::Command::new(&mine).arg("30").spawn().unwrap();
         let pid = c.id() as i32;
         let mut p = read_proc(pid);
