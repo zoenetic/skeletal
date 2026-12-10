@@ -58,8 +58,8 @@ fn main() {
     // Checked first, while /proc/self is still ours to read as usual.
     if skeletald::peer::started_by_agent() {
         eprintln!(
-            "skeletald: started from an agent's session; start it from your own terminal, \
-             or with `systemctl --user start skeletald`"
+            "skeletald: started from an agent's session, or under a process it can't \
+             check; start it from your own terminal, or with `systemctl --user start skeletald`"
         );
         std::process::exit(skel_proto::EXIT_UNDER_AGENT);
     }

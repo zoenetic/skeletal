@@ -188,7 +188,7 @@ pub fn connect() -> Result<Client> {
                         Fail::new(
                             "SKEL-E410",
                             exit::SERVICE,
-                            "skeletald isn't running and won't start from an agent's session",
+                            "skeletald isn't running and won't start from an agent's session (or under a process it can't check)",
                         )
                         .fix("start it from your own terminal with `skeletald &`, or `systemctl --user start skeletald`")
                     } else {

@@ -133,7 +133,9 @@ pub fn started_by_agent() -> bool {
             // could be hiding an agent above it: assume it is. Another
             // user's (sshd, login, a setuid program) is where the session
             // began: nothing above it is the agent's.
-            return uid_of(cur) == Some(my_uid);
+            // One we can't place at all (gone, or /proc mounted with
+            // hidepid) is assumed to be ours too.
+            return !matches!(uid_of(cur), Some(u) if u != my_uid);
         }
         if policy::is_agent(&p) {
             return true;
