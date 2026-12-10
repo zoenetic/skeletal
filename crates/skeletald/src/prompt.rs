@@ -141,7 +141,9 @@ impl Reap {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         loop {
             match self.0.try_wait() {
-                Ok(Some(st)) if st.success() => return None,
+                // Ended by a signal (logout, a compositor crash) after it
+                // may well have opened: just no answer.
+                Ok(Some(st)) if st.success() || st.code().is_none() => return None,
                 Ok(Some(st)) => return Some(format!("skel-prompt {st}")),
                 Ok(None) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
@@ -209,6 +211,7 @@ impl Prompter for ProcessPrompter {
         let mut child = Reap(self.spawn(theirs)?);
         let _ = ours.set_read_timeout(Some(self.timeout));
         let _ = ours.set_write_timeout(Some(Duration::from_secs(5)));
+        let asked = std::time::Instant::now();
         let _deadline = Deadline::start(&ours, self.timeout);
         let mut conn = Conn::new(ours);
         // No answer: a window that never opened is "unavailable", so the
@@ -222,7 +225,12 @@ impl Prompter for ProcessPrompter {
         }
         let body = match conn.recv() {
             Ok(Some(b)) => b,
-            _ => return Err(gone(&mut child)),
+            // It closed its end before the deadline: find out whether it
+            // ever started.
+            Ok(None) if asked.elapsed() < self.timeout => return Err(gone(&mut child)),
+            // Timed out (the deadline shuts the socket) with the window
+            // still up: a no, at once.
+            _ => return Err(NoAnswer::Dismissed),
         };
         if conn.take_fds(1).is_ok() {
             return Err(NoAnswer::Mismatch("an answer never carries fds"));
@@ -289,6 +297,7 @@ mod tests {
         match mode.as_str() {
             "close" => {}
             "crash" => panic!("test: can't reach the display"),
+            "signal" => std::process::abort(),
             "silent" => std::thread::sleep(Duration::from_secs(30)),
             "badhash" => client::answer(&mut conn, &s, &"0".repeat(64), "purge").unwrap(),
             "withfd" => {
@@ -365,6 +374,8 @@ mod tests {
             prompter("crash").ask(show()),
             Err(NoAnswer::Unavailable(why)) if why.starts_with("skel-prompt exit")
         ));
+        // Ended by a signal: it may have been showing, so just no answer.
+        assert_eq!(prompter("signal").ask(show()), Err(NoAnswer::Dismissed));
         assert!(matches!(
             prompter("badhash").ask(show()),
             Err(NoAnswer::Mismatch(_))
@@ -381,7 +392,8 @@ mod tests {
         slow.timeout = Duration::from_millis(500);
         let started = std::time::Instant::now();
         assert_eq!(slow.ask(show()), Err(NoAnswer::Dismissed));
-        assert!(started.elapsed() < Duration::from_secs(10));
+        // No wait for a window that's still open.
+        assert!(started.elapsed() < Duration::from_millis(1500));
         assert!(
             matches!(prompter("withfd").ask(show()), Err(NoAnswer::Mismatch(_))),
             "an answer never carries fds"
