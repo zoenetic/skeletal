@@ -129,13 +129,16 @@ pub fn started_by_agent() -> bool {
     for _ in 0..MAX_DEPTH {
         let p = read_proc(cur);
         if p.unreadable {
-            // One of ours we can't read made itself non-dumpable, and
-            // could be hiding an agent above it: assume it is. Another
-            // user's (sshd, login, a setuid program) is where the session
-            // began: nothing above it is the agent's.
-            // One we can't place at all (gone, or /proc mounted with
-            // hidepid) is assumed to be ours too.
-            return !matches!(uid_of(cur), Some(u) if u != my_uid);
+            // Another user's process (sshd, login, a setuid program) is
+            // where the session began: nothing above it is the agent's.
+            if matches!(uid_of(cur), Some(u) if u != my_uid) {
+                return false;
+            }
+            // One of ours we can't read made itself non-dumpable (or runs
+            // with file capabilities), so its environment and any agent
+            // marker in it are hidden.
+            let ppid = stat(cur).map(|(pp, _)| pp);
+            return hidden_is_agent(&p, ppid);
         }
         if policy::is_agent(&p) {
             return true;
@@ -146,6 +149,21 @@ pub fn started_by_agent() -> bool {
         }
     }
     false
+}
+
+/// For an unreadable process of ours: whether to treat it as an agent.
+/// Only the user's service manager (`systemd --user`, whose parent is
+/// init, and which some systems make non-dumpable) passes: at the top of
+/// your processes, with `--user` on its command line and no agent's name.
+/// Anything else hidden part-way up may be an agent that hid itself, so
+/// it counts as one: start skeletald from that service manager instead.
+/// Known gap: an agent that daemonises to init, goes non-dumpable and
+/// passes `--user` in its own argv passes too (a label, not a wall: D21).
+fn hidden_is_agent(p: &Proc, ppid: Option<i32>) -> bool {
+    p.args.is_empty()
+        || policy::is_agent_program(p)
+        || ppid != Some(1)
+        || !p.args.iter().any(|a| a == "--user")
 }
 
 /// The real uid of `pid`, from `/proc/<pid>/status`, which anyone may
@@ -430,16 +448,16 @@ mod tests {
     fn a_process_under_an_agent_knows_it() {
         const MODE: &str = "SKEL_TEST_STARTED_BY";
         if let Ok(want) = std::env::var(MODE) {
-            if want == "hide" {
-                // A non-dumpable parent of ours, with no marker of its own:
-                // the child must still assume an agent may be above it.
+            if let Some(expect) = want.strip_prefix("hide:") {
+                // A non-dumpable parent of ours, with no marker in its
+                // environment.
                 rustix::process::set_dumpable_behavior(
                     rustix::process::DumpableBehavior::NotDumpable,
                 )
                 .unwrap();
                 let st = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
-                    .env(MODE, "true")
+                    .env(MODE, expect)
                     .status()
                     .unwrap();
                 assert!(st.success());
@@ -462,13 +480,57 @@ mod tests {
         if rustix::process::getuid().is_root() {
             return;
         }
-        let st = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
-            .env(MODE, "hide")
-            .env_remove("CLAUDECODE")
-            .status()
-            .unwrap();
-        assert!(st.success());
+        let hidden = |program: &std::path::Path, expect: bool| {
+            let st = std::process::Command::new(program)
+                .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
+                .env(MODE, format!("hide:{expect}"))
+                .env_remove("CLAUDECODE")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        // A hidden parent part-way up, even with a plain name, may be an
+        // agent that hid itself.
+        hidden(&std::env::current_exe().unwrap(), true);
+        // A hidden parent named like an agent is one.
+        // Next to the test binary (the target folder, not a shared /tmp),
+        // removed however the test ends.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let exe = std::env::current_exe().unwrap();
+        let d = Gone(
+            exe.parent()
+                .unwrap()
+                .join(format!("skel-agent-test-{}", std::process::id())),
+        );
+        std::fs::create_dir(&d.0).unwrap();
+        let claude = d.0.join("claude");
+        std::os::unix::fs::symlink(&exe, &claude).unwrap();
+        hidden(&claude, true);
+    }
+
+    #[test]
+    fn only_the_user_manager_may_be_hidden() {
+        let p = |args: &[&str]| Proc {
+            exe: String::new(),
+            args: args.iter().map(|a| (*a).into()).collect(),
+            agent_env: false,
+            unreadable: true,
+        };
+        let manager = p(&["/run/current-system/systemd/lib/systemd/systemd", "--user"]);
+        assert!(!hidden_is_agent(&manager, Some(1)));
+        // The same, part-way up: it could be anyone.
+        assert!(hidden_is_agent(&manager, Some(4242)));
+        assert!(hidden_is_agent(&manager, None));
+        // Named like an agent, or with no command line to judge.
+        assert!(hidden_is_agent(&p(&["claude"]), Some(1)));
+        assert!(hidden_is_agent(&p(&[]), Some(1)));
+        // A daemonised process at the top that isn't a user manager.
+        assert!(hidden_is_agent(&p(&["/home/me/bin/tool"]), Some(1)));
     }
 
     #[test]
