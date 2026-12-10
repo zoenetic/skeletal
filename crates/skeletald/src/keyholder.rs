@@ -1194,6 +1194,14 @@ impl Keyholder {
         Ok(false)
     }
 
+    /// Refuses, before any prompt, a change to home rules while
+    /// `agents.skel.kdl` has edits waiting to be accepted.
+    pub fn rules_writable(&mut self) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        unchanged(&u.rules.load(&home)?)
+    }
+
     /// Whether home rules can take a new answer now: not while
     /// `agents.skel.kdl` has edits waiting for `skel agents accept`.
     pub fn rules_settled(&mut self) -> Result<bool, RpcError> {

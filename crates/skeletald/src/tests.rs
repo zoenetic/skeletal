@@ -1644,6 +1644,31 @@ fn edited_rules_wait_for_your_ok() {
     std::fs::write(&rules, text.replace("off", "auto")).unwrap();
     let pending = || kh.lock().unwrap().rules_pending().unwrap();
 
+    // Other rule changes are refused before any window opens.
+    let watch = Arc::new(Scripted::default());
+    let mut c = connect_prompted(&kh, Class::Terminal, watch.clone());
+    for e in [
+        c.call::<RulesMode>(
+            &RulesModeParams {
+                mode: "ask".into(),
+                default: true,
+            },
+            &[],
+        )
+        .unwrap_err(),
+        c.call::<VaultSensitive>(
+            &VaultSensitiveParams {
+                vault: "personal".into(),
+                on: true,
+            },
+            &[],
+        )
+        .unwrap_err(),
+    ] {
+        assert_eq!(code(e), Code::Conflict);
+    }
+    assert!(watch.shown.lock().unwrap().is_empty());
+
     let no = Arc::new(Scripted {
         answer: Some("cancel"),
         ..Default::default()

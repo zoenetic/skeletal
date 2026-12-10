@@ -400,6 +400,10 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
             let dir = allow_folder(p.folder.as_deref(), cwd)?;
             // Say where each value would come from: the same names from
             // another vault must not read the same.
@@ -421,6 +425,10 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
             let (title, detail) = if p.default {
                 (
                     format!("Set agents to {} by default?", mode_name(&p.mode)),
@@ -449,6 +457,10 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
             let show = if p.on {
                 confirm(
                     peer,
