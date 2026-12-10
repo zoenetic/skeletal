@@ -788,7 +788,7 @@ pub fn ask(prompter: &dyn Prompter, show: Show) -> Result<String, RpcError> {
             Code::Refused,
             format!("this needs your OK in Skeletal's own window, which couldn't open ({why})"),
         )
-        .fix("run it again from your desktop session")),
+        .fix("run it again from your desktop session; `skeletald` started in a terminal shows the window's errors")),
         Err(NoAnswer::Invalid(why)) => Err(rpc(
             Code::Invalid,
             format!("can't show that in a prompt: {why}"),
