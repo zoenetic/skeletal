@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Length, Limits, Size};
+use cosmic::iced::{Event, Length, Limits, Size, Subscription, event, window};
 use cosmic::widget::{self, button, text};
 use cosmic::{ApplicationExt, Element, cosmic_theme, executor};
 use skel_proto::Conn;
@@ -103,6 +103,8 @@ struct Flags(Arc<Mutex<Option<Pending>>>);
 enum Message {
     Choose(usize),
     Close,
+    /// The window got keyboard focus.
+    Focused,
 }
 
 struct Prompt {
@@ -154,6 +156,14 @@ impl cosmic::Application for Prompt {
         let mut tasks = vec![button::focus(first)];
         if let Some(id) = app.core.main_window_id() {
             tasks.push(app.set_window_title(title.into(), id));
+            // Ask for keyboard focus, so the prompt can be answered without
+            // the mouse. On COSMIC this is an xdg-activation request, which
+            // cosmic-comp grants to unsandboxed programs; elsewhere it may
+            // only mark the window as wanting attention.
+            tasks.push(window::request_user_attention(
+                id,
+                Some(window::UserAttention::Critical),
+            ));
         }
         (app, Task::batch(tasks))
     }
@@ -175,7 +185,16 @@ impl cosmic::Application for Prompt {
                 std::process::exit(0);
             }
             Message::Close => std::process::exit(0),
+            // Each time the window gets focus, it lands on the safe choice,
+            // so Enter after switching back never picks a risky one.
+            Message::Focused => button::focus(self.first.clone()),
         }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        event::listen_with(|e, _, _| {
+            matches!(e, Event::Window(window::Event::Focused)).then_some(Message::Focused)
+        })
     }
 
     fn on_escape(&mut self) -> Task<Message> {
