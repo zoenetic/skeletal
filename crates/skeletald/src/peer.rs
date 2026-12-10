@@ -488,13 +488,24 @@ mod tests {
         // agent that hid itself.
         hidden(&std::env::current_exe().unwrap(), true);
         // A hidden parent named like an agent is one.
-        let d = std::env::temp_dir().join(format!("skel-agent-test-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
-        let claude = d.join("claude");
-        let _ = std::fs::remove_file(&claude);
-        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &claude).unwrap();
+        // Next to the test binary (the target folder, not a shared /tmp),
+        // removed however the test ends.
+        struct Gone(std::path::PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let exe = std::env::current_exe().unwrap();
+        let d = Gone(
+            exe.parent()
+                .unwrap()
+                .join(format!("skel-agent-test-{}", std::process::id())),
+        );
+        std::fs::create_dir(&d.0).unwrap();
+        let claude = d.0.join("claude");
+        std::os::unix::fs::symlink(&exe, &claude).unwrap();
         hidden(&claude, true);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
