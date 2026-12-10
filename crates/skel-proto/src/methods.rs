@@ -578,6 +578,9 @@ pub struct AuditEntry {
     pub command: Option<String>,
     /// `ok`, or the refusal's `SKEL-E…` code.
     pub outcome: String,
+    /// For an agent's call, the agent it ran under.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

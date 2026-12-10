@@ -55,6 +55,7 @@ fn empty() -> AgentsFile {
         default_mode: Mode::Ask,
         sensitive: vec![],
         repos: vec![],
+        programs: vec![],
     }
 }
 

@@ -24,10 +24,15 @@ pub fn is_item_name(s: &str) -> bool {
             .all(|b| b.is_ascii_graphic() && b != b'/' && b != b'#')
 }
 
-/// Field names: `[a-z][a-z0-9-]*`, 1 to 64 bytes.
+/// Words KDL v2 won't take as a bare name (they're `#inf`, `#true`…
+/// written without the `#`). A field is written bare, so it can't be one.
+const KDL_KEYWORDS: &[&str] = &["inf", "nan", "true", "false", "null"];
+
+/// Field names: `[a-z][a-z0-9-]*`, 1 to 64 bytes, not a KDL keyword.
 pub fn is_field_name(s: &str) -> bool {
     let mut bytes = s.bytes();
-    matches!(bytes.next(), Some(b) if b.is_ascii_lowercase())
+    !KDL_KEYWORDS.contains(&s)
+        && matches!(bytes.next(), Some(b) if b.is_ascii_lowercase())
         && s.len() <= MAX_FIELD_NAME
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
@@ -285,6 +290,10 @@ mod tests {
         assert!(is_field_name("api-key2"));
         assert!(!is_field_name("2fa"));
         assert!(!is_field_name("Key"));
+        for k in ["inf", "nan", "true", "false", "null"] {
+            assert!(!is_field_name(k), "{k}");
+        }
+        assert!(is_field_name("info"));
         assert!(is_env_name("OPENAI_API_KEY"));
         assert!(!is_env_name("1X"));
         assert!(!is_env_name("A-B"));

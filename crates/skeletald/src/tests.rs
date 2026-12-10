@@ -567,32 +567,110 @@ fn run_scope_for_terminal_and_agents() {
         folder: cwd.display().to_string(),
         path: path.into(),
     };
-    assert!(!kh.piped_ok(&cwd, &piped("personal/openai"), true).unwrap());
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/openai"), true, None)
+            .unwrap()
+    );
     kh.rules_allow(&cwd, &["OPENAI_API_KEY".into()], None)
         .unwrap();
     let r = kh.run_prepare(&cwd, C::Terminal, &[]).unwrap();
     assert_eq!(values(&r), "OPENAI_API_KEY=sk-live-123456\0");
     assert!(!r.0.scrub);
     // W1: a pipe gets what `skel run` would give here with no prompt...
-    assert!(kh.piped_ok(&cwd, &piped("personal/openai"), true).unwrap());
     assert!(
-        kh.piped_ok(&cwd, &piped("personal/openai#value"), true)
+        kh.piped_ok(&cwd, &piped("personal/openai"), true, None)
+            .unwrap()
+    );
+    assert!(
+        kh.piped_ok(&cwd, &piped("personal/openai#value"), true, None)
             .unwrap()
     );
     // ...but not other home items, nor the same item outside the repo,
-    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
     assert!(
-        !kh.piped_ok(&home.0, &piped("personal/openai"), true)
+        !kh.piped_ok(&cwd, &piped("personal/other"), true, None)
+            .unwrap()
+    );
+    assert!(
+        !kh.piped_ok(&home.0, &piped("personal/openai"), true, None)
             .unwrap()
     );
     // until you say "until locked", which lasts until the lock.
     kh.remember_piped(piped("personal/other"));
-    assert!(kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
+    assert!(
+        kh.piped_ok(&cwd, &piped("personal/other"), true, None)
+            .unwrap()
+    );
     // A caller whose parent we couldn't read never matches one.
-    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), false).unwrap());
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/other"), false, None)
+            .unwrap()
+    );
     kh.lock();
     kh.unlock_password(b"correct horse").unwrap();
-    assert!(!kh.piped_ok(&cwd, &piped("personal/other"), true).unwrap());
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/other"), true, None)
+            .unwrap()
+    );
+    // "Always" for a program named by its file lasts past the lock, for
+    // that file only, from any folder.
+    let deploy = |hash: &str| crate::peer::Program {
+        path: "/srv/bin/deploy.sh".into(),
+        hash: hash.repeat(32),
+    };
+    let (v1, v2) = (deploy("ab"), deploy("cd"));
+    kh.remember_program(&v1, "personal/other").unwrap();
+    kh.lock();
+    kh.unlock_password(b"correct horse").unwrap();
+    for (dir, path) in [(&cwd, "personal/other"), (&home.0, "personal/other#value")] {
+        assert!(
+            kh.piped_ok(dir, &piped(path), true, Some(&v1)).unwrap(),
+            "{path}"
+        );
+    }
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/keep"), true, Some(&v1))
+            .unwrap()
+    );
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/other"), true, Some(&v2))
+            .unwrap()
+    );
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/other"), true, None)
+            .unwrap()
+    );
+    // A changed file asks again; its OK replaces the old version's.
+    kh.remember_program(&v2, "personal/other").unwrap();
+    assert!(
+        kh.piped_ok(&cwd, &piped("personal/other"), true, Some(&v2))
+            .unwrap()
+    );
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/other"), true, Some(&v1))
+            .unwrap()
+    );
+    let text = std::fs::read_to_string(kh.home().root().join("agents.skel.kdl")).unwrap();
+    let skel_core::format::SkelFile::Agents(file) = skel_core::format::parse(&text).unwrap().file
+    else {
+        unreachable!()
+    };
+    let progs = file.programs;
+    assert_eq!(progs.len(), 1);
+    assert_eq!(progs[0].hash, v2.hash);
+    // While home rules have edits waiting, nothing new is kept.
+    let rules = kh.home().root().join("agents.skel.kdl");
+    let before = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(&rules, format!("{before}\n// edited\n")).unwrap();
+    let e = kh.remember_program(&v1, "personal/keep").unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Conflict));
+    std::fs::write(&rules, &before).unwrap();
+    // A sensitive vault always asks, even for a program you OK'd.
+    kh.set_sensitive("personal", true).unwrap();
+    assert!(
+        !kh.piped_ok(&cwd, &piped("personal/other"), true, Some(&v2))
+            .unwrap()
+    );
+    kh.set_sensitive("personal", false).unwrap();
     // Terminal may add -e refs.
     let r = kh
         .run_prepare(&cwd, C::Terminal, &[("X".into(), "personal/other".into())])
@@ -1505,19 +1583,27 @@ fn gestures_come_from_our_own_window() {
         }
     }
 
-    // A piped get answered "until locked" isn't asked again; a lock ends it.
-    let until = Arc::new(Scripted {
-        answer: Some("lock"),
-        ..Default::default()
-    });
+    // A piped get answered "until locked" isn't asked again; a lock ends
+    // it. Which is offered depends on the program running these tests:
+    // one named by its file (see `peer::program`) gets "Always", which
+    // outlives the lock; any other gets "Until locked".
+    let until = Arc::new(Scripted::default());
     let mut p = connect_prompted(&kh, Class::Terminal, until.clone());
     assert_eq!(get(&mut p, "personal/keep").unwrap(), "v", "not deleted");
     get(&mut p, "personal/keep").unwrap();
     assert_eq!(until.shown.lock().unwrap().len(), 1);
+    let offered = until.shown.lock().unwrap()[0]
+        .choices
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    assert!(["lock", "always"].contains(&offered.as_str()), "{offered}");
     p.call::<Lock>(&Empty {}, &[]).unwrap();
     unlock(&mut p, b"correct horse").unwrap();
     get(&mut p, "personal/keep").unwrap();
-    assert_eq!(until.shown.lock().unwrap().len(), 2);
+    let asked = if offered == "always" { 1 } else { 2 };
+    assert_eq!(until.shown.lock().unwrap().len(), asked);
 
     // Locked: no prompt, just "locked".
     p.call::<Lock>(&Empty {}, &[]).unwrap();
@@ -1525,7 +1611,7 @@ fn gestures_come_from_our_own_window() {
         code(get(&mut p, "personal/keep").unwrap_err()),
         Code::Locked
     );
-    assert_eq!(until.shown.lock().unwrap().len(), 2);
+    assert_eq!(until.shown.lock().unwrap().len(), asked);
 
     // Agents are refused before any window opens.
     unlock(&mut p, b"correct horse").unwrap();
@@ -1557,6 +1643,31 @@ fn edited_rules_wait_for_your_ok() {
     let text = std::fs::read_to_string(&rules).unwrap();
     std::fs::write(&rules, text.replace("off", "auto")).unwrap();
     let pending = || kh.lock().unwrap().rules_pending().unwrap();
+
+    // Other rule changes are refused before any window opens.
+    let watch = Arc::new(Scripted::default());
+    let mut c = connect_prompted(&kh, Class::Terminal, watch.clone());
+    for e in [
+        c.call::<RulesMode>(
+            &RulesModeParams {
+                mode: "ask".into(),
+                default: true,
+            },
+            &[],
+        )
+        .unwrap_err(),
+        c.call::<VaultSensitive>(
+            &VaultSensitiveParams {
+                vault: "personal".into(),
+                on: true,
+            },
+            &[],
+        )
+        .unwrap_err(),
+    ] {
+        assert_eq!(code(e), Code::Conflict);
+    }
+    assert!(watch.shown.lock().unwrap().is_empty());
 
     let no = Arc::new(Scripted {
         answer: Some("cancel"),
@@ -1712,9 +1823,9 @@ fn sensitive_vaults_and_mcp_servers_ask_once() {
         folder: repo.display().to_string(),
         path: "personal/openai".into(),
     };
-    assert!(!kh.piped_ok(&repo, &piped, true).unwrap());
+    assert!(!kh.piped_ok(&repo, &piped, true, None).unwrap());
     kh.remember_piped(piped.clone());
-    assert!(!kh.piped_ok(&repo, &piped, true).unwrap());
+    assert!(!kh.piped_ok(&repo, &piped, true, None).unwrap());
 
     // MCP servers: a new command asks once, and is kept in home rules.
     let server: Vec<String> = vec!["npx".into(), "-y".into(), "@x/server".into()];

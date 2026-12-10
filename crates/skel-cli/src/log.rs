@@ -71,6 +71,9 @@ fn outcome(o: &str) -> &str {
 /// What the entry was about, in one short column.
 fn detail(e: &AuditEntry) -> String {
     let mut parts = Vec::new();
+    if let Some(a) = &e.agent {
+        parts.push(format!("[{a}]"));
+    }
     if let Some(c) = &e.command {
         parts.push(c.clone());
     }

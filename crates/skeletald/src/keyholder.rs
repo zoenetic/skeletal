@@ -1145,6 +1145,7 @@ impl Keyholder {
         cwd: &Path,
         piped: &crate::gesture::Piped,
         known_program: bool,
+        program: Option<&crate::peer::Program>,
     ) -> Result<bool, RpcError> {
         let (vname, _, _) = split_path(&piped.path)?;
         // Sensitive vaults always ask (W1).
@@ -1156,11 +1157,25 @@ impl Keyholder {
         if known_program && u.piped.contains(piped) {
             return Ok(true);
         }
+        let (vname, item, field) = split_path(&piped.path)?;
+        let r = u.rules.load(&home)?;
+        // "Always" for this program, kept in home rules.
+        if let Some(p) = program
+            && let Some(v) = u.vaults.values().find(|v| v.name == vname)
+            && r.file.programs.iter().any(|rule| {
+                rule.path == p.path
+                    && rule.hash == p.hash
+                    && rule
+                        .gets
+                        .iter()
+                        .any(|g| g.item == item && g.vault_id == v.id)
+            })
+        {
+            return Ok(true);
+        }
         let Some(repo) = Self::repo_of(cwd)? else {
             return Ok(false);
         };
-        let r = u.rules.load(&home)?;
-        let (vname, item, field) = split_path(&piped.path)?;
         for g in rules::grants(&r.file, &repo) {
             let Some(v) = u.vaults.get_mut(&g.vault_id) else {
                 continue;
@@ -1177,6 +1192,63 @@ impl Keyholder {
             }
         }
         Ok(false)
+    }
+
+    /// Refuses, before any prompt, a change to home rules while
+    /// `agents.skel.kdl` has edits waiting to be accepted.
+    pub fn rules_writable(&mut self) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        unchanged(&u.rules.load(&home)?)
+    }
+
+    /// Whether home rules can take a new answer now: not while
+    /// `agents.skel.kdl` has edits waiting for `skel agents accept`.
+    pub fn rules_settled(&mut self) -> Result<bool, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        Ok(!u.rules.load(&home)?.changed)
+    }
+
+    /// Keeps a piped get's "Always" in home rules: `program` may read
+    /// `path`'s item from now on. Rules for the same path with another
+    /// hash (an older version of the file) go.
+    pub fn remember_program(
+        &mut self,
+        program: &crate::peer::Program,
+        path: &str,
+    ) -> Result<(), RpcError> {
+        let (vname, item, _) = split_path(path)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let vault_id = u
+            .vaults
+            .values()
+            .find(|v| v.name == vname)
+            .map(|v| v.id.clone())
+            .ok_or_else(|| rpc(Code::NotFound, format!("no vault named {vname}")))?;
+        let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
+        r.file
+            .programs
+            .retain(|p| p.path != program.path || p.hash == program.hash);
+        let i = match r.file.programs.iter().position(|p| p.path == program.path) {
+            Some(i) => i,
+            None => {
+                r.file.programs.push(skel_core::format::ProgramRule {
+                    path: program.path.clone(),
+                    hash: program.hash.clone(),
+                    gets: vec![],
+                });
+                r.file.programs.len() - 1
+            }
+        };
+        let get = skel_core::format::ProgramGet { item, vault_id };
+        let rule = &mut r.file.programs[i];
+        if !rule.gets.contains(&get) {
+            rule.gets.push(get);
+        }
+        u.rules.save(&home, &r.file)
     }
 
     /// Keeps a piped get's "until locked" answer.
