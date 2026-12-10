@@ -184,8 +184,25 @@ pub struct Program {
 
 /// Interpreters: they're named by the script they run.
 const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "python", "perl", "ruby", "node", "lua",
-    "php",
+    "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "python", "pypy", "perl", "ruby", "node",
+    "nodejs", "lua", "php",
+];
+
+/// Where installed programs live. Anything there may be a general tool
+/// (`awk`, `find`, `busybox`, `gdb`…), and no list of those is complete,
+/// so a program from here is never named by itself: only your own
+/// programs are.
+const SYSTEM_DIRS: &[&str] = &[
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib",
+    "/opt/",
+    "/nix/",
+    "/snap/",
+    "/var/lib/flatpak/",
+    "/gnu/store/",
+    "/app/",
 ];
 
 /// Shells, whose options are flags (`-e`, `-eu`, `+x`) and `-c` means code.
@@ -229,6 +246,9 @@ fn runs<'a>(exe: &str, argv: &'a [String]) -> Runs<'a> {
         return Runs::Nothing;
     }
     if !INTERPRETERS.contains(&name) {
+        if SYSTEM_DIRS.iter().any(|d| exe.starts_with(d)) {
+            return Runs::Nothing;
+        }
         return Runs::Itself;
     }
     let shell = SHELLS.contains(&name);
@@ -381,6 +401,25 @@ mod tests {
         assert_eq!(r("/usr/bin/make", &["make", "deploy"]), "Nothing");
         assert_eq!(r("/usr/bin/npx", &["npx", "thing"]), "Nothing");
         assert_eq!(r("/home/oz/bin/deployer", &["deployer", "-v"]), "Itself");
+        // Installed programs may run anything given to them: nothing.
+        for exe in [
+            "/usr/bin/awk",
+            "/usr/bin/find",
+            "/bin/busybox",
+            "/nix/store/x-gawk/bin/gawk",
+            "/opt/pwsh/pwsh",
+        ] {
+            assert_eq!(r(exe, &["x", "-f", "a"]), "Nothing", "{exe}");
+        }
+        // Versioned interpreters are still interpreters.
+        assert_eq!(
+            r("/usr/bin/pypy3.10", &["pypy3", "a.py"]),
+            "Script(\"a.py\")"
+        );
+        assert_eq!(
+            r("/usr/bin/nodejs", &["nodejs", "a.js"]),
+            "Script(\"a.js\")"
+        );
     }
 
     #[test]
