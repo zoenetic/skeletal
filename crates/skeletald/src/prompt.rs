@@ -389,7 +389,7 @@ mod tests {
             Err(NoAnswer::Mismatch(_))
         ));
         let mut slow = prompter("silent");
-        slow.timeout = Duration::from_millis(500);
+        slow.timeout = Duration::from_millis(200);
         let started = std::time::Instant::now();
         assert_eq!(slow.ask(show()), Err(NoAnswer::Dismissed));
         // No wait for a window that's still open.
