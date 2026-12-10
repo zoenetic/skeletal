@@ -955,12 +955,19 @@ mod tests {
         assert!(show.choices.iter().all(|c| c.id != "lock"));
         // A parent running a script file: "Always", for that file.
         let script = dir.join("deploy.sh");
-        std::fs::write(&script, "skel get personal/x\n").unwrap();
+        std::fs::write(&script, "sleep 30; true\n").unwrap();
+        let (sh, kid) = crate::peer::script_parent(&dir, "deploy.sh");
         let mut named = crate::peer::inspect(&a, "", &[]).unwrap();
-        named.parent = Some("bash deploy.sh".into());
-        named.parent_exe = Some("/usr/bin/bash".into());
-        named.parent_argv = Some(vec!["bash".into(), script.display().to_string()]);
-        named.parent_pid = Some(rustix::process::getppid().unwrap().as_raw_nonzero().get());
+        named.pid = kid;
+        named.parent = Some("sh deploy.sh".into());
+        named.parent_pid = Some(sh.id() as i32);
+        named.parent_exe = Some(
+            std::fs::read_link(format!("/proc/{}/exe", sh.id()))
+                .unwrap()
+                .display()
+                .to_string(),
+        );
+        named.parent_argv = Some(vec!["sh".into(), "deploy.sh".into()]);
         let Need::Ask { show, remember, .. } = need(&kh, &named, &pipe, "").unwrap() else {
             panic!("asks");
         };
@@ -986,6 +993,9 @@ mod tests {
             "{remember:?}"
         );
         std::fs::remove_file(&rules).unwrap();
+        let mut sh = sh;
+        let _ = sh.kill();
+        let _ = sh.wait();
         let found: Vec<_> = (0..skel_proto::prompt::MAX_NAMES)
             .map(|i| {
                 let g = HomeGrant {

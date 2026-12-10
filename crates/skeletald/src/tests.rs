@@ -657,6 +657,13 @@ fn run_scope_for_terminal_and_agents() {
     let progs = file.programs;
     assert_eq!(progs.len(), 1);
     assert_eq!(progs[0].hash, v2.hash);
+    // While home rules have edits waiting, nothing new is kept.
+    let rules = kh.home().root().join("agents.skel.kdl");
+    let before = std::fs::read_to_string(&rules).unwrap();
+    std::fs::write(&rules, format!("{before}\n// edited\n")).unwrap();
+    let e = kh.remember_program(&v1, "personal/keep").unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Conflict));
+    std::fs::write(&rules, &before).unwrap();
     // A sensitive vault always asks, even for a program you OK'd.
     kh.set_sensitive("personal", true).unwrap();
     assert!(

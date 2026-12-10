@@ -60,7 +60,10 @@ fn read_proc(pid: i32) -> Proc {
         .map(|p| p.to_string_lossy().into_owned())
         .ok();
     let args = std::fs::read(format!("/proc/{pid}/cmdline")).ok().map(|b| {
-        b.split(|c| *c == 0)
+        // Each argument ends in a NUL; the last one isn't a separator.
+        b.strip_suffix(&[0])
+            .unwrap_or(&b)
+            .split(|c| *c == 0)
             .take(policy::MAX_ARGS)
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect::<Vec<_>>()
@@ -313,37 +316,67 @@ impl Peer {
     /// when the answer matters. A label, not a proof (H4): a script can be
     /// swapped right after it's hashed.
     pub fn program(&self) -> Option<Program> {
-        let (pid, exe, argv) = (
-            self.parent_pid?,
-            self.parent_exe.as_ref()?,
-            self.parent_argv.as_ref()?,
-        );
+        let pid = self.parent_pid?;
         // Still the caller's parent? If it died, its pid could be anyone's.
         if stat(self.pid)?.0 != pid {
             return None;
         }
-        let (path, file) = match runs(exe, argv) {
-            Runs::Nothing => return None,
-            // The running image, even if the file was replaced since.
-            Runs::Itself => (
-                exe.clone(),
-                std::fs::File::open(format!("/proc/{pid}/exe")).ok()?,
-            ),
-            Runs::Script(s) => {
-                let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
-                let real = std::fs::canonicalize(cwd.join(s)).ok()?;
-                let file = std::fs::File::open(&real).ok()?;
-                (real.to_str()?.to_owned(), file)
-            }
-        };
-        if !path.starts_with('/') || path.chars().any(char::is_control) {
-            return None;
-        }
-        Some(Program {
-            path,
-            hash: hash_file(file)?,
-        })
+        program_of(pid, self.parent_exe.as_ref()?, self.parent_argv.as_ref()?)
     }
+}
+
+/// `pid` named by its file, if it still runs `exe` with `argv` as read
+/// when it connected: one that `exec`ed something else since gets no name,
+/// so the label and the hashed file can't differ.
+fn program_of(pid: i32, exe: &str, argv: &[String]) -> Option<Program> {
+    let (path, file) = match runs(exe, argv) {
+        Runs::Nothing => return None,
+        // The running image, even if the file was replaced since.
+        Runs::Itself => (
+            exe.to_owned(),
+            std::fs::File::open(format!("/proc/{pid}/exe")).ok()?,
+        ),
+        Runs::Script(s) => {
+            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+            let real = std::fs::canonicalize(cwd.join(s)).ok()?;
+            let file = std::fs::File::open(&real).ok()?;
+            (real.to_str()?.to_owned(), file)
+        }
+    };
+    let now = read_proc(pid);
+    if now.unreadable || now.exe != exe || now.args != argv {
+        return None;
+    }
+    if !path.starts_with('/') || path.chars().any(char::is_control) {
+        return None;
+    }
+    Some(Program {
+        path,
+        hash: hash_file(file)?,
+    })
+}
+
+/// Test helper: `sh <script>` started in `dir`, whose child (`sleep`) is
+/// the caller. Returns the shell and the sleep's pid.
+#[cfg(test)]
+pub(crate) fn script_parent(dir: &std::path::Path, script: &str) -> (std::process::Child, i32) {
+    let mut sh = std::process::Command::new("sh")
+        .arg(script)
+        .current_dir(dir)
+        .spawn()
+        .unwrap();
+    let id = sh.id();
+    for _ in 0..200 {
+        if let Ok(c) = std::fs::read_to_string(format!("/proc/{id}/task/{id}/children"))
+            && let Some(kid) = c.split_whitespace().next()
+        {
+            return (sh, kid.parse().unwrap());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = sh.kill();
+    let _ = sh.wait();
+    panic!("the script's child never started");
 }
 
 #[cfg(test)]
@@ -423,6 +456,65 @@ mod tests {
     }
 
     #[test]
+    fn a_running_program_is_named_by_its_file() {
+        let dir = std::env::temp_dir().join(format!("skel-named-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let script = dir.join("sub/deploy.sh");
+        std::fs::write(&script, "sleep 30; true\n").unwrap();
+        std::os::unix::fs::symlink(&script, dir.join("link.sh")).unwrap();
+        let real = script.canonicalize().unwrap();
+        let want = blake3::hash(b"sleep 30; true\n").to_hex().to_string();
+        // A relative script, and one through a symlink, are named by the
+        // real file, resolved against the parent's folder.
+        for arg in ["sub/deploy.sh", "link.sh"] {
+            let mut sh = std::process::Command::new("sh")
+                .arg(arg)
+                .current_dir(&dir)
+                .spawn()
+                .unwrap();
+            let pid = sh.id() as i32;
+            let mut p = read_proc(pid);
+            for _ in 0..200 {
+                if p.args.get(1).map(String::as_str) == Some(arg) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                p = read_proc(pid);
+            }
+            let got = program_of(pid, &p.exe, &p.args).unwrap();
+            assert_eq!(got.path, real.to_str().unwrap());
+            assert_eq!(got.hash, want);
+            let _ = sh.kill();
+            let _ = sh.wait();
+        }
+        // A program of your own is named by its running image.
+        let mine = dir.join("mytool");
+        std::fs::copy("/bin/sleep", &mine).unwrap();
+        let mut c = std::process::Command::new(&mine).arg("30").spawn().unwrap();
+        let pid = c.id() as i32;
+        let mut p = read_proc(pid);
+        for _ in 0..100 {
+            if p.exe == mine.to_str().unwrap() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            p = read_proc(pid);
+        }
+        let got = program_of(pid, &p.exe, &p.args).unwrap();
+        assert_eq!(got.path, mine.to_str().unwrap());
+        let bytes = std::fs::read(&mine).unwrap();
+        assert_eq!(got.hash, blake3::hash(&bytes).to_hex().to_string());
+        // What it ran when it connected must be what it runs now.
+        let other = vec!["mytool".to_owned(), "99".to_owned()];
+        assert_eq!(program_of(pid, &p.exe, &other), None);
+        let _ = c.kill();
+        let _ = c.wait();
+        // Gone: nothing.
+        assert_eq!(program_of(pid, &p.exe, &p.args), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn hashes_regular_files_only() {
         let dir = std::env::temp_dir().join(format!("skel-prog-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -432,6 +524,11 @@ mod tests {
         assert!(skel_core::format::is_hash_hex(&h));
         assert_eq!(h, blake3::hash(b"echo hi\n").to_hex().to_string());
         assert_eq!(hash_file(std::fs::File::open(&dir).unwrap()), None);
+        // Too big to hash (sparse, so cheap): no name.
+        let big = dir.join("big");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_PROGRAM + 1).unwrap();
+        assert_eq!(hash_file(std::fs::File::open(&big).unwrap()), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 

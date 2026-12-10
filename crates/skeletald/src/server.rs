@@ -299,8 +299,18 @@ impl Server {
                     kh.remember_piped(piped);
                 }
                 (Some(crate::gesture::Remember::Always(program, path)), "always") => {
-                    let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
-                    kh.remember_program(&program, &path)?;
+                    // The file may have changed while the prompt was up:
+                    // keep the rule only for what's there now. Either
+                    // way you said yes to this get, so a rule that can't
+                    // be kept only means the next one asks again.
+                    if peer.program().as_ref() == Some(&program) {
+                        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Err(e) = kh.remember_program(&program, &path) {
+                            eprintln!("skeletald: \"Always\" not kept: {}", e.message);
+                        }
+                    } else {
+                        eprintln!("skeletald: \"Always\" not kept: the program changed");
+                    }
                 }
                 _ => {}
             }
