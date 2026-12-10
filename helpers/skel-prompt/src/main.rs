@@ -11,15 +11,20 @@
 use std::sync::{Arc, Mutex};
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Alignment, Length, Size};
+use cosmic::iced::{Event, Length, Limits, Size, Subscription, event, window};
 use cosmic::widget::{self, button, text};
-use cosmic::{ApplicationExt, Element, executor};
+use cosmic::{ApplicationExt, Element, cosmic_theme, executor};
 use skel_proto::Conn;
 use skel_proto::prompt::{Kind, Show, client};
 
-/// Window size: fixed, like the mockups (canvas row "Milestone 2").
-const WIDTH: f32 = 460.;
-const HEIGHT: f32 = 300.;
+/// Window size: fixed, so tiling floats it. The width is libcosmic's
+/// dialog width.
+const WIDTH: f32 = 570.;
+const HEIGHT: f32 = 260.;
+/// Tallest the window gets; fits a 768-pixel-high screen with the panel.
+const MAX_HEIGHT: f32 = 600.;
+/// Icon size beside the title, as in COSMIC's dialogs.
+const ICON: u16 = 64;
 
 fn main() -> std::process::ExitCode {
     // Read what to show before any window exists: a program started by
@@ -35,13 +40,14 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let height = if show.command.is_some() {
-        HEIGHT + 40.
-    } else {
-        HEIGHT
-    };
+    let height = height(&show);
+    // A fixed size (smallest = largest) is how COSMIC's tiling knows a
+    // window is a dialog and floats it (cosmic-comp `is_dialog`), as other
+    // tiling compositors do too.
+    let size = Size::new(WIDTH, height);
     let settings = Settings::default()
-        .size(Size::new(WIDTH, height))
+        .size(size)
+        .size_limits(Limits::new(size, size))
         .resizable(None)
         .exit_on_close(true);
     let flags = Flags(Arc::new(Mutex::new(Some(Pending { conn, show, hash }))));
@@ -52,6 +58,35 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::from(1)
         }
     }
+}
+
+/// The window's height for what it shows. Its size is fixed (see `main`),
+/// so this makes room ahead of time, by a rough count of wrapped lines,
+/// up to [`MAX_HEIGHT`]. Past that the text scrolls; the buttons never
+/// leave the window (see `view`).
+fn height(show: &Show) -> f32 {
+    // Characters per line in the text column, beside the icon.
+    const BODY: usize = 60;
+    const MONO: usize = 52;
+    let mut h = HEIGHT;
+    if let Some(d) = &show.detail {
+        h += 22. * (lines(d, BODY) - 1.);
+    }
+    if let Some(c) = &show.command {
+        h += 40. + 20. * (lines(c, MONO) - 1.);
+    }
+    if !show.names.is_empty() {
+        h += 20. * lines(&show.names.join("  "), MONO);
+    }
+    h.min(MAX_HEIGHT)
+}
+
+/// Lines `s` takes when wrapped at `per` characters, counting each of its
+/// own lines (a command may hold newlines).
+fn lines(s: &str, per: usize) -> f32 {
+    s.split('\n')
+        .map(|l| l.chars().count().div_ceil(per).max(1))
+        .sum::<usize>() as f32
 }
 
 /// What `main` read, handed to the window once.
@@ -68,6 +103,8 @@ struct Flags(Arc<Mutex<Option<Pending>>>);
 enum Message {
     Choose(usize),
     Close,
+    /// The window got keyboard focus.
+    Focused,
 }
 
 struct Prompt {
@@ -113,9 +150,20 @@ impl cosmic::Application for Prompt {
             Kind::Confirm => "Skeletal",
             Kind::Approve => "Skeletal: approve",
         };
+        // A dialog has no title bar: the window is all dialog, as in
+        // COSMIC's own. The title still names it in the window switcher.
+        app.core.window.show_headerbar = false;
         let mut tasks = vec![button::focus(first)];
         if let Some(id) = app.core.main_window_id() {
             tasks.push(app.set_window_title(title.into(), id));
+            // Ask for keyboard focus, so the prompt can be answered without
+            // the mouse. On COSMIC this is an xdg-activation request, which
+            // cosmic-comp grants to unsandboxed programs; elsewhere it may
+            // only mark the window as wanting attention.
+            tasks.push(window::request_user_attention(
+                id,
+                Some(window::UserAttention::Critical),
+            ));
         }
         (app, Task::batch(tasks))
     }
@@ -137,7 +185,16 @@ impl cosmic::Application for Prompt {
                 std::process::exit(0);
             }
             Message::Close => std::process::exit(0),
+            // Each time the window gets focus, it lands on the safe choice,
+            // so Enter after switching back never picks a risky one.
+            Message::Focused => button::focus(self.first.clone()),
         }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        event::listen_with(|e, _, _| {
+            matches!(e, Event::Window(window::Event::Focused)).then_some(Message::Focused)
+        })
     }
 
     fn on_escape(&mut self) -> Task<Message> {
@@ -145,17 +202,30 @@ impl cosmic::Application for Prompt {
     }
 
     fn view(&self) -> Element<'_, Message> {
+        // The same layout as libcosmic's `widget::dialog` (polkit, "Save
+        // changes?"): icon left of title, body and controls; the safe
+        // choice alone on the left, the rest on the right. That widget
+        // draws its own card, which inside a window would be a box in a
+        // box, so the window itself is the card here.
+        let cosmic_theme::Spacing {
+            space_l,
+            space_m,
+            space_s,
+            space_xxs,
+            ..
+        } = cosmic::theme::active().cosmic().spacing;
         let s = &self.show;
-        let mut col = widget::column::with_capacity(6)
-            .spacing(12)
-            .push(text::title4(s.title.as_str()));
+
+        let mut col = widget::column::with_capacity(8)
+            .push(text::title3(s.title.as_str()))
+            .push(widget::space::vertical().height(space_xxs));
         if let Some(d) = &s.detail {
             col = col.push(text::body(d.as_str()));
         }
         if let Some(cmd) = &s.command {
-            col = col.push(
+            col = col.push(widget::space::vertical().height(space_s)).push(
                 widget::container(text::monotext(cmd.as_str()))
-                    .padding(10)
+                    .padding(space_s)
                     .width(Length::Fill)
                     .class(cosmic::theme::Container::Card),
             );
@@ -166,11 +236,23 @@ impl cosmic::Application for Prompt {
             }
         }
         if !s.names.is_empty() {
-            col = col.push(text::monotext(s.names.join("  ")));
+            col = col
+                .push(widget::space::vertical().height(space_s))
+                .push(text::monotext(s.names.join("  ")));
         }
-        col = col.push(text::caption(s.from.as_str()));
+        col = col
+            .push(widget::space::vertical().height(space_s))
+            .push(text::caption(s.from.as_str()));
 
-        let mut buttons = widget::row::with_capacity(s.choices.len()).spacing(8);
+        let icon = widget::icon::from_name(icon_name(&s.choices))
+            .size(ICON)
+            .icon();
+        let content = widget::row::with_capacity(2)
+            .spacing(space_s)
+            .push(icon)
+            .push(col.width(Length::Fill));
+
+        let mut buttons = widget::row::with_capacity(s.choices.len() + 1).spacing(space_xxs);
         for (i, (c, look)) in s.choices.iter().zip(looks(&s.choices)).enumerate() {
             let b = match look.style {
                 Style::Destructive => button::destructive(c.label.as_str()),
@@ -183,13 +265,33 @@ impl cosmic::Application for Prompt {
                 b
             };
             buttons = buttons.push(b.on_press(Message::Choose(i)));
+            if i == 0 {
+                buttons = buttons.push(widget::space::horizontal());
+            }
         }
-        col = col.push(
-            widget::container(buttons)
-                .width(Length::Fill)
-                .align_x(Alignment::End),
-        );
-        widget::container(col).padding(20).into()
+
+        widget::container(
+            // The text scrolls when it doesn't fit, so the end of a long
+            // command can always be read, and the buttons always show.
+            widget::column::with_capacity(2)
+                .spacing(space_l)
+                .push(widget::scrollable(content).height(Length::Fill))
+                .push(buttons),
+        )
+        .padding(space_m)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+/// The icon beside the title: a warning when any choice is risky (purge,
+/// delete), a key otherwise, as in COSMIC's own dialogs.
+fn icon_name(choices: &[skel_proto::prompt::Choice]) -> &'static str {
+    if choices.iter().any(|c| c.danger) {
+        "dialog-warning-symbolic"
+    } else {
+        "dialog-password-symbolic"
     }
 }
 
@@ -261,5 +363,27 @@ mod tests {
         assert_eq!(l[1].style, Style::Suggested);
         // A risky first choice never gets focus, even if one slips past.
         assert!(!looks(&[choice("purge", false, true)])[0].focus);
+    }
+
+    #[test]
+    fn height_counts_lines_and_stops_at_the_screen() {
+        assert_eq!(lines("abc", 52), 1.);
+        assert_eq!(lines("a\nb\nc", 52), 3.);
+        assert_eq!(lines(&"é".repeat(60), 52), 2.);
+        let show = |cmd: String| Show {
+            version: skel_proto::prompt::VERSION,
+            id: "p1".into(),
+            kind: Kind::Approve,
+            title: "claude wants to run this".into(),
+            detail: None,
+            command: Some(cmd),
+            names: vec![],
+            from: "claude".into(),
+            choices: vec![choice("deny", false, false)],
+        };
+        let short = height(&show("deploy".into()));
+        let tall = height(&show("x\n".repeat(8)));
+        assert!(tall > short);
+        assert_eq!(height(&show("x\n".repeat(200))), MAX_HEIGHT);
     }
 }
