@@ -225,12 +225,12 @@ impl Prompter for ProcessPrompter {
         }
         let body = match conn.recv() {
             Ok(Some(b)) => b,
-            // It closed its end before the deadline: find out whether it
-            // ever started.
-            Ok(None) if asked.elapsed() < self.timeout => return Err(gone(&mut child)),
             // Timed out (the deadline shuts the socket) with the window
             // still up: a no, at once.
-            _ => return Err(NoAnswer::Dismissed),
+            _ if asked.elapsed() >= self.timeout => return Err(NoAnswer::Dismissed),
+            // It closed its end, or the socket broke, before the deadline:
+            // find out whether it ever started.
+            _ => return Err(gone(&mut child)),
         };
         if conn.take_fds(1).is_ok() {
             return Err(NoAnswer::Mismatch("an answer never carries fds"));
