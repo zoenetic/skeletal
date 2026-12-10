@@ -134,10 +134,11 @@ pub fn started_by_agent() -> bool {
             if matches!(uid_of(cur), Some(u) if u != my_uid) {
                 return false;
             }
-            // One of ours we can't read made itself non-dumpable, or was
-            // started with file capabilities, as some compositors are.
-            // Its command line is still readable: judge it by its name,
-            // and keep walking up.
+            // One of ours we can't read made itself non-dumpable (or runs
+            // with file capabilities), so its environment and any agent
+            // marker in it are hidden.
+            let ppid = stat(cur).map(|(pp, _)| pp);
+            return hidden_is_agent(&p, ppid);
         }
         if policy::is_agent(&p) {
             return true;
@@ -148,6 +149,16 @@ pub fn started_by_agent() -> bool {
         }
     }
     false
+}
+
+/// For an unreadable process of ours: whether to treat it as an agent.
+/// Only the user's service manager (`systemd --user`, whose parent is
+/// init, and which some systems make non-dumpable) passes, by its
+/// position at the top of your processes, not by a name it could pick.
+/// Anything else hidden part-way up may be an agent that hid itself, so
+/// it counts as one: start skeletald from that service manager instead.
+fn hidden_is_agent(p: &Proc, ppid: Option<i32>) -> bool {
+    p.args.is_empty() || policy::is_agent_program(p) || ppid != Some(1)
 }
 
 /// The real uid of `pid`, from `/proc/<pid>/status`, which anyone may
@@ -434,8 +445,7 @@ mod tests {
         if let Ok(want) = std::env::var(MODE) {
             if let Some(expect) = want.strip_prefix("hide:") {
                 // A non-dumpable parent of ours, with no marker in its
-                // environment: the child judges it by its name and looks
-                // past it.
+                // environment.
                 rustix::process::set_dumpable_behavior(
                     rustix::process::DumpableBehavior::NotDumpable,
                 )
@@ -474,10 +484,9 @@ mod tests {
                 .unwrap();
             assert!(st.success());
         };
-        // A hidden parent with a plain name: no agent unless one is above
-        // it, as for this test itself (its own marker aside).
-        let mine = started_by_agent();
-        hidden(&std::env::current_exe().unwrap(), mine);
+        // A hidden parent part-way up, even with a plain name, may be an
+        // agent that hid itself.
+        hidden(&std::env::current_exe().unwrap(), true);
         // A hidden parent named like an agent is one.
         let d = std::env::temp_dir().join(format!("skel-agent-test-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
@@ -486,6 +495,24 @@ mod tests {
         std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &claude).unwrap();
         hidden(&claude, true);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn only_the_user_manager_may_be_hidden() {
+        let p = |args: &[&str]| Proc {
+            exe: String::new(),
+            args: args.iter().map(|a| (*a).into()).collect(),
+            agent_env: false,
+            unreadable: true,
+        };
+        let manager = p(&["/run/current-system/systemd/lib/systemd/systemd", "--user"]);
+        assert!(!hidden_is_agent(&manager, Some(1)));
+        // The same, part-way up: it could be anyone.
+        assert!(hidden_is_agent(&manager, Some(4242)));
+        assert!(hidden_is_agent(&manager, None));
+        // Named like an agent, or with no command line to judge.
+        assert!(hidden_is_agent(&p(&["claude"]), Some(1)));
+        assert!(hidden_is_agent(&p(&[]), Some(1)));
     }
 
     #[test]
