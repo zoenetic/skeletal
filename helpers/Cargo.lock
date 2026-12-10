@@ -4689,6 +4689,7 @@ name = "skel-prompt"
 version = "0.0.1"
 dependencies = [
  "libcosmic",
+ "rustix 1.1.6",
  "skel-proto",
 ]
 

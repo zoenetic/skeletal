@@ -27,6 +27,15 @@ const MAX_HEIGHT: f32 = 600.;
 const ICON: u16 = 64;
 
 fn main() -> std::process::ExitCode {
+    // Like skeletald: a same-user program can't ptrace this window and
+    // answer through its socket (the flag doesn't survive exec, so each
+    // program sets its own).
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        eprintln!("skel-prompt: can't stop other programs reading this one's memory ({e})");
+        return std::process::ExitCode::from(2);
+    }
     // Read what to show before any window exists: a program started by
     // hand, or a bad message, never gets as far as drawing.
     let started = client::from_stdin().and_then(|mut conn| {

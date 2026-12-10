@@ -55,6 +55,17 @@ fn watch_session(keyholder: Arc<Mutex<Keyholder>>, pending: Arc<AtomicBool>) {
 }
 
 fn main() {
+    // Same-user programs (an agent among them) can't ptrace us or read our
+    // memory through /proc/<pid>/mem, and we never leave a core dump with
+    // keys in it (security review L5). Yama's ptrace_scope=1 already stops
+    // most of this; this also covers distros that ship 0.
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        fail(&format!(
+            "can't stop other programs reading this one's memory ({e})"
+        ));
+    }
     // Nothing we create should be readable by anyone else.
     rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
     let home = Home::from_env().unwrap_or_else(|| fail("can't find the home folder (set HOME)"));
