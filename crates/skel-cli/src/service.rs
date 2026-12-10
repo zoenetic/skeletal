@@ -179,8 +179,6 @@ pub fn connect() -> Result<Client> {
                 if let Ok(c) = connect_checked(&path) {
                     break c;
                 }
-                // It refused to start (from an agent's session, say), or
-                // another copy already holds the socket and this one quit.
                 // It quit: refused to start here, or failed. (Or another
                 // copy holds the socket now, which the next try finds.)
                 if let Ok(Some(st)) = daemon.try_wait()
