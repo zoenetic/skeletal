@@ -1583,19 +1583,27 @@ fn gestures_come_from_our_own_window() {
         }
     }
 
-    // A piped get answered "until locked" isn't asked again; a lock ends it.
-    let until = Arc::new(Scripted {
-        answer: Some("lock"),
-        ..Default::default()
-    });
+    // A piped get answered "until locked" isn't asked again; a lock ends
+    // it. Which is offered depends on the program running these tests:
+    // one named by its file (see `peer::program`) gets "Always", which
+    // outlives the lock; any other gets "Until locked".
+    let until = Arc::new(Scripted::default());
     let mut p = connect_prompted(&kh, Class::Terminal, until.clone());
     assert_eq!(get(&mut p, "personal/keep").unwrap(), "v", "not deleted");
     get(&mut p, "personal/keep").unwrap();
     assert_eq!(until.shown.lock().unwrap().len(), 1);
+    let offered = until.shown.lock().unwrap()[0]
+        .choices
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    assert!(["lock", "always"].contains(&offered.as_str()), "{offered}");
     p.call::<Lock>(&Empty {}, &[]).unwrap();
     unlock(&mut p, b"correct horse").unwrap();
     get(&mut p, "personal/keep").unwrap();
-    assert_eq!(until.shown.lock().unwrap().len(), 2);
+    let asked = if offered == "always" { 1 } else { 2 };
+    assert_eq!(until.shown.lock().unwrap().len(), asked);
 
     // Locked: no prompt, just "locked".
     p.call::<Lock>(&Empty {}, &[]).unwrap();
@@ -1603,7 +1611,7 @@ fn gestures_come_from_our_own_window() {
         code(get(&mut p, "personal/keep").unwrap_err()),
         Code::Locked
     );
-    assert_eq!(until.shown.lock().unwrap().len(), 2);
+    assert_eq!(until.shown.lock().unwrap().len(), asked);
 
     // Agents are refused before any window opens.
     unlock(&mut p, b"correct horse").unwrap();
