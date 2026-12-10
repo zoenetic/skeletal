@@ -55,6 +55,13 @@ fn watch_session(keyholder: Arc<Mutex<Keyholder>>, pending: Arc<AtomicBool>) {
 }
 
 fn main() {
+    // Checked first, while /proc/self is still ours to read as usual.
+    if skeletald::peer::started_by_agent() {
+        fail(
+            "started from an agent's session; start it from your own terminal, \
+             or with `systemctl --user start skeletald`",
+        );
+    }
     // Same-user programs (an agent among them) can't ptrace us or read our
     // memory through /proc/<pid>/mem, and we never leave a core dump with
     // keys in it (security review L5). Yama's ptrace_scope=1 already stops

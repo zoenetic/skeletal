@@ -99,7 +99,7 @@ fn connect_checked(path: &std::path::Path) -> std::io::Result<Client> {
 
 /// Starts skeletald from next to this binary when nothing is listening
 /// (until systemd socket activation is set up by the packages).
-fn start_service() -> Result<()> {
+fn start_service() -> Result<std::process::Child> {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("skeletald")));
@@ -112,7 +112,15 @@ fn start_service() -> Result<()> {
         .fix("start it with `systemctl --user start skeletald`"));
     };
     // Its own process group, so closing this terminal doesn't take it down.
-    std::os::unix::process::CommandExt::process_group(&mut std::process::Command::new(exe), 0)
+    let mut cmd = std::process::Command::new(exe);
+    // The key holder outlives this shell: it shouldn't load libraries a
+    // project's environment (a `.envrc`) pointed the loader at.
+    for (k, _) in std::env::vars_os() {
+        if k.as_encoded_bytes().starts_with(b"LD_") {
+            cmd.env_remove(k);
+        }
+    }
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -123,8 +131,7 @@ fn start_service() -> Result<()> {
                 exit::SERVICE,
                 format!("couldn't start skeletald: {e}"),
             )
-        })?;
-    Ok(())
+        })
 }
 
 pub fn connect() -> Result<Client> {
@@ -142,11 +149,23 @@ pub fn connect() -> Result<Client> {
             ));
         }
         Err(_) => {
-            start_service()?;
+            let mut daemon = start_service()?;
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 if let Ok(c) = connect_checked(&path) {
                     break c;
+                }
+                // It refused to start (from an agent's session, say), or
+                // another copy already holds the socket and this one quit.
+                if let Ok(Some(_)) = daemon.try_wait()
+                    && connect_checked(&path).is_err()
+                {
+                    return Err(Fail::new(
+                        "SKEL-E410",
+                        exit::SERVICE,
+                        "skeletald isn't running and wouldn't start from here",
+                    )
+                    .fix("start it from your own terminal with `skeletald &`, or `systemctl --user start skeletald`"));
                 }
                 if Instant::now() > deadline {
                     return Err(

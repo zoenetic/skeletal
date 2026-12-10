@@ -150,16 +150,17 @@ fn end_to_end() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
-    let status = e.run(&["status", "--json"], b"");
-    let s: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    if s["caller_class"] == "agent" {
-        // Under an agent: no init, no values, no listing.
-        for args in [&["ls"][..], &["get", "personal/x"], &["lock"]] {
-            let o = e.run(args, b"");
-            assert_eq!(o.status.code(), Some(4), "{args:?}: {}", text(&o));
-        }
-        let _ = daemon.kill();
-        let _ = daemon.wait();
+    if let Ok(Some(_)) = daemon.try_wait() {
+        // Under an agent: skeletald won't start, and neither will the one
+        // skel tries to start for you.
+        let o = e.run(&["status"], b"");
+        assert_eq!(o.status.code(), Some(10), "{}", text(&o));
+        assert!(
+            text(&o).contains("wouldn't start from here"),
+            "{}",
+            text(&o)
+        );
+        eprintln!("under an agent: checked that skeletald won't start, skipped the rest");
         return;
     }
 

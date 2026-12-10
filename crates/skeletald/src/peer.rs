@@ -117,6 +117,26 @@ fn agent_facts(
     (session, mcp)
 }
 
+/// Whether this process was started from an agent's session: it, or a
+/// process it descends from, looks like an agent ([`policy::is_agent`]).
+/// skeletald won't start there: it would keep the agent's environment,
+/// such as a `SKELETAL_HOME` the agent chose, and serve your later
+/// `skel` calls from it.
+pub fn started_by_agent() -> bool {
+    let me = std::process::id() as i32;
+    let mut cur = me;
+    for _ in 0..MAX_DEPTH {
+        if policy::is_agent(&read_proc(cur)) {
+            return true;
+        }
+        match stat(cur) {
+            Some((ppid, _)) if ppid > 1 => cur = ppid,
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Reads the peer of `stream` and decides its class.
 pub fn inspect(
     stream: &UnixStream,
@@ -382,6 +402,25 @@ pub(crate) fn script_parent(dir: &std::path::Path, script: &str) -> (std::proces
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_under_an_agent_knows_it() {
+        const MODE: &str = "SKEL_TEST_STARTED_BY";
+        if let Ok(want) = std::env::var(MODE) {
+            assert_eq!(started_by_agent().to_string(), want);
+            return;
+        }
+        // This test binary again, with an agent's marker in its own
+        // environment: it must see it.
+        let exe = std::env::current_exe().unwrap();
+        let st = std::process::Command::new(exe)
+            .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
+            .env(MODE, "true")
+            .env("CLAUDECODE", "1")
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
 
     #[test]
     fn programs_are_named_by_what_they_run() {
