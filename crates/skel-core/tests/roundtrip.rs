@@ -43,7 +43,7 @@ fn field(sealed_value: bool) -> impl Strategy<Value = (String, String)> {
         plain().boxed()
     };
     (
-        "[a-z][a-z0-9-]{0,10}",
+        "[a-z][a-z0-9-]{0,10}".prop_filter("a field name", |n| skel_core::format::is_field_name(n)),
         prop::collection::vec(value, 1..3),
         ws(),
         comment(),

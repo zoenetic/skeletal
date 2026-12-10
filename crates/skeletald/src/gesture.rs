@@ -28,12 +28,12 @@ use crate::vault::rpc;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Need {
     Nothing,
-    /// Ask; on `remember`, keep the answer until lock (piped gets).
+    /// Ask; on `remember`, keep the answer (piped gets).
     /// `grants`: for `rules.allow`, exactly what the prompt showed, which
     /// is what gets saved.
     Ask {
         show: Box<Show>,
-        remember: Option<Piped>,
+        remember: Option<Remember>,
         grants: Option<Vec<HomeGrant>>,
         /// An agent's run: what a yes covers.
         agent: Option<Box<AgentOk>>,
@@ -115,6 +115,54 @@ pub struct AgentOk {
     pub mcp: Option<(Vec<String>, Vec<String>)>,
     /// The session and sensitive vaults it OK'd.
     pub sensitive: Option<((i32, u64), Vec<String>)>,
+}
+
+/// What a piped get's answer can be kept as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Remember {
+    /// "Until locked", for a program we can see but can't name by a file.
+    UntilLocked(Piped),
+    /// "Always", in home rules: this program may read this item's path.
+    Always(crate::peer::Program, String),
+}
+
+/// The prompt for a piped get, with the choices `remember` allows.
+fn piped_ask(peer: &Peer, dir: &Path, path: String, remember: Option<Remember>) -> Need {
+    let who = cut(peer.parent.as_deref().unwrap_or("A program"), 100);
+    let detail = match &remember {
+        // "Always" is for this file: say which.
+        Some(Remember::Always(p, _)) => format!(
+            "{} in {}",
+            folder_text(Path::new(&p.path)),
+            folder_text(dir)
+        ),
+        _ => format!("In {}", folder_text(dir)),
+    };
+    let choices = match &remember {
+        Some(Remember::Always(..)) => vec![
+            choice("deny", "Deny"),
+            choice("once", "Once"),
+            primary("always", "Always"),
+        ],
+        Some(Remember::UntilLocked(_)) => vec![
+            choice("deny", "Deny"),
+            choice("once", "Once"),
+            primary("lock", "Until locked"),
+        ],
+        None => vec![choice("deny", "Deny"), primary("once", "Once")],
+    };
+    Need::Ask {
+        show: Box::new(Show {
+            kind: Kind::Approve,
+            title: format!("{who} wants a value"),
+            detail: Some(cut(&detail, skel_proto::prompt::MAX_DETAIL)),
+            ..confirm(peer, "", None, vec![path], choices)
+        }),
+        remember,
+        grants: None,
+        agent: None,
+        rules: None,
+    }
 }
 
 /// A piped `item.get` approved until lock: which program, from where, for
@@ -270,41 +318,35 @@ pub fn need(
                         folder: dir.display().to_string(),
                         path: p.path.clone(),
                     };
+                    let (vname, _, _) = crate::vault::split_path(&p.path)?;
+                    {
+                        let mut k = kh.lock().unwrap_or_else(|e| e.into_inner());
+                        if k.piped_ok(&dir, &piped, program.is_some(), None)? {
+                            return Ok(Need::Nothing);
+                        }
+                        // A sensitive vault asks every time (W1).
+                        if k.is_sensitive(&vname).unwrap_or(true) {
+                            drop(k);
+                            return Ok(piped_ask(peer, &dir, p.path, None));
+                        }
+                    }
+                    // Hashing the program's file can take a moment: not
+                    // under the lock.
+                    let named = program.as_ref().and_then(|_| peer.program());
                     let mut k = kh.lock().unwrap_or_else(|e| e.into_inner());
-                    if k.piped_ok(&dir, &piped, program.is_some())? {
+                    if named.is_some() && k.piped_ok(&dir, &piped, true, named.as_ref())? {
                         return Ok(Need::Nothing);
                     }
-                    // A sensitive vault asks every time (W1).
-                    let (vname, _, _) = crate::vault::split_path(&p.path)?;
-                    let program = program.filter(|_| !k.is_sensitive(&vname).unwrap_or(true));
+                    // "Always" goes in home rules, which take no new
+                    // answer while edits wait to be accepted.
+                    let named = named.filter(|_| k.rules_settled().unwrap_or(false));
                     drop(k);
-                    let who = cut(peer.parent.as_deref().unwrap_or("A program"), 100);
-                    Ok(Need::Ask {
-                        show: Box::new(Show {
-                            kind: Kind::Approve,
-                            title: format!("{who} wants a value"),
-                            detail: Some(format!("In {}", folder_text(&dir))),
-                            ..confirm(
-                                peer,
-                                "",
-                                None,
-                                vec![p.path],
-                                if program.is_some() {
-                                    vec![
-                                        choice("deny", "Deny"),
-                                        choice("once", "Once"),
-                                        primary("lock", "Until locked"),
-                                    ]
-                                } else {
-                                    vec![choice("deny", "Deny"), primary("once", "Once")]
-                                },
-                            )
-                        }),
-                        remember: program.is_some().then_some(piped),
-                        grants: None,
-                        agent: None,
-                        rules: None,
-                    })
+                    let remember = match (named, program) {
+                        (Some(n), _) => Some(Remember::Always(n, p.path.clone())),
+                        (None, Some(_)) => Some(Remember::UntilLocked(piped)),
+                        (None, None) => None,
+                    };
+                    Ok(piped_ask(peer, &dir, p.path, remember))
                 }
             }
         }
@@ -358,6 +400,10 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
             let dir = allow_folder(p.folder.as_deref(), cwd)?;
             // Say where each value would come from: the same names from
             // another vault must not read the same.
@@ -379,6 +425,10 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
             let (title, detail) = if p.default {
                 (
                     format!("Set agents to {} by default?", mode_name(&p.mode)),
@@ -407,6 +457,10 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
             let show = if p.on {
                 confirm(
                     peer,
@@ -659,6 +713,41 @@ pub(crate) fn rules_changes(
             }
         }
     }
+    // Programs are matched by path and file hash, as they are when
+    // applied; the hash is shown short so a changed file reads as another
+    // program.
+    let mut progs: Vec<(&str, &str)> = Vec::new();
+    for p in now.programs.iter().chain(&edited.programs) {
+        if !progs.contains(&(p.path.as_str(), p.hash.as_str())) {
+            progs.push((&p.path, &p.hash));
+        }
+    }
+    for (path, hash) in progs {
+        let gets = |f: &AgentsFile| {
+            f.programs
+                .iter()
+                .find(|p| p.path == path && p.hash == hash)
+                .map(|p| p.gets.clone())
+                .unwrap_or_default()
+        };
+        let (a, b) = (gets(now), gets(edited));
+        let label = format!(
+            "{} ({})",
+            folder_text(Path::new(path)),
+            hash.get(..8).unwrap_or(hash)
+        );
+        let item = |g: &skel_core::format::ProgramGet| format!("{}/{}", vault(&g.vault_id), g.item);
+        for g in &b {
+            if !a.contains(g) {
+                out.push(format!("{label}: + get {}", item(g)));
+            }
+        }
+        for g in &a {
+            if !b.contains(g) {
+                out.push(format!("{label}: - get {}", item(g)));
+            }
+        }
+    }
     out
 }
 
@@ -876,6 +965,49 @@ mod tests {
         };
         assert_eq!(remember, None);
         assert!(show.choices.iter().all(|c| c.id != "lock"));
+        // A parent running a script file: "Always", for that file.
+        let script = dir.join("deploy.sh");
+        std::fs::write(&script, "sleep 30; true\n").unwrap();
+        let (sh, kid) = crate::peer::script_parent(&dir, "deploy.sh");
+        let mut named = crate::peer::inspect(&a, "", &[]).unwrap();
+        named.pid = kid;
+        named.parent = Some("sh deploy.sh".into());
+        named.parent_pid = Some(sh.id() as i32);
+        named.parent_exe = Some(
+            std::fs::read_link(format!("/proc/{}/exe", sh.id()))
+                .unwrap()
+                .display()
+                .to_string(),
+        );
+        named.parent_argv = Some(vec!["sh".into(), "deploy.sh".into()]);
+        let Need::Ask { show, remember, .. } = need(&kh, &named, &pipe, "").unwrap() else {
+            panic!("asks");
+        };
+        let Some(Remember::Always(prog, item)) = remember else {
+            panic!("{remember:?}");
+        };
+        assert_eq!(prog.path, script.canonicalize().unwrap().to_str().unwrap());
+        assert_eq!(item, "personal/x");
+        assert_eq!(show.choices.last().unwrap().id, "always");
+        assert!(show.detail.as_deref().unwrap().contains("deploy.sh"));
+        let mut s = show.clone();
+        s.version = skel_proto::prompt::VERSION;
+        s.id = "x".into();
+        assert_eq!(s.check(), Ok(()), "always");
+        // Not while home rules have edits waiting: "Until locked" then.
+        let rules = kh.lock().unwrap().home().root().join("agents.skel.kdl");
+        std::fs::write(&rules, "agents format=1\n\ndefault mode=\"off\"\n").unwrap();
+        let Need::Ask { remember, .. } = need(&kh, &named, &pipe, "").unwrap() else {
+            panic!("asks");
+        };
+        assert!(
+            matches!(remember, Some(Remember::UntilLocked(_))),
+            "{remember:?}"
+        );
+        std::fs::remove_file(&rules).unwrap();
+        let mut sh = sh;
+        let _ = sh.kill();
+        let _ = sh.wait();
         let found: Vec<_> = (0..skel_proto::prompt::MAX_NAMES)
             .map(|i| {
                 let g = HomeGrant {
@@ -1002,6 +1134,7 @@ mod command_tests {
             default_mode: default,
             sensitive: vec![],
             repos,
+            programs: vec![],
         };
         let names = [("vlt_1".to_owned(), "personal".to_owned())].into();
         let now = file(Mode::Ask, vec![rule(Some(Mode::Off), &["A", "B"], &[])]);
@@ -1040,6 +1173,28 @@ mod command_tests {
         let c = rules_changes(&now, &moved, &names);
         assert_eq!(c.len(), 6, "{c:?}");
         assert!(rules_changes(&now, &now, &names).is_empty());
+        // Programs: by path and file hash.
+        let get = |item: &str| skel_core::format::ProgramGet {
+            item: item.into(),
+            vault_id: "vlt_1".into(),
+        };
+        let prog = |hash: &str, gets| skel_core::format::ProgramRule {
+            path: "/srv/bin/deploy.sh".into(),
+            hash: hash.repeat(32),
+            gets,
+        };
+        let mut p1 = now.clone();
+        p1.programs.push(prog("ab", vec![get("openai")]));
+        let mut p2 = now.clone();
+        p2.programs.push(prog("cd", vec![get("openai"), get("db")]));
+        assert_eq!(
+            rules_changes(&p1, &p2, &names),
+            [
+                "/srv/bin/deploy.sh (abababab): - get personal/openai",
+                "/srv/bin/deploy.sh (cdcdcdcd): + get personal/openai",
+                "/srv/bin/deploy.sh (cdcdcdcd): + get personal/db",
+            ]
+        );
     }
 
     fn v(a: &[&str]) -> Vec<String> {

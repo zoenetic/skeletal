@@ -209,6 +209,38 @@ pub struct AgentsFile {
     /// asks. Kept here, not in a repo file, so a commit can't lower it (P8).
     pub sensitive: Vec<String>,
     pub repos: Vec<RepoRule>,
+    /// Programs you let read home items through a piped `skel get` without
+    /// asking (A-Q1, V8).
+    pub programs: Vec<ProgramRule>,
+}
+
+/// A program allowed to read some home items through a piped `skel get`.
+/// It is named by the file that was run: for a script, the script
+/// (`deploy.sh`), not the interpreter running it, so OK'ing one Python
+/// script doesn't OK them all. A changed file is a new program and asks
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProgramRule {
+    /// Absolute path of the script or executable.
+    pub path: String,
+    /// BLAKE3 of the file's bytes, as 64 lowercase hex digits.
+    pub hash: String,
+    pub gets: Vec<ProgramGet>,
+}
+
+/// One home item a program may read: item `item` of the vault with
+/// `vault_id`, any of its fields.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProgramGet {
+    pub item: String,
+    pub vault_id: String,
+}
+
+/// 64 lowercase hex digits.
+pub fn is_hash_hex(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
