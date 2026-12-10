@@ -165,6 +165,17 @@ fn end_to_end() {
         return;
     }
 
+    // A client with an agent's marker: no values, no listing, no lock.
+    for args in [&["ls"][..], &["get", "personal/x"], &["lock"]] {
+        let o = e
+            .cmd(args)
+            .env("CLAUDECODE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(4), "{args:?}: {}", text(&o));
+    }
+
     // No terminal: refused before anything is created.
     let o = e.run(&["init"], b"correct horse\ncorrect horse\n");
     assert_eq!(o.status.code(), Some(2), "{}", text(&o));

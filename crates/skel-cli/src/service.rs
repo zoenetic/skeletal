@@ -113,10 +113,11 @@ fn start_service() -> Result<std::process::Child> {
     };
     // Its own process group, so closing this terminal doesn't take it down.
     let mut cmd = std::process::Command::new(exe);
-    // The key holder outlives this shell: it shouldn't load libraries a
-    // project's environment (a `.envrc`) pointed the loader at.
+    // The key holder outlives this shell: it shouldn't load libraries or
+    // locale and charset modules a project's environment (a `.envrc`)
+    // pointed the loader or libc at.
     for (k, _) in std::env::vars_os() {
-        if k.as_encoded_bytes().starts_with(b"LD_") {
+        if loader_var(k.as_encoded_bytes()) {
             cmd.env_remove(k);
         }
     }
@@ -132,6 +133,29 @@ fn start_service() -> Result<std::process::Child> {
                 format!("couldn't start skeletald: {e}"),
             )
         })
+}
+
+/// Variables that make the loader or libc load other code or files: the
+/// ones glibc itself ignores for setuid programs. The rest of the
+/// environment stays, since the desktop helpers skeletald starts need it
+/// (on Nix, fonts and icons are found through it).
+fn loader_var(k: &[u8]) -> bool {
+    k.starts_with(b"LD_")
+        || k.starts_with(b"MALLOC_")
+        || matches!(
+            k,
+            b"GCONV_PATH"
+                | b"GETCONF_DIR"
+                | b"GLIBC_TUNABLES"
+                | b"HOSTALIASES"
+                | b"LOCALDOMAIN"
+                | b"LOCPATH"
+                | b"NIS_PATH"
+                | b"NLSPATH"
+                | b"RESOLV_HOST_CONF"
+                | b"RES_OPTIONS"
+                | b"TZDIR"
+        )
 }
 
 pub fn connect() -> Result<Client> {
@@ -349,4 +373,29 @@ pub fn new_password() -> Result<Zeroizing<String>> {
         return Err(Fail::usage("the passwords don't match"));
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn loader_variables_are_dropped() {
+        for k in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "GCONV_PATH",
+            "MALLOC_CHECK_",
+        ] {
+            assert!(super::loader_var(k.as_bytes()), "{k}");
+        }
+        for k in [
+            "HOME",
+            "PATH",
+            "WAYLAND_DISPLAY",
+            "SKELETAL_HOME",
+            "XDG_DATA_DIRS",
+        ] {
+            assert!(!super::loader_var(k.as_bytes()), "{k}");
+        }
+    }
 }
