@@ -515,7 +515,8 @@ mod tests {
         let mut p = read_proc(pid);
         // Wait (generously: the suite runs in parallel) for the exec.
         for _ in 0..500 {
-            if p.exe == mine.to_str().unwrap() {
+            // Mid-exec the new exe shows before its argv does.
+            if p.exe == mine.to_str().unwrap() && p.args.get(1).map(String::as_str) == Some("30") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
