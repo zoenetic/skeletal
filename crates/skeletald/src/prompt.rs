@@ -133,6 +133,25 @@ impl Drop for Deadline {
 /// Stops the prompt process when the exchange is over, however it ended.
 struct Reap(Child);
 
+impl Reap {
+    /// After the window went away without an answer: whether it failed to
+    /// start (crashed, or couldn't reach the display) rather than being
+    /// closed. Waits briefly for it to finish exiting.
+    fn failed(&mut self) -> Option<String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match self.0.try_wait() {
+                Ok(Some(st)) if st.success() => return None,
+                Ok(Some(st)) => return Some(format!("skel-prompt {st}")),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
 impl Drop for Reap {
     fn drop(&mut self) {
         if matches!(self.0.try_wait(), Ok(None)) {
@@ -187,15 +206,23 @@ impl Prompter for ProcessPrompter {
         let sent = serde_json::to_vec(&show).map_err(|_| NoAnswer::Invalid("unencodable"))?;
         let (ours, theirs) =
             UnixStream::pair().map_err(|e| NoAnswer::Unavailable(e.to_string()))?;
-        let _child = Reap(self.spawn(theirs)?);
+        let mut child = Reap(self.spawn(theirs)?);
         let _ = ours.set_read_timeout(Some(self.timeout));
         let _ = ours.set_write_timeout(Some(Duration::from_secs(5)));
         let _deadline = Deadline::start(&ours, self.timeout);
         let mut conn = Conn::new(ours);
-        conn.send(&sent, &[]).map_err(|_| NoAnswer::Dismissed)?;
+        // No answer: a window that never opened is "unavailable", so the
+        // caller hears why, not "not approved".
+        let gone = |child: &mut Reap| match child.failed() {
+            Some(why) => NoAnswer::Unavailable(why),
+            None => NoAnswer::Dismissed,
+        };
+        if conn.send(&sent, &[]).is_err() {
+            return Err(gone(&mut child));
+        }
         let body = match conn.recv() {
             Ok(Some(b)) => b,
-            _ => return Err(NoAnswer::Dismissed),
+            _ => return Err(gone(&mut child)),
         };
         if conn.take_fds(1).is_ok() {
             return Err(NoAnswer::Mismatch("an answer never carries fds"));
@@ -261,6 +288,7 @@ mod tests {
         let (s, hash) = client::read_show(&mut conn).unwrap();
         match mode.as_str() {
             "close" => {}
+            "crash" => panic!("test: can't reach the display"),
             "silent" => std::thread::sleep(Duration::from_secs(30)),
             "badhash" => client::answer(&mut conn, &s, &"0".repeat(64), "purge").unwrap(),
             "withfd" => {
@@ -331,6 +359,12 @@ mod tests {
     #[test]
     fn anything_else_is_no() {
         assert_eq!(prompter("close").ask(show()), Err(NoAnswer::Dismissed));
+        // A window that crashed before answering says so: it isn't a no
+        // from the person.
+        assert!(matches!(
+            prompter("crash").ask(show()),
+            Err(NoAnswer::Unavailable(why)) if why.starts_with("skel-prompt exit")
+        ));
         assert!(matches!(
             prompter("badhash").ask(show()),
             Err(NoAnswer::Mismatch(_))

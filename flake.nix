@@ -42,9 +42,13 @@
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           # skeletald starts skel-prompt, and trusts skel-applet, only from
-          # its own folder, so they're copied in, not linked.
-          postInstall = ''
+          # its own folder, so they're copied in, not linked. After fixup:
+          # its rpath shrinking would drop the Wayland and GPU libraries,
+          # which are dlopen'd, not linked.
+          postFixup = ''
             cp ${helpers}/bin/skel-prompt ${helpers}/bin/skel-applet $out/bin/
+          '';
+          postInstall = ''
             install -Dm644 helpers/skel-applet/data/dev.skeletal.Applet.desktop \
               $out/share/applications/dev.skeletal.Applet.desktop
           '';
@@ -66,6 +70,16 @@
 
       checks = forAll (pkgs: {
         build = self.packages.${pkgs.system}.skeletal;
+        # The helpers can reach the libraries they load at run time.
+        helpers-rpath = pkgs.runCommand "helpers-rpath" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
+          for f in skel-prompt skel-applet; do
+            rp=$(patchelf --print-rpath ${self.packages.${pkgs.system}.skeletal}/bin/$f)
+            for lib in wayland libxkbcommon vulkan-loader; do
+              case "$rp" in *"$lib"*) ;; *) echo "$f: no $lib in rpath: $rp"; exit 1 ;; esac
+            done
+          done
+          touch $out
+        '';
       });
     };
 }
