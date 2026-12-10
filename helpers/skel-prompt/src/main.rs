@@ -11,7 +11,7 @@
 use std::sync::{Arc, Mutex};
 
 use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::{Event, Length, Limits, Size, Subscription, event, window};
+use cosmic::iced::{Event, Length, Limits, Size, Subscription, event, keyboard, window};
 use cosmic::widget::{self, button, text};
 use cosmic::{ApplicationExt, Element, cosmic_theme, executor};
 use skel_proto::Conn;
@@ -20,7 +20,6 @@ use skel_proto::prompt::{Kind, Show, client};
 /// Window size: fixed, so tiling floats it. The width is libcosmic's
 /// dialog width.
 const WIDTH: f32 = 570.;
-const HEIGHT: f32 = 260.;
 /// Tallest the window gets; fits a 768-pixel-high screen with the panel.
 const MAX_HEIGHT: f32 = 600.;
 /// Icon size beside the title, as in COSMIC's dialogs.
@@ -74,20 +73,34 @@ fn main() -> std::process::ExitCode {
 /// up to [`MAX_HEIGHT`]. Past that the text scrolls; the buttons never
 /// leave the window (see `view`).
 fn height(show: &Show) -> f32 {
-    // Characters per line in the text column, beside the icon.
+    // Characters per line in the text column, beside the icon (about 440
+    // pixels: 14-pixel text averages 7 pixels a letter, mono 8.4).
     const BODY: usize = 60;
     const MONO: usize = 52;
-    let mut h = HEIGHT;
+    // libcosmic's sizes (default spacing; `text::title3`, `body`,
+    // `caption`, `monotext` line heights), as laid out in `view`.
+    const PAD: f32 = 24.; // space_m, above and below
+    const GAP: f32 = 16.; // space_s, between blocks
+    const TITLE: f32 = 36. + 8.; // title3, then space_xxs
+    const BODY_LINE: f32 = 21.;
+    const MONO_LINE: f32 = 20.;
+    const CAPTION: f32 = 17.;
+    const BUTTONS: f32 = 32. + 32.; // space_l gap, then space_l buttons
+    let mut text = TITLE + GAP + CAPTION;
     if let Some(d) = &show.detail {
-        h += 22. * (lines(d, BODY) - 1.);
+        text += BODY_LINE * lines(d, BODY);
     }
     if let Some(c) = &show.command {
-        h += 40. + 20. * (lines(c, MONO) - 1.);
+        text += GAP + 2. * GAP + MONO_LINE * lines(c, MONO);
+        if !c.is_ascii() {
+            text += CAPTION;
+        }
     }
     if !show.names.is_empty() {
-        h += 20. * lines(&show.names.join("  "), MONO);
+        text += GAP + MONO_LINE * lines(&show.names.join("  "), MONO);
     }
-    h.min(MAX_HEIGHT)
+    // The icon beside the text is the shortest the text row gets.
+    (2. * PAD + text.max(f32::from(ICON)) + BUTTONS).min(MAX_HEIGHT)
 }
 
 /// Lines `s` takes when wrapped at `per` characters, counting each of its
@@ -114,6 +127,10 @@ enum Message {
     Close,
     /// The window got keyboard focus.
     Focused,
+    /// Enter was pressed (the only key that presses a button).
+    Key,
+    /// Whether the safe choice had focus when Enter was pressed.
+    KeyOnSafe(bool),
 }
 
 struct Prompt {
@@ -122,6 +139,8 @@ struct Prompt {
     hash: String,
     conn: Option<Conn>,
     first: widget::Id,
+    /// A key tried to press a choice that needs a click: say so.
+    hint: bool,
 }
 
 impl cosmic::Application for Prompt {
@@ -154,6 +173,7 @@ impl cosmic::Application for Prompt {
             hash: p.hash,
             conn: Some(p.conn),
             first: first.clone(),
+            hint: false,
         };
         let title = match app.show.kind {
             Kind::Confirm => "Skeletal",
@@ -197,12 +217,27 @@ impl cosmic::Application for Prompt {
             // Each time the window gets focus, it lands on the safe choice,
             // so Enter after switching back never picks a risky one.
             Message::Focused => button::focus(self.first.clone()),
+            // A key press on the safe choice answers it (see `view`); on
+            // any other, nothing happens, so explain why.
+            Message::Key => {
+                cosmic::iced::runtime::widget::operation::is_focused(self.first.clone())
+                    .map(|on| cosmic::Action::App(Message::KeyOnSafe(on)))
+            }
+            Message::KeyOnSafe(on) => {
+                self.hint |= !on;
+                Task::none()
+            }
         }
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        event::listen_with(|e, _, _| {
-            matches!(e, Event::Window(window::Event::Focused)).then_some(Message::Focused)
+        event::listen_with(|e, _, _| match e {
+            Event::Window(window::Event::Focused) => Some(Message::Focused),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                ..
+            }) => Some(Message::Key),
+            _ => None,
         })
     }
 
@@ -261,7 +296,9 @@ impl cosmic::Application for Prompt {
             .push(icon)
             .push(col.width(Length::Fill));
 
-        let mut buttons = widget::row::with_capacity(s.choices.len() + 1).spacing(space_xxs);
+        let mut buttons = widget::row::with_capacity(s.choices.len() + 3)
+            .spacing(space_xxs)
+            .align_y(cosmic::iced::Alignment::Center);
         for (i, (c, look)) in s.choices.iter().zip(looks(&s.choices)).enumerate() {
             let class = match look.style {
                 Style::Destructive => cosmic::theme::Button::Destructive,
@@ -295,6 +332,11 @@ impl cosmic::Application for Prompt {
             buttons = buttons.push(b);
             if i == 0 {
                 buttons = buttons.push(widget::space::horizontal());
+                if self.hint {
+                    buttons = buttons
+                        .push(text::caption("Click to approve"))
+                        .push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
+                }
             }
         }
 
@@ -418,6 +460,9 @@ mod tests {
             choices: vec![choice("deny", false, false)],
         };
         let short = height(&show("deploy".into()));
+        // Padding, title, gap, one-line card, gap, "from", gap, buttons:
+        // no room left over.
+        assert_eq!(short, 48. + 44. + 16. + 52. + 16. + 17. + 64.);
         let tall = height(&show("x\n".repeat(8)));
         assert!(tall > short);
         assert_eq!(height(&show("x\n".repeat(200))), MAX_HEIGHT);
