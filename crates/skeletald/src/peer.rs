@@ -498,7 +498,19 @@ mod tests {
             })
             .expect("sleep on PATH");
         std::fs::copy(&sleep, &mine).unwrap();
-        let mut c = std::process::Command::new(&mine).arg("30").spawn().unwrap();
+        // Another test's fork can briefly hold the new file open for
+        // writing ("text file busy"): try again.
+        let mut c = (0..100)
+            .find_map(
+                |_| match std::process::Command::new(&mine).arg("30").spawn() {
+                    Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        None
+                    }
+                    r => Some(r.unwrap()),
+                },
+            )
+            .expect("text file stayed busy");
         let pid = c.id() as i32;
         let mut p = read_proc(pid);
         // Wait (generously: the suite runs in parallel) for the exec.
