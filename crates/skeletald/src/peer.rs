@@ -489,34 +489,39 @@ mod tests {
         }
         // A program of your own is named by its running image.
         let mine = dir.join("mytool");
-        // `sleep` from PATH: the Nix build has no /bin/sleep.
-        let sleep = std::env::var_os("PATH")
+        // A copy of `sh` from PATH (the Nix build has no /bin, and its
+        // `sleep` is a multi-call binary that goes by its own name, so a
+        // renamed copy just exits). A shell doesn't care what it's called.
+        let shell = std::env::var_os("PATH")
             .and_then(|p| {
                 std::env::split_paths(&p)
-                    .map(|d| d.join("sleep"))
+                    .map(|d| d.join("sh"))
                     .find(|f| f.is_file())
             })
-            .expect("sleep on PATH");
-        std::fs::copy(&sleep, &mine).unwrap();
+            .expect("sh on PATH");
+        std::fs::copy(&shell, &mine).unwrap();
         // Another test's fork can briefly hold the new file open for
         // writing ("text file busy"): try again.
         let mut c = (0..100)
-            .find_map(
-                |_| match std::process::Command::new(&mine).arg("30").spawn() {
+            .find_map(|_| {
+                match std::process::Command::new(&mine)
+                    .args(["-c", "sleep 30; true"])
+                    .spawn()
+                {
                     Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         None
                     }
                     r => Some(r.unwrap()),
-                },
-            )
+                }
+            })
             .expect("text file stayed busy");
         let pid = c.id() as i32;
         let mut p = read_proc(pid);
         // Wait (generously: the suite runs in parallel) for the exec.
         for _ in 0..500 {
             // Mid-exec the new exe shows before its argv does.
-            if p.exe == mine.to_str().unwrap() && p.args.get(1).map(String::as_str) == Some("30") {
+            if p.exe == mine.to_str().unwrap() && p.args.get(1).map(String::as_str) == Some("-c") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -528,7 +533,7 @@ mod tests {
         let bytes = std::fs::read(&mine).unwrap();
         assert_eq!(got.hash, blake3::hash(&bytes).to_hex().to_string());
         // What it ran when it connected must be what it runs now.
-        let other = vec!["mytool".to_owned(), "99".to_owned()];
+        let other = vec!["mytool".to_owned(), "-c".to_owned(), "true".to_owned()];
         assert_eq!(program_of(pid, &p.exe, &other), None);
         let _ = c.kill();
         let _ = c.wait();
