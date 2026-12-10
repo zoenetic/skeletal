@@ -153,12 +153,17 @@ pub fn started_by_agent() -> bool {
 
 /// For an unreadable process of ours: whether to treat it as an agent.
 /// Only the user's service manager (`systemd --user`, whose parent is
-/// init, and which some systems make non-dumpable) passes, by its
-/// position at the top of your processes, not by a name it could pick.
+/// init, and which some systems make non-dumpable) passes: at the top of
+/// your processes, with `--user` on its command line and no agent's name.
 /// Anything else hidden part-way up may be an agent that hid itself, so
 /// it counts as one: start skeletald from that service manager instead.
+/// Known gap: an agent that daemonises to init, goes non-dumpable and
+/// passes `--user` in its own argv passes too (a label, not a wall: D21).
 fn hidden_is_agent(p: &Proc, ppid: Option<i32>) -> bool {
-    p.args.is_empty() || policy::is_agent_program(p) || ppid != Some(1)
+    p.args.is_empty()
+        || policy::is_agent_program(p)
+        || ppid != Some(1)
+        || !p.args.iter().any(|a| a == "--user")
 }
 
 /// The real uid of `pid`, from `/proc/<pid>/status`, which anyone may
@@ -524,6 +529,8 @@ mod tests {
         // Named like an agent, or with no command line to judge.
         assert!(hidden_is_agent(&p(&["claude"]), Some(1)));
         assert!(hidden_is_agent(&p(&[]), Some(1)));
+        // A daemonised process at the top that isn't a user manager.
+        assert!(hidden_is_agent(&p(&["/home/me/bin/tool"]), Some(1)));
     }
 
     #[test]
