@@ -51,6 +51,8 @@ struct Line {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
     outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     prev: String,
     hash: String,
 }
@@ -69,6 +71,7 @@ impl Line {
             names: e.names.clone(),
             command: e.command.clone(),
             outcome: e.outcome.clone(),
+            agent: e.agent.clone(),
             prev: hex(&l.prev),
             hash: hex(&l.hash),
         }
@@ -89,6 +92,7 @@ impl Line {
                 names: self.names,
                 command: self.command,
                 outcome: self.outcome,
+                agent: self.agent,
             },
         })
     }

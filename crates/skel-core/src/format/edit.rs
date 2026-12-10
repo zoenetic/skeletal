@@ -308,6 +308,26 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
         }
         out.push_str("}\n");
     }
+    for p in &a.programs {
+        out.push_str(&format!(
+            "\nprogram {} hash={}",
+            quote(&p.path),
+            quote(&p.hash)
+        ));
+        if p.gets.is_empty() {
+            out.push('\n');
+            continue;
+        }
+        out.push_str(" {\n");
+        for g in &p.gets {
+            out.push_str(&format!(
+                "    get {} vault={}\n",
+                quote(&g.item),
+                quote(&g.vault_id)
+            ));
+        }
+        out.push_str("}\n");
+    }
     out
 }
 
@@ -345,6 +365,14 @@ mod tests {
                     ],
                     &["GITHUB_TOKEN".into(), "A".into()],
                 )],
+            }],
+            programs: vec![super::super::ProgramRule {
+                path: "/home/oz/bin/deploy \"prod\".sh".into(),
+                hash: "ab".repeat(32),
+                gets: vec![super::super::ProgramGet {
+                    item: "openai".into(),
+                    vault_id: ID.into(),
+                }],
             }],
         };
         let text = agents_text(&a);

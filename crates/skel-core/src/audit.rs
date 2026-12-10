@@ -47,6 +47,9 @@ pub struct Entry {
     pub command: Option<String>,
     /// `ok`, or the refusal's error code.
     pub outcome: String,
+    /// For an agent's call: the agent it runs under (see
+    /// [`short_command`]), since `exe` is then `skel`.
+    pub agent: Option<String>,
 }
 
 impl Entry {
@@ -66,6 +69,11 @@ impl Entry {
         }
         put_opt(&mut out, self.command.as_deref());
         put_lp(&mut out, self.outcome.as_bytes());
+        // Added later: only written when present, so entries from before
+        // keep their hashes.
+        if let Some(a) = &self.agent {
+            put_opt(&mut out, Some(a));
+        }
         out
     }
 
@@ -235,6 +243,8 @@ fn cut(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    const PINNED: &str = "f3a5af9afff8e88434198fe0fccff9801965bc77271d0f4ad5124df4cb680f97";
+
     fn entry(seq: u64) -> Entry {
         Entry {
             seq,
@@ -247,7 +257,29 @@ mod tests {
             names: vec!["STRIPE_KEY".into()],
             command: Some("python fetch.py".into()),
             outcome: "ok".into(),
+            agent: None,
         }
+    }
+
+    #[test]
+    fn the_agent_is_covered_and_old_hashes_hold() {
+        let old = entry(1);
+        // Pinned: entries written before `agent` existed must still verify.
+        let h: String = old
+            .hash(&GENESIS)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(h, PINNED);
+        let mut new = old.clone();
+        new.agent = Some("claude".into());
+        assert_ne!(new.hash(&GENESIS), old.hash(&GENESIS));
+        let mut other = new.clone();
+        other.agent = Some("codex".into());
+        assert_ne!(other.hash(&GENESIS), new.hash(&GENESIS));
+        let mut empty = new.clone();
+        empty.agent = Some(String::new());
+        assert_ne!(empty.hash(&GENESIS), old.hash(&GENESIS));
     }
 
     fn chain(n: u64) -> Vec<Linked> {

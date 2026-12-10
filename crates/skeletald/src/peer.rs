@@ -26,6 +26,8 @@ pub struct Peer {
     /// `bash -c 'one thing'` doesn't approve `bash -c 'another'`.
     pub parent_exe: Option<String>,
     pub parent_argv: Option<Vec<String>>,
+    /// The parent's pid, when readable: for naming it as a [`Program`].
+    pub parent_pid: Option<i32>,
     /// The agent the caller runs under (itself or its nearest agent
     /// ancestor), as a short command, for prompts.
     pub agent: Option<String>,
@@ -158,6 +160,7 @@ pub fn inspect(
         parent: up.and_then(|p| skel_core::audit::short_command(&p.args)),
         parent_exe: up.map(|p| p.exe.clone()),
         parent_argv: up.map(|p| p.args.clone()),
+        parent_pid: up.map(|_| ppid),
         agent: std::iter::once(&caller)
             .chain(&ancestors)
             .find(|p| policy::is_agent(p))
@@ -168,9 +171,230 @@ pub fn inspect(
     })
 }
 
+/// A program named by the file it runs (V8): for a script, the script
+/// and not its interpreter, so OK'ing one Python script doesn't OK every
+/// one. What a piped get's "Always" is kept for, in home rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// Absolute, with symlinks resolved.
+    pub path: String,
+    /// BLAKE3 of the file, as 64 lowercase hex digits.
+    pub hash: String,
+}
+
+/// Interpreters: they're named by the script they run.
+const INTERPRETERS: &[&str] = &[
+    "sh", "bash", "dash", "zsh", "ksh", "mksh", "fish", "python", "perl", "ruby", "node", "lua",
+    "php",
+];
+
+/// Shells, whose options are flags (`-e`, `-eu`, `+x`) and `-c` means code.
+const SHELLS: &[&str] = &["sh", "bash", "dash", "zsh", "ksh", "mksh", "fish"];
+
+/// Programs that run whatever they're told, so naming them names nothing:
+/// launchers, task runners and package runners.
+const LAUNCHERS: &[&str] = &[
+    "env", "xargs", "sudo", "doas", "su", "nohup", "nice", "ionice", "timeout", "time", "watch",
+    "strace", "ltrace", "script", "parallel", "flock", "setsid", "stdbuf", "chronic", "make",
+    "just", "task", "npm", "npx", "pnpm", "pnpx", "yarn", "bun", "bunx", "deno", "uv", "uvx",
+    "poetry", "pipx", "cargo", "go", "java", "dotnet", "docker", "podman", "kubectl", "ssh",
+    "tmux", "screen", "vim", "nvim", "vi", "emacs", "code", "git",
+];
+
+/// Biggest file hashed to name a program.
+const MAX_PROGRAM: u64 = 256 * 1024 * 1024;
+
+/// `python3.12` → `python`: the name without a version.
+fn bare(exe: &str) -> &str {
+    let name = exe.rsplit('/').next().unwrap_or(exe);
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+}
+
+/// What names a parent that runs `argv` from `exe`.
+#[derive(Debug, PartialEq, Eq)]
+enum Runs<'a> {
+    /// The program file itself.
+    Itself,
+    /// A script file, as written on its command line.
+    Script(&'a str),
+    /// Nothing stable: an interactive shell, inline code (`bash -c`,
+    /// `python -c`, `node -e`), a module (`python -m`), code from stdin,
+    /// or a launcher that runs whatever it's given.
+    Nothing,
+}
+
+fn runs<'a>(exe: &str, argv: &'a [String]) -> Runs<'a> {
+    let name = bare(exe);
+    if name.is_empty() || LAUNCHERS.contains(&name) {
+        return Runs::Nothing;
+    }
+    if !INTERPRETERS.contains(&name) {
+        return Runs::Itself;
+    }
+    let shell = SHELLS.contains(&name);
+    for a in argv.iter().skip(1) {
+        if a == "-" || a == "--" {
+            return Runs::Nothing;
+        }
+        if shell && (a.starts_with('-') || a.starts_with('+')) {
+            // `-o opt` takes a value we'd misread; `-c` (alone or in a
+            // cluster like `-ec`) is code; `-s` reads stdin; `-i` is
+            // interactive.
+            let flags = &a[1..];
+            if flags.is_empty()
+                || flags.starts_with('-')
+                || flags.contains(['c', 'o', 's', 'i', 'O'])
+            {
+                return Runs::Nothing;
+            }
+            continue;
+        }
+        // Other interpreters: the script must come first, as a shebang
+        // line runs it. Any option (`-c`, `-m`, `-e`, `-W x`) names
+        // nothing we can check.
+        if a.starts_with('-') {
+            return Runs::Nothing;
+        }
+        return Runs::Script(a);
+    }
+    Runs::Nothing
+}
+
+/// BLAKE3 of an open regular file no bigger than [`MAX_PROGRAM`].
+fn hash_file(f: std::fs::File) -> Option<String> {
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_PROGRAM {
+        return None;
+    }
+    let mut h = blake3::Hasher::new();
+    let mut f = std::io::Read::take(f, MAX_PROGRAM + 1);
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut n = 0u64;
+    loop {
+        match std::io::Read::read(&mut f, &mut buf) {
+            Ok(0) => break,
+            Ok(k) => {
+                h.update(&buf[..k]);
+                n += k as u64;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    if n > MAX_PROGRAM {
+        return None;
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+impl Peer {
+    /// The program that started the caller, named by its file (V8), or
+    /// None when nothing stable names it. Hashes the file, so only call it
+    /// when the answer matters. A label, not a proof (H4): a script can be
+    /// swapped right after it's hashed.
+    pub fn program(&self) -> Option<Program> {
+        let (pid, exe, argv) = (
+            self.parent_pid?,
+            self.parent_exe.as_ref()?,
+            self.parent_argv.as_ref()?,
+        );
+        // Still the caller's parent? If it died, its pid could be anyone's.
+        if stat(self.pid)?.0 != pid {
+            return None;
+        }
+        let (path, file) = match runs(exe, argv) {
+            Runs::Nothing => return None,
+            // The running image, even if the file was replaced since.
+            Runs::Itself => (
+                exe.clone(),
+                std::fs::File::open(format!("/proc/{pid}/exe")).ok()?,
+            ),
+            Runs::Script(s) => {
+                let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+                let real = std::fs::canonicalize(cwd.join(s)).ok()?;
+                let file = std::fs::File::open(&real).ok()?;
+                (real.to_str()?.to_owned(), file)
+            }
+        };
+        if !path.starts_with('/') || path.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Program {
+            path,
+            hash: hash_file(file)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_named_by_what_they_run() {
+        let r = |exe: &str, argv: &[&str]| {
+            let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            format!("{:?}", runs(exe, &argv))
+        };
+        // Scripts, not their interpreter.
+        assert_eq!(
+            r("/usr/bin/bash", &["bash", "deploy.sh"]),
+            "Script(\"deploy.sh\")"
+        );
+        assert_eq!(
+            r("/usr/bin/bash", &["/bin/bash", "-eu", "/srv/d.sh", "x"]),
+            "Script(\"/srv/d.sh\")"
+        );
+        assert_eq!(
+            r("/usr/bin/python3.12", &["python3", "fetch.py"]),
+            "Script(\"fetch.py\")"
+        );
+        assert_eq!(
+            r("/usr/bin/node", &["node", "/srv/a.js", "--flag"]),
+            "Script(\"/srv/a.js\")"
+        );
+        // Inline code, modules, stdin and interactive shells: nothing.
+        for argv in [
+            &["bash"][..],
+            &["-bash"],
+            &["bash", "-c", "skel get x"],
+            &["bash", "-ec", "skel get x"],
+            &["bash", "-o", "errexit", "x.sh"],
+            &["bash", "-s"],
+            &["bash", "-i"],
+            &["bash", "--login"],
+            &["bash", "-"],
+        ] {
+            assert_eq!(r("/usr/bin/bash", argv), "Nothing", "{argv:?}");
+        }
+        for argv in [
+            &["python3", "-c", "x"][..],
+            &["python3", "-m", "tool"],
+            &["python3", "-u", "x.py"],
+            &["python3"],
+        ] {
+            assert_eq!(r("/usr/bin/python3", argv), "Nothing", "{argv:?}");
+        }
+        assert_eq!(r("/usr/bin/node", &["node", "-e", "x"]), "Nothing");
+        // Launchers run anything: nothing. Other programs: themselves.
+        assert_eq!(r("/usr/bin/env", &["env", "x"]), "Nothing");
+        assert_eq!(r("/usr/bin/make", &["make", "deploy"]), "Nothing");
+        assert_eq!(r("/usr/bin/npx", &["npx", "thing"]), "Nothing");
+        assert_eq!(r("/home/oz/bin/deployer", &["deployer", "-v"]), "Itself");
+    }
+
+    #[test]
+    fn hashes_regular_files_only() {
+        let dir = std::env::temp_dir().join(format!("skel-prog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.sh");
+        std::fs::write(&f, b"echo hi\n").unwrap();
+        let h = hash_file(std::fs::File::open(&f).unwrap()).unwrap();
+        assert!(skel_core::format::is_hash_hex(&h));
+        assert_eq!(h, blake3::hash(b"echo hi\n").to_hex().to_string());
+        assert_eq!(hash_file(std::fs::File::open(&dir).unwrap()), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn sees_itself() {

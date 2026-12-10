@@ -293,9 +293,16 @@ impl Server {
                 }
                 asked_in = Some((ok.dir, ok.command));
             }
-            if let (Some(piped), "lock") = (remember, choice.as_str()) {
-                let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
-                kh.remember_piped(piped);
+            match (remember, choice.as_str()) {
+                (Some(crate::gesture::Remember::UntilLocked(piped)), "lock") => {
+                    let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                    kh.remember_piped(piped);
+                }
+                (Some(crate::gesture::Remember::Always(program, path)), "always") => {
+                    let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+                    kh.remember_program(&program, &path)?;
+                }
+                _ => {}
             }
         }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
@@ -723,6 +730,14 @@ pub fn flush_refusals(audit: &AuditLog, refusals: &Refusals) -> std::io::Result<
     Ok(())
 }
 
+/// Who an agent's entry ran under; older entries only have skel's exe.
+fn agent_name(e: &skel_core::audit::Entry) -> String {
+    match &e.agent {
+        Some(a) => a.clone(),
+        None => e.exe.rsplit('/').next().unwrap_or(&e.exe).to_owned(),
+    }
+}
+
 /// Calls too routine to log when they succeed.
 fn quiet(method: &str) -> bool {
     matches!(method, "hello" | "status")
@@ -767,6 +782,9 @@ impl Server {
                 names: note.names,
                 command: note.command,
                 outcome: outcome.to_owned(),
+                agent: (peer.class == Class::Agent)
+                    .then(|| peer.agent.clone())
+                    .flatten(),
             })
             .map(|_| ())
     }
@@ -809,7 +827,7 @@ impl Server {
                 continue;
             }
             runs_today = runs_today.saturating_add(1);
-            let agent = e.exe.rsplit('/').next().unwrap_or(&e.exe).to_owned();
+            let agent = agent_name(e);
             let folder = e.target.clone().unwrap_or_default();
             let a = rows
                 .entry((agent.clone(), folder.clone()))
@@ -852,7 +870,7 @@ impl Server {
             if e.time < since || e.class != "agent" || e.method != "run.prepare" {
                 continue;
             }
-            let agent = e.exe.rsplit('/').next().unwrap_or(&e.exe).to_owned();
+            let agent = agent_name(e);
             let folder = e.target.clone().unwrap_or_default();
             let (row, names) = rows
                 .entry((agent.clone(), folder.clone()))
@@ -936,6 +954,7 @@ impl Server {
                 names: e.names,
                 command: e.command,
                 outcome: e.outcome,
+                agent: e.agent,
             })
             .collect();
         if let Some(n) = p.limit {

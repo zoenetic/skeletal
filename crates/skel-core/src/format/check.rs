@@ -695,9 +695,11 @@ impl<'a> Checker<'a> {
             default_mode: Mode::Ask,
             sensitive: Vec::new(),
             repos: Vec::new(),
+            programs: Vec::new(),
         };
         let mut seen_default = false;
         let mut remotes = HashSet::new();
+        let mut programs = HashSet::new();
         for node in doc.nodes().iter().skip(1) {
             match node.name().value() {
                 "agents" => {}
@@ -755,11 +757,25 @@ impl<'a> Checker<'a> {
                         file.repos.push(rule);
                     }
                 }
+                "program" => {
+                    if let Some(rule) = self.program_rule(node) {
+                        if !programs.insert((rule.path.clone(), rule.hash.clone())) {
+                            self.err(
+                                Code::Duplicate,
+                                off(node),
+                                format!("two rules for program `{}`", rule.path),
+                                "merge them",
+                            );
+                            continue;
+                        }
+                        file.programs.push(rule);
+                    }
+                }
                 _ => self.err(
                     Code::UnknownNode,
                     off(node),
                     "unknown node".to_owned(),
-                    "agents.skel.kdl holds `default`, `sensitive` and `repo` nodes",
+                    "agents.skel.kdl holds `default`, `sensitive`, `repo` and `program` nodes",
                 ),
             }
         }
@@ -916,6 +932,111 @@ impl<'a> Checker<'a> {
                     "unknown rule".to_owned(),
                     "repo rules are `allow`, `allow-home` and `mcp`",
                 ),
+            }
+        }
+        Some(rule)
+    }
+
+    fn program_rule(&mut self, node: &KdlNode) -> Option<ProgramRule> {
+        self.no_type(node);
+        let path = self.one_string_arg(node, "program path")?;
+        if !path.starts_with('/') || path.chars().any(char::is_control) {
+            self.err(
+                Code::Value,
+                off(node),
+                "the program must be an absolute path",
+                "write program \"/home/you/bin/deploy.sh\" hash=\"…\"",
+            );
+            return None;
+        }
+        let mut hash = None;
+        let before = self.sink.items.len();
+        for (key, e) in self.props(node, &["hash"]) {
+            if let Some(h) = self.prop_str(e, key) {
+                if is_hash_hex(&h) {
+                    hash = Some(h);
+                } else {
+                    self.err(
+                        Code::Value,
+                        eoff(e),
+                        "the hash is damaged",
+                        "remove this rule; the program will ask again",
+                    );
+                }
+            }
+        }
+        let Some(hash) = hash else {
+            if self.sink.items.len() == before {
+                self.err(
+                    Code::Value,
+                    off(node),
+                    "`program` needs hash=\"…\"",
+                    "remove this rule; the program will ask again",
+                );
+            }
+            return None;
+        };
+        let mut rule = ProgramRule {
+            path,
+            hash,
+            gets: Vec::new(),
+        };
+        for c in self.children(node) {
+            self.no_type(c);
+            self.no_children(c);
+            if c.name().value() != "get" {
+                self.err(
+                    Code::UnknownNode,
+                    off(c),
+                    "unknown rule".to_owned(),
+                    "program rules are `get`",
+                );
+                continue;
+            }
+            let Some(item) = self.one_string_arg(c, "item name") else {
+                continue;
+            };
+            if !is_item_name(&item) {
+                self.err(
+                    Code::Name,
+                    off(c),
+                    "this isn't a valid item name".to_owned(),
+                    "write get \"item\" vault=\"vlt_…\"",
+                );
+                continue;
+            }
+            let mut vault_id = None;
+            let before = self.sink.items.len();
+            for (key, e) in self.props(c, &["vault"]) {
+                if let Some(s) = self.prop_str(e, key) {
+                    if is_vault_id(&s) {
+                        vault_id = Some(s);
+                    } else {
+                        self.err(
+                            Code::VaultId,
+                            eoff(e),
+                            "the vault id is damaged",
+                            "remove this line; the program will ask again",
+                        );
+                    }
+                }
+            }
+            match vault_id {
+                Some(vault_id) => {
+                    let g = ProgramGet { item, vault_id };
+                    if rule.gets.contains(&g) {
+                        self.err(Code::Duplicate, off(c), "an item listed twice", "keep one");
+                    } else {
+                        rule.gets.push(g);
+                    }
+                }
+                None if self.sink.items.len() == before => self.err(
+                    Code::VaultId,
+                    off(c),
+                    "`get` needs vault=\"vlt_…\"",
+                    "remove this line; the program will ask again",
+                ),
+                None => {}
             }
         }
         Some(rule)

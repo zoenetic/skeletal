@@ -200,6 +200,59 @@ repo "github.com/oz/skeletal" {{
 }
 
 #[test]
+fn agents_programs() {
+    let h = "0f".repeat(32);
+    let text = format!(
+        r#"agents format=1
+
+default mode="ask"
+
+program "/home/oz/bin/deploy.sh" hash="{h}" {{
+    get "openai" vault="{ID}"
+    get "stripe" vault="{ID}"
+}}
+"#
+    );
+    let p = parse(&text).unwrap();
+    assert_eq!(p.canonical(), text);
+    let SkelFile::Agents(a) = &p.file else {
+        panic!()
+    };
+    assert_eq!(a.programs[0].path, "/home/oz/bin/deploy.sh");
+    assert_eq!(a.programs[0].gets[1].item, "stripe");
+    let rule = |body: &str| format!("agents format=1\n{body}\n");
+    // Relative paths, damaged or missing hashes, damaged ids and repeats
+    // are errors.
+    assert_eq!(
+        err_codes(&rule(&format!("program \"deploy.sh\" hash=\"{h}\""))),
+        vec![Code::Value]
+    );
+    assert_eq!(
+        err_codes(&rule("program \"/bin/x\" hash=\"ABC\"")),
+        vec![Code::Value]
+    );
+    assert_eq!(err_codes(&rule("program \"/bin/x\"")), vec![Code::Value]);
+    assert_eq!(
+        err_codes(&rule(&format!(
+            "program \"/bin/x\" hash=\"{h}\" {{\n get \"a\" vault=\"vlt_x\"\n}}"
+        ))),
+        vec![Code::VaultId]
+    );
+    assert_eq!(
+        err_codes(&rule(&format!(
+            "program \"/bin/x\" hash=\"{h}\"\nprogram \"/bin/x\" hash=\"{h}\""
+        ))),
+        vec![Code::Duplicate]
+    );
+    assert_eq!(
+        err_codes(&rule(&format!(
+            "program \"/bin/x\" hash=\"{h}\" {{\n allow \"a\"\n}}"
+        ))),
+        vec![Code::UnknownNode]
+    );
+}
+
+#[test]
 fn strict_kdl_v2() {
     // KDL v1 booleans are an error, not a fallback.
     assert_eq!(
