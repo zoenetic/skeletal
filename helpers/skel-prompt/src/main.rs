@@ -27,6 +27,15 @@ const MAX_HEIGHT: f32 = 600.;
 const ICON: u16 = 64;
 
 fn main() -> std::process::ExitCode {
+    // Like skeletald: a same-user program can't ptrace this window and
+    // answer through its socket (the flag doesn't survive exec, so each
+    // program sets its own).
+    if let Err(e) =
+        rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+    {
+        eprintln!("skel-prompt: can't stop other programs reading this one's memory ({e})");
+        return std::process::ExitCode::from(2);
+    }
     // Read what to show before any window exists: a program started by
     // hand, or a bad message, never gets as far as drawing.
     let started = client::from_stdin().and_then(|mut conn| {
@@ -254,17 +263,36 @@ impl cosmic::Application for Prompt {
 
         let mut buttons = widget::row::with_capacity(s.choices.len() + 1).spacing(space_xxs);
         for (i, (c, look)) in s.choices.iter().zip(looks(&s.choices)).enumerate() {
-            let b = match look.style {
-                Style::Destructive => button::destructive(c.label.as_str()),
-                Style::Suggested => button::suggested(c.label.as_str()),
-                Style::Standard => button::standard(c.label.as_str()),
+            let class = match look.style {
+                Style::Destructive => cosmic::theme::Button::Destructive,
+                Style::Suggested => cosmic::theme::Button::Suggested,
+                Style::Standard => cosmic::theme::Button::Standard,
             };
-            let b = if look.focus {
-                b.id(self.first.clone())
+            // Drawn like libcosmic's text buttons (`button::standard`),
+            // which only take `on_press`.
+            let label = widget::row::with_capacity(1)
+                .push(
+                    text(c.label.as_str())
+                        .size(14)
+                        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(20.into())),
+                )
+                .padding([0, space_s])
+                .height(Length::Fixed(space_l.into()))
+                .align_y(cosmic::iced::Alignment::Center);
+            let mut b = button::custom(label).padding(0).class(class);
+            if look.focus {
+                b = b.id(self.first.clone());
+            }
+            // Only the safe choice answers to Enter (and to a screen
+            // reader's "click"): libcosmic sends both to `on_press`. Every
+            // other choice needs a pointer press (`on_press_down`), since
+            // other programs can type into this window (Q1).
+            let b = if look.keys {
+                b.on_press(Message::Choose(i))
             } else {
-                b
+                b.on_press_down(Message::Choose(i))
             };
-            buttons = buttons.push(b.on_press(Message::Choose(i)));
+            buttons = buttons.push(b);
             if i == 0 {
                 buttons = buttons.push(widget::space::horizontal());
             }
@@ -306,6 +334,8 @@ enum Style {
 struct Look {
     style: Style,
     focus: bool,
+    /// Enter can choose it; otherwise only a pointer press can.
+    keys: bool,
 }
 
 /// How each choice is drawn, in order: the first, which `Show::check`
@@ -324,6 +354,7 @@ fn looks(choices: &[skel_proto::prompt::Choice]) -> Vec<Look> {
                 Style::Standard
             },
             focus: i == 0 && !c.danger,
+            keys: i == 0 && !c.danger,
         })
         .collect()
 }
@@ -350,19 +381,24 @@ mod tests {
             vec![
                 Look {
                     style: Style::Standard,
-                    focus: true
+                    focus: true,
+                    keys: true,
                 },
                 Look {
                     style: Style::Destructive,
-                    focus: false
+                    focus: false,
+                    keys: false,
                 },
             ]
         );
         let l = looks(&[choice("deny", false, false), choice("session", true, false)]);
         assert!(l[0].focus && !l[1].focus);
+        // Approving takes a pointer press: Enter only ever denies.
+        assert!(l[0].keys && !l[1].keys);
         assert_eq!(l[1].style, Style::Suggested);
         // A risky first choice never gets focus, even if one slips past.
         assert!(!looks(&[choice("purge", false, true)])[0].focus);
+        assert!(!looks(&[choice("purge", false, true)])[0].keys);
     }
 
     #[test]

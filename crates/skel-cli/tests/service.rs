@@ -150,17 +150,30 @@ fn end_to_end() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 
-    let status = e.run(&["status", "--json"], b"");
-    let s: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    if s["caller_class"] == "agent" {
-        // Under an agent: no init, no values, no listing.
-        for args in [&["ls"][..], &["get", "personal/x"], &["lock"]] {
-            let o = e.run(args, b"");
-            assert_eq!(o.status.code(), Some(4), "{args:?}: {}", text(&o));
-        }
-        let _ = daemon.kill();
-        let _ = daemon.wait();
+    if let Ok(Some(st)) = daemon.try_wait() {
+        assert_eq!(st.code(), Some(skel_proto::EXIT_UNDER_AGENT));
+        // Under an agent: skeletald won't start, and neither will the one
+        // skel tries to start for you.
+        let o = e.run(&["status"], b"");
+        assert_eq!(o.status.code(), Some(10), "{}", text(&o));
+        assert!(
+            text(&o).contains("won't start from an agent's session"),
+            "{}",
+            text(&o)
+        );
+        eprintln!("under an agent: checked that skeletald won't start, skipped the rest");
         return;
+    }
+
+    // A client with an agent's marker: no values, no listing, no lock.
+    for args in [&["ls"][..], &["get", "personal/x"], &["lock"]] {
+        let o = e
+            .cmd(args)
+            .env("CLAUDECODE", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(4), "{args:?}: {}", text(&o));
     }
 
     // No terminal: refused before anything is created.

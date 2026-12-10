@@ -117,6 +117,49 @@ fn agent_facts(
     (session, mcp)
 }
 
+/// Whether this process was started from an agent's session: it, or a
+/// process it descends from, looks like an agent ([`policy::is_agent`]).
+/// skeletald won't start there: it would keep the agent's environment,
+/// such as a `SKELETAL_HOME` the agent chose, and serve your later
+/// `skel` calls from it.
+pub fn started_by_agent() -> bool {
+    let me = std::process::id() as i32;
+    let my_uid = rustix::process::getuid().as_raw();
+    let mut cur = me;
+    for _ in 0..MAX_DEPTH {
+        let p = read_proc(cur);
+        if p.unreadable {
+            // One of ours we can't read made itself non-dumpable, and
+            // could be hiding an agent above it: assume it is. Another
+            // user's (sshd, login, a setuid program) is where the session
+            // began: nothing above it is the agent's.
+            // One we can't place at all (gone, or /proc mounted with
+            // hidepid) is assumed to be ours too.
+            return !matches!(uid_of(cur), Some(u) if u != my_uid);
+        }
+        if policy::is_agent(&p) {
+            return true;
+        }
+        match stat(cur) {
+            Some((ppid, _)) if ppid > 1 => cur = ppid,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The real uid of `pid`, from `/proc/<pid>/status`, which anyone may
+/// read (the folder's owner turns to root for a non-dumpable process).
+fn uid_of(pid: i32) -> Option<u32> {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix("Uid:"))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 /// Reads the peer of `stream` and decides its class.
 pub fn inspect(
     stream: &UnixStream,
@@ -382,6 +425,51 @@ pub(crate) fn script_parent(dir: &std::path::Path, script: &str) -> (std::proces
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_process_under_an_agent_knows_it() {
+        const MODE: &str = "SKEL_TEST_STARTED_BY";
+        if let Ok(want) = std::env::var(MODE) {
+            if want == "hide" {
+                // A non-dumpable parent of ours, with no marker of its own:
+                // the child must still assume an agent may be above it.
+                rustix::process::set_dumpable_behavior(
+                    rustix::process::DumpableBehavior::NotDumpable,
+                )
+                .unwrap();
+                let st = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
+                    .env(MODE, "true")
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+                return;
+            }
+            assert_eq!(started_by_agent().to_string(), want);
+            return;
+        }
+        // This test binary again, with an agent's marker in its own
+        // environment: it must see it.
+        let exe = std::env::current_exe().unwrap();
+        let st = std::process::Command::new(exe)
+            .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
+            .env(MODE, "true")
+            .env("CLAUDECODE", "1")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        // Root reads every process, non-dumpable or not: nothing is hidden.
+        if rustix::process::getuid().is_root() {
+            return;
+        }
+        let st = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
+            .env(MODE, "hide")
+            .env_remove("CLAUDECODE")
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
 
     #[test]
     fn programs_are_named_by_what_they_run() {

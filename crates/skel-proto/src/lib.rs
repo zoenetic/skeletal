@@ -26,6 +26,10 @@ pub const API: u32 = 1;
 /// Largest JSON message (SPEC-003 section 1).
 pub const MAX_MESSAGE: usize = 1024 * 1024;
 
+/// skeletald's exit status when it won't start because it was started
+/// from an agent's session, so `skel` can say so rather than guess.
+pub const EXIT_UNDER_AGENT: i32 = 77;
+
 /// Most fds one message may carry.
 pub const MAX_FDS: usize = 4;
 

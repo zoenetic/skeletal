@@ -99,7 +99,7 @@ fn connect_checked(path: &std::path::Path) -> std::io::Result<Client> {
 
 /// Starts skeletald from next to this binary when nothing is listening
 /// (until systemd socket activation is set up by the packages).
-fn start_service() -> Result<()> {
+fn start_service() -> Result<std::process::Child> {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("skeletald")));
@@ -112,7 +112,16 @@ fn start_service() -> Result<()> {
         .fix("start it with `systemctl --user start skeletald`"));
     };
     // Its own process group, so closing this terminal doesn't take it down.
-    std::os::unix::process::CommandExt::process_group(&mut std::process::Command::new(exe), 0)
+    let mut cmd = std::process::Command::new(exe);
+    // The key holder outlives this shell: it shouldn't load libraries or
+    // locale and charset modules a project's environment (a `.envrc`)
+    // pointed the loader or libc at.
+    for (k, _) in std::env::vars_os() {
+        if loader_var(k.as_encoded_bytes()) {
+            cmd.env_remove(k);
+        }
+    }
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -123,8 +132,30 @@ fn start_service() -> Result<()> {
                 exit::SERVICE,
                 format!("couldn't start skeletald: {e}"),
             )
-        })?;
-    Ok(())
+        })
+}
+
+/// Variables that make the loader or libc load other code or files: the
+/// ones glibc itself ignores for setuid programs. The rest of the
+/// environment stays, since the desktop helpers skeletald starts need it
+/// (on Nix, fonts and icons are found through it).
+fn loader_var(k: &[u8]) -> bool {
+    k.starts_with(b"LD_")
+        || k.starts_with(b"MALLOC_")
+        || matches!(
+            k,
+            b"GCONV_PATH"
+                | b"GETCONF_DIR"
+                | b"GLIBC_TUNABLES"
+                | b"HOSTALIASES"
+                | b"LOCALDOMAIN"
+                | b"LOCPATH"
+                | b"NIS_PATH"
+                | b"NLSPATH"
+                | b"RESOLV_HOST_CONF"
+                | b"RES_OPTIONS"
+                | b"TZDIR"
+        )
 }
 
 pub fn connect() -> Result<Client> {
@@ -142,11 +173,32 @@ pub fn connect() -> Result<Client> {
             ));
         }
         Err(_) => {
-            start_service()?;
+            let mut daemon = start_service()?;
             let deadline = Instant::now() + Duration::from_secs(3);
             loop {
                 if let Ok(c) = connect_checked(&path) {
                     break c;
+                }
+                // It quit: refused to start here, or failed. (Or another
+                // copy holds the socket now, which the next try finds.)
+                if let Ok(Some(st)) = daemon.try_wait()
+                    && connect_checked(&path).is_err()
+                {
+                    return Err(if st.code() == Some(skel_proto::EXIT_UNDER_AGENT) {
+                        Fail::new(
+                            "SKEL-E410",
+                            exit::SERVICE,
+                            "skeletald isn't running and won't start from an agent's session (or under a process it can't check)",
+                        )
+                        .fix("start it from your own terminal with `skeletald &`, or `systemctl --user start skeletald`")
+                    } else {
+                        Fail::new(
+                            "SKEL-E410",
+                            exit::SERVICE,
+                            format!("skeletald exited at start ({st})"),
+                        )
+                        .fix("run `skeletald` in a terminal to see why")
+                    });
                 }
                 if Instant::now() > deadline {
                     return Err(
@@ -319,4 +371,29 @@ pub fn new_password() -> Result<Zeroizing<String>> {
         return Err(Fail::usage("the passwords don't match"));
     }
     Ok(a)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn loader_variables_are_dropped() {
+        for k in [
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "LD_AUDIT",
+            "GCONV_PATH",
+            "MALLOC_CHECK_",
+        ] {
+            assert!(super::loader_var(k.as_bytes()), "{k}");
+        }
+        for k in [
+            "HOME",
+            "PATH",
+            "WAYLAND_DISPLAY",
+            "SKELETAL_HOME",
+            "XDG_DATA_DIRS",
+        ] {
+            assert!(!super::loader_var(k.as_bytes()), "{k}");
+        }
+    }
 }
