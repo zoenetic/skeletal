@@ -129,13 +129,15 @@ pub fn started_by_agent() -> bool {
     for _ in 0..MAX_DEPTH {
         let p = read_proc(cur);
         if p.unreadable {
-            // One of ours we can't read made itself non-dumpable, and
-            // could be hiding an agent above it: assume it is. Another
-            // user's (sshd, login, a setuid program) is where the session
-            // began: nothing above it is the agent's.
-            // One we can't place at all (gone, or /proc mounted with
-            // hidepid) is assumed to be ours too.
-            return !matches!(uid_of(cur), Some(u) if u != my_uid);
+            // Another user's process (sshd, login, a setuid program) is
+            // where the session began: nothing above it is the agent's.
+            if matches!(uid_of(cur), Some(u) if u != my_uid) {
+                return false;
+            }
+            // One of ours we can't read made itself non-dumpable, or was
+            // started with file capabilities, as some compositors are.
+            // Its command line is still readable: judge it by its name,
+            // and keep walking up.
         }
         if policy::is_agent(&p) {
             return true;
@@ -430,16 +432,17 @@ mod tests {
     fn a_process_under_an_agent_knows_it() {
         const MODE: &str = "SKEL_TEST_STARTED_BY";
         if let Ok(want) = std::env::var(MODE) {
-            if want == "hide" {
-                // A non-dumpable parent of ours, with no marker of its own:
-                // the child must still assume an agent may be above it.
+            if let Some(expect) = want.strip_prefix("hide:") {
+                // A non-dumpable parent of ours, with no marker in its
+                // environment: the child judges it by its name and looks
+                // past it.
                 rustix::process::set_dumpable_behavior(
                     rustix::process::DumpableBehavior::NotDumpable,
                 )
                 .unwrap();
                 let st = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
-                    .env(MODE, "true")
+                    .env(MODE, expect)
                     .status()
                     .unwrap();
                 assert!(st.success());
@@ -462,13 +465,27 @@ mod tests {
         if rustix::process::getuid().is_root() {
             return;
         }
-        let st = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
-            .env(MODE, "hide")
-            .env_remove("CLAUDECODE")
-            .status()
-            .unwrap();
-        assert!(st.success());
+        let hidden = |program: &std::path::Path, expect: bool| {
+            let st = std::process::Command::new(program)
+                .args(["--exact", "peer::tests::a_process_under_an_agent_knows_it"])
+                .env(MODE, format!("hide:{expect}"))
+                .env_remove("CLAUDECODE")
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        // A hidden parent with a plain name: no agent unless one is above
+        // it, as for this test itself (its own marker aside).
+        let mine = started_by_agent();
+        hidden(&std::env::current_exe().unwrap(), mine);
+        // A hidden parent named like an agent is one.
+        let d = std::env::temp_dir().join(format!("skel-agent-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let claude = d.join("claude");
+        let _ = std::fs::remove_file(&claude);
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &claude).unwrap();
+        hidden(&claude, true);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
