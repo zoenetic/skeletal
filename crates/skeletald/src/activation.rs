@@ -154,8 +154,11 @@ fn display_ok_in(runtime: &Path, key: &str, value: &str) -> bool {
 /// them now (desktops set them there once they're up). Empty if it can't
 /// be asked within a couple of seconds.
 pub fn display_env() -> Vec<(String, String)> {
-    match within(LOOKUP_TIMEOUT, manager_env) {
-        Some(Ok(e)) => pick_display_vars(&e, display_ok),
+    // The whole lookup, checking each display's socket too: a socket that
+    // never accepts can hold a blocking connect forever.
+    let lookup = || manager_env().map(|e| pick_display_vars(&e, display_ok));
+    match within(LOOKUP_TIMEOUT, lookup) {
+        Some(Ok(vars)) => vars,
         Some(Err(e)) => {
             eprintln!(
                 "skeletald: couldn't ask the service manager for the desktop's display ({e}); the prompt uses skeletald's own"
@@ -164,7 +167,7 @@ pub fn display_env() -> Vec<(String, String)> {
         }
         None => {
             eprintln!(
-                "skeletald: the service manager didn't answer within {}s; the prompt uses skeletald's own display",
+                "skeletald: finding the desktop's display took over {}s; the prompt uses skeletald's own",
                 LOOKUP_TIMEOUT.as_secs()
             );
             Vec::new()
