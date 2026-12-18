@@ -4685,6 +4685,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "skel-pick"
+version = "0.0.1"
+dependencies = [
+ "skel-proto",
+]
+
+[[package]]
+name = "skel-popup"
+version = "0.0.1"
+dependencies = [
+ "libcosmic",
+ "rustix 1.1.6",
+ "skel-pick",
+ "skel-proto",
+ "tokio",
+]
+
+[[package]]
 name = "skel-prompt"
 version = "0.0.1"
 dependencies = [
