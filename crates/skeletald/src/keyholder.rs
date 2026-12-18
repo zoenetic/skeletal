@@ -67,6 +67,11 @@ struct EditorSeal {
     seq: u64,
 }
 
+/// What "Accept these changes" would show: the vault's name, the change
+/// lines (`None`: nothing to accept), and a hash of the file as it was
+/// shown, so a change while the prompt is open is caught.
+pub type AcceptCheck = (String, Option<Vec<String>>, [u8; 32]);
+
 /// Most unsaved editor seals kept; past that the oldest go (they'd just
 /// need setting again).
 pub(crate) const MAX_EDITOR_SEALS: usize = 256;
@@ -463,6 +468,62 @@ impl Keyholder {
             },
         );
         Ok(text)
+    }
+
+    /// What "Accept these changes" would change for one item.
+    pub fn doc_accept_check(
+        &mut self,
+        p: &skel_proto::methods::DocAcceptParams,
+    ) -> Result<AcceptCheck, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let v = vault_by_id(u, &p.vault)?;
+        v.refresh(&home)?;
+        if v.read_only() {
+            return Err(rpc(
+                Code::ReadOnly,
+                "this vault was written by a newer Skeletal",
+            ));
+        }
+        let shown = *blake3::hash(v.file_text.as_bytes()).as_bytes();
+        if !v.flagged.contains(&p.item) {
+            return Ok((v.name.clone(), None, shown));
+        }
+        let old = v.committed(&home)?;
+        let lines = v.accept_changes(&p.item, old.as_ref())?;
+        if lines.len() > skel_proto::prompt::MAX_NAMES
+            || lines.iter().any(|l| l.len() > skel_proto::prompt::MAX_NAME)
+        {
+            // Never shortened: what you accept is what you saw.
+            return Err(rpc(
+                Code::Invalid,
+                "too many changes to show at once; undo some, save, and accept the rest",
+            ));
+        }
+        Ok((v.name.clone(), Some(lines), shown))
+    }
+
+    /// Accepts one item, if the file is still the one shown.
+    pub fn doc_accept(
+        &mut self,
+        p: &skel_proto::methods::DocAcceptParams,
+        shown: &[u8; 32],
+    ) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let Unlocked { me, vaults, .. } = u;
+        let v = vaults
+            .get_mut(&p.vault)
+            .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))?;
+        v.refresh(&home)?;
+        if blake3::hash(v.file_text.as_bytes()).as_bytes() != shown {
+            return Err(rpc(
+                Code::Conflict,
+                "the file changed while Skeletal was asking; try again",
+            ));
+        }
+        let old = v.committed(&home)?;
+        v.accept_item(&home, me, now(), &p.item, old.as_ref())
     }
 
     /// The editor saved a vault file. Items changed only in ways that need

@@ -762,3 +762,23 @@ pub struct DocSavedResult {
 // The editor saved a vault file: record what this session sealed and the
 // plain edits that need no gesture (E1). Everything else stays flagged.
 method!(DocSaved, "doc.saved", DocSavedParams, DocSavedResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocAcceptParams {
+    /// The vault id from the file.
+    pub vault: String,
+    /// One item edited outside Skeletal.
+    pub item: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocAcceptResult {
+    /// False: you said no in the prompt, and nothing changed.
+    pub accepted: bool,
+}
+
+// "Accept these changes" (SPEC-005 section 3, E1): Skeletal's own prompt
+// lists what changed; yes trusts the item as the saved file has it.
+method!(DocAccept, "doc.accept", DocAcceptParams, DocAcceptResult);

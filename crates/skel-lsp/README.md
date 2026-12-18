@@ -32,6 +32,13 @@ Code actions on a field in a vault file:
 Saving the file tells Skeletal to record what you sealed. Other changes,
 such as a new `(ref)` or a removed secret, wait for you to accept them.
 
+An item changed outside Skeletal (by hand in another editor, a merge, a
+rollback) gets a warning, `SKEL-L106`, on its name, and Skeletal won't use
+its values. **Accept these changes…** on it opens Skeletal's own prompt,
+which lists what changed by name; yes trusts the item as the file has it.
+A sealed value is accepted only if it was sealed for that same field, and
+is sealed again at a new version.
+
 Helix (`languages.toml`):
 
 ```toml

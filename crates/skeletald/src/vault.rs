@@ -595,6 +595,126 @@ impl Vault {
         self.commit(home, me, now, bodies, file, history)
     }
 
+    /// What accepting `item` as the file has it would change, as the
+    /// prompt says it (names only, never values), after checking every
+    /// sealed value in it opens as this item's own field. `old` is the last
+    /// recorded copy.
+    pub fn accept_changes(
+        &self,
+        item: &str,
+        old: Option<&Parsed>,
+    ) -> Result<Vec<String>, RpcError> {
+        let it = self
+            .item(item)
+            .ok_or_else(|| rpc(Code::NotFound, format!("no item `{item}` in {}", self.name)))?;
+        let before = old.and_then(vault_file).and_then(|f| f.item(item));
+        let mut lines = Vec::new();
+        match before {
+            None => lines.push(format!("{item}: new {}", it.kind)),
+            Some(b) if b.kind != it.kind => {
+                lines.push(format!("{item}: type {} to {}", b.kind, it.kind));
+            }
+            Some(_) => {}
+        }
+        for f in &it.fields {
+            let was = before.and_then(|b| b.field(&f.name));
+            if was.is_some_and(|w| w.values == f.values && w.generate == f.generate) {
+                continue;
+            }
+            let sealed = f.values.iter().any(|v| matches!(v, Value::Sealed(_)));
+            if sealed {
+                self.reseal_plain(it, &f.name)?;
+            }
+            let what = match (was.is_some(), sealed, f.values.first()) {
+                (_, true, _) => "sealed value",
+                (_, false, Some(Value::Ref(r))) => {
+                    lines.push(format!("{item}#{}: refers to {r}", f.name));
+                    continue;
+                }
+                (false, _, _) => "added",
+                (true, _, _) => "changed",
+            };
+            lines.push(format!("{item}#{}: {what}", f.name));
+        }
+        if let Some(b) = before {
+            for f in &b.fields {
+                if it.field(&f.name).is_none() {
+                    lines.push(format!("{item}#{}: removed", f.name));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(format!("{item}: layout or comments only"));
+        }
+        Ok(lines)
+    }
+
+    /// Opens the sealed value of `item#field` as the file has it, whatever
+    /// its version, refusing one sealed for another item, field or vault.
+    fn reseal_plain(&self, it: &Item, field: &str) -> Result<Zeroizing<Vec<u8>>, RpcError> {
+        let f = it
+            .field(field)
+            .ok_or_else(|| rpc(Code::NotFound, "no such field"))?;
+        let [Value::Sealed(text)] = f.values.as_slice() else {
+            return Err(rpc(
+                Code::Invalid,
+                format!("`{}#{field}` holds a sealed value and another", it.name),
+            ));
+        };
+        let path = seal::ValuePath {
+            vault_id: &self.id,
+            item_type: it.kind.as_str(),
+            item_name: &it.name,
+            field,
+        };
+        seal::open(|e| self.keys.get(e), path, b"", text)
+            .map(|o| o.plaintext)
+            .map_err(|_| {
+                rpc(
+                    Code::Invalid,
+                    format!(
+                        "`{}#{field}` was sealed for another field or vault; set it again",
+                        it.name
+                    ),
+                )
+            })
+    }
+
+    /// Trusts `item` as the file has it ("Accept these changes", E1). Each
+    /// changed sealed value is sealed again at the field's next version,
+    /// so a rollback is a new version, not an old one coming back.
+    pub fn accept_item(
+        &mut self,
+        home: &Home,
+        me: &Me,
+        now: i64,
+        item: &str,
+        old: Option<&Parsed>,
+    ) -> Result<(), RpcError> {
+        let it = self
+            .item(item)
+            .ok_or_else(|| rpc(Code::NotFound, format!("no item `{item}` in {}", self.name)))?
+            .clone();
+        let before = old.and_then(vault_file).and_then(|f| f.item(item));
+        let mut sealed = Vec::new();
+        let mut ed = self.file.edit().map_err(edit_err)?;
+        for f in &it.fields {
+            let was = before.and_then(|b| b.field(&f.name));
+            if was.is_some_and(|w| w.values == f.values)
+                || !f.values.iter().any(|v| matches!(v, Value::Sealed(_)))
+            {
+                continue;
+            }
+            let plain = self.reseal_plain(&it, &f.name)?;
+            let (text, version) = self.seal_value(it.kind, item, &f.name, &plain)?;
+            ed.set_field(item, &f.name, &[format::NewValue::Sealed(text.clone())])
+                .map_err(edit_err)?;
+            sealed.push((item.to_owned(), f.name.clone(), text, version));
+        }
+        self.file = ed.finish().map_err(edit_err)?;
+        self.record_saved(home, me, now, &sealed, &[item.to_owned()], old)
+    }
+
     /// When and by which device `path` got `version` (from the log).
     pub fn write_info(&self, path: &str, version: u32) -> (i64, String) {
         for e in self.log.entries.iter().rev() {
