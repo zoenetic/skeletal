@@ -6,6 +6,8 @@
 //! `applet.state` gives a helper (lock state and which agents ran where),
 //! never values or the log itself; skeletald knows it by its path.
 
+mod shortcut;
+
 use std::time::Duration;
 
 use cosmic::app::{Core, Task};
@@ -54,6 +56,8 @@ struct Applet {
 #[derive(Debug, Clone)]
 enum Message {
     Tick,
+    /// A background job finished with nothing to show.
+    Settled,
     Seen(Seen),
     /// Lock state only: (initialised, locked), or None if unreachable.
     Locked(Option<(bool, bool)>),
@@ -128,7 +132,11 @@ impl cosmic::Application for Applet {
             agents_open: true,
             ..Default::default()
         };
-        (app, blocking(status, None, Message::Locked))
+        let start = Task::batch([
+            blocking(status, None, Message::Locked),
+            blocking(shortcut::ensure, (), |()| Message::Settled),
+        ]);
+        (app, start)
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Message> {
@@ -143,6 +151,7 @@ impl cosmic::Application for Applet {
         match message {
             Message::Tick if self.popup.is_some() => return full(fetch),
             Message::Tick => return blocking(status, None, Message::Locked),
+            Message::Settled => {}
             Message::Seen(s) => self.seen = s,
             Message::Locked(None) => self.seen = Seen::Unreachable,
             Message::Locked(Some((initialised, locked))) => match &mut self.seen {

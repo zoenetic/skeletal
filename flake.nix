@@ -42,9 +42,9 @@
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
           # skeletald starts skel-prompt, and trusts skel-applet and
-          # skel-popup, only from its own folder, so they're copied in, not linked. After fixup:
-          # its rpath shrinking would drop the Wayland and GPU libraries,
-          # which are dlopen'd, not linked.
+          # skel-popup, only from its own folder, so they're copied in, not
+          # linked. After fixup: its rpath shrinking would drop the Wayland
+          # and GPU libraries, which are dlopen'd, not linked.
           postFixup = ''
             cp ${helpers}/bin/skel-prompt ${helpers}/bin/skel-applet ${helpers}/bin/skel-popup $out/bin/
           '';

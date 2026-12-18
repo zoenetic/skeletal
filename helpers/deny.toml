@@ -108,6 +108,8 @@ allow-git = [
     "https://github.com/pop-os/libcosmic",
     "https://github.com/pop-os/cosmic-panel",
     "https://github.com/pop-os/cosmic-protocols",
+    # COSMIC's shortcut settings types (the applet adds the popup's key).
+    "https://github.com/pop-os/cosmic-settings-daemon",
     "https://github.com/pop-os/dbus-settings-bindings",
     "https://github.com/pop-os/freedesktop-icons",
     "https://github.com/pop-os/smithay-clipboard",

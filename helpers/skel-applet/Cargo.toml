@@ -13,6 +13,11 @@ workspace = true
 
 [dependencies]
 libcosmic = { workspace = true, features = ["applet"] }
+# COSMIC's shortcut types (MPL-2.0), already in the lockfile through libcosmic.
+cosmic-settings-config = { git = "https://github.com/pop-os/cosmic-settings-daemon" }
 rustix = { version = "1.1.6", features = ["net", "process", "std"] }
 skel-proto.workspace = true
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
+
+[dev-dependencies]
+ron = "0.12"
