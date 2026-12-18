@@ -19,6 +19,19 @@ Run `skel-lsp` (stdio) for those files. Sealed values show as `•••••�
 inlay hints and the `sealedValue` semantic token. The Skeletal extensions
 for VS Code, Neovim and Zed add hidden ciphertext and click-to-open.
 
+Code actions on a field in a vault file:
+
+- **Set value…**: Skeletal opens its own prompt for the value (hidden,
+  paste allowed) and the editor gets back only `(sealed)"…"`.
+- **Generate now**: from the field's `generate` recipe. Replacing a value
+  asks first.
+- **Seal it** / **Make this a sealed field**: for a plain value. The plain
+  text is removed and Set value opens, so you paste it again there; what
+  you typed in the editor is never sent anywhere.
+
+Saving the file tells Skeletal to record what you sealed. Other changes,
+such as a new `(ref)` or a removed secret, wait for you to accept them.
+
 Helix (`languages.toml`):
 
 ```toml

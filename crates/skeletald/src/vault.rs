@@ -505,6 +505,96 @@ impl Vault {
         Ok(())
     }
 
+    /// The file as last recorded (the snapshot the pointer names), to see
+    /// what an edit in the editor changed. `None` before the first write.
+    pub fn committed(&self, home: &Home) -> Result<Option<Parsed>, RpcError> {
+        let Some(sp) = &self.pointer else {
+            return Ok(None);
+        };
+        let store = FolderStore::open(home.store(&self.id)).map_err(io)?;
+        let get = |h: &[u8; 32]| -> Result<Vec<u8>, RpcError> {
+            store
+                .get(h)
+                .map_err(io)?
+                .ok_or_else(|| tampered("the last recorded copy of the vault is missing"))
+        };
+        let manifest = object::open(&self.keys, Kind::Manifest, &get(&sp.pointer.manifest)?)
+            .ok()
+            .and_then(|b| Manifest::parse(&b).ok())
+            .ok_or_else(|| tampered("the vault's manifest is damaged"))?;
+        let snap = object::open(&self.keys, Kind::Snapshot, &get(&manifest.snapshot)?)
+            .map_err(|_| tampered("the last recorded copy of the vault is damaged"))?;
+        let text = std::str::from_utf8(&snap)
+            .map_err(|_| tampered("the last recorded copy of the vault is damaged"))?;
+        format::parse(text)
+            .map(Some)
+            .map_err(|_| tampered("the last recorded copy of the vault doesn't parse"))
+    }
+
+    /// The current version recorded for `item#field`, 0 if none.
+    pub fn version_of(&self, item: &str, field: &str) -> u32 {
+        self.state
+            .versions
+            .get(&format!("{item}#{field}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Records the file as saved from the editor (SPEC-005 section 4):
+    /// `sealed` are `(item, field, text, version)` newly recorded, `items`
+    /// the items whose new content is trusted (fresh MAC). The file on
+    /// disk is already the new one; `old` is the last recorded copy, for
+    /// history.
+    pub fn record_saved(
+        &mut self,
+        home: &Home,
+        me: &Me,
+        now: i64,
+        sealed: &[(String, String, String, u32)],
+        items: &[String],
+        old: Option<&Parsed>,
+    ) -> Result<(), RpcError> {
+        let old_vf = old.and_then(vault_file);
+        let mut history = self.history.clone();
+        for (item, field, _, _) in sealed {
+            if let Some(Value::Sealed(text)) = old_vf
+                .and_then(|f| f.item(item))
+                .and_then(|i| i.field(field))
+                .and_then(|f| f.values.first())
+            {
+                history.record(
+                    item,
+                    field,
+                    Version {
+                        version: self.version_of(item, field),
+                        time: now,
+                        device: me.device_id.clone(),
+                        sealed: text.clone(),
+                    },
+                );
+            }
+        }
+        history.prune(now);
+        let mut bodies: Vec<Body> = sealed
+            .iter()
+            .map(|(item, field, text, version)| Body::Write {
+                path: format!("{item}#{field}"),
+                version: *version,
+                sealed_hash: *blake3::hash(text.as_bytes()).as_bytes(),
+            })
+            .collect();
+        for name in items {
+            if let Some(it) = self.item(name) {
+                bodies.push(Body::Meta {
+                    item: name.clone(),
+                    mac: mac::item_mac(self.mac_key(), &self.id, it),
+                });
+            }
+        }
+        let file = self.file.clone();
+        self.commit(home, me, now, bodies, file, history)
+    }
+
     /// When and by which device `path` got `version` (from the log).
     pub fn write_info(&self, path: &str, version: u32) -> (i64, String) {
         for e in self.log.entries.iter().rev() {

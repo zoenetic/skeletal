@@ -7,10 +7,10 @@ use std::time::Duration;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
 
-use skel_proto::methods::{DocField, DocMeta, DocRef};
+use skel_proto::methods::{DocField, DocMeta, DocRef, DocSavedResult, DocSealParams, SealHow};
 
 use crate::server;
-use crate::service::{Offline, Service, Why};
+use crate::service::{NotSealed, Offline, Service, Why};
 
 const SEALED: &str = "skeletal:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -546,5 +546,187 @@ fn canary_never_leaves_the_server() {
     let seen = c.seen.join("\n");
     assert!(!seen.contains(CANARY));
     assert!(!seen.contains("hunter2"));
+    c.shutdown();
+}
+
+/// A skeletald that seals: answers in order, and remembers what it was
+/// asked (never a value: the LSP has none to give).
+#[derive(Clone, Default)]
+struct Sealer {
+    answers: std::sync::Arc<std::sync::Mutex<Vec<Result<String, NotSealed>>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<DocSealParams>>>,
+    saved: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Service for Sealer {
+    fn meta(&mut self, _: &str) -> Result<DocMeta, Why> {
+        Err(Why::Locked)
+    }
+
+    fn seal(&mut self, p: &DocSealParams) -> Result<String, NotSealed> {
+        self.asked.lock().expect("lock").push(p.clone());
+        self.answers.lock().expect("lock").remove(0)
+    }
+
+    fn saved(&mut self, vault: &str) -> Result<DocSavedResult, Why> {
+        self.saved.lock().expect("lock").push(vault.to_owned());
+        Ok(DocSavedResult {
+            recorded: vec![],
+            waiting: vec!["github".into()],
+        })
+    }
+}
+
+const PLAIN: &str = "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
+    login \"github\" {\n    password \"hunter2\"\n    username \"oz\"\n}\n\n\
+    login \"bank\" {\n    password {\n        generate length=8 sets=\"digits\"\n    }\n}\n";
+
+fn actions_at(c: &mut Client, line: u32, character: u32, diagnostics: Value) -> Value {
+    c.request(
+        "textDocument/codeAction",
+        json!({ "textDocument": { "uri": URI },
+                "range": { "start": { "line": line, "character": character },
+                           "end": { "line": line, "character": character } },
+                "context": { "diagnostics": diagnostics } }),
+    )
+}
+
+fn run(c: &mut Client, command: &str, item: &str) -> Value {
+    c.request(
+        "workspace/executeCommand",
+        json!({ "command": command,
+                "arguments": [{ "uri": URI, "item": item, "field": "password" }] }),
+    )
+}
+
+/// The edits in `workspace/applyEdit` requests seen since `from`.
+fn applied(c: &Client, from: usize) -> Vec<Value> {
+    c.seen[from..]
+        .iter()
+        .filter_map(|m| serde_json::from_str::<Value>(m).ok())
+        .filter(|m| m["method"] == "workspace/applyEdit")
+        .map(|m| m["params"]["edit"]["changes"][URI][0].clone())
+        .collect()
+}
+
+#[test]
+fn seal_actions_go_through_skeletald() {
+    let svc = Sealer::default();
+    *svc.answers.lock().expect("lock") = vec![
+        Ok(SEALED.into()),
+        Ok(SEALED.into()),
+        Err(NotSealed::Cancelled),
+        Err(NotSealed::Failed("that vault isn't one of yours".into())),
+        Ok("bad\"text".into()),
+    ];
+    let mut c = Client::start_with(
+        json!({ "workspace": { "applyEdit": true } }),
+        Box::new(svc.clone()),
+    );
+    let d = c.open(URI, PLAIN);
+    let w101: Vec<Value> = d["diagnostics"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|x| x["code"] == "SKEL-W101")
+        .cloned()
+        .collect();
+    assert_eq!(w101.len(), 1);
+
+    // The plain password: "Seal it" removes the text and runs Set value.
+    let a = actions_at(&mut c, 3, 15, json!(w101));
+    assert_eq!(a.as_array().map(Vec::len), Some(1), "{a}");
+    assert_eq!(a[0]["title"], "Seal it (paste the value again)");
+    assert_eq!(a[0]["kind"], "quickfix");
+    assert_eq!(a[0]["command"]["command"], server::SET_VALUE);
+    let edit = &a[0]["edit"]["changes"][URI][0];
+    assert_eq!(edit["newText"], "");
+    assert_eq!(
+        edit["range"]["start"],
+        json!({ "line": 3, "character": 12 })
+    );
+    assert_eq!(edit["range"]["end"], json!({ "line": 3, "character": 22 }));
+    // The typed value is never in an action (L-Q1).
+    assert!(!a.to_string().contains("hunter2"));
+
+    // A field with a recipe: Set value and Generate now.
+    let a = actions_at(&mut c, 9, 6, json!([]));
+    let titles: Vec<_> = a
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|x| x["title"].clone())
+        .collect();
+    assert_eq!(titles, vec![json!("Set value…"), json!("Generate now")]);
+    // Nothing outside a field.
+    assert_eq!(actions_at(&mut c, 0, 2, json!([])), json!([]));
+
+    // Generate now sends the file's recipe, which may not be saved yet.
+    let from = c.seen.len();
+    assert_eq!(run(&mut c, server::GENERATE, "bank"), Value::Null);
+    assert_eq!(applied(&c, from).len(), 1);
+
+    // The editor applies the quick fix, then runs the command.
+    let removed = PLAIN.replace("password \"hunter2\"", "password");
+    c.notify(
+        "textDocument/didChange",
+        json!({ "textDocument": { "uri": URI, "version": 2 }, "contentChanges": [{ "text": removed }] }),
+    );
+    c.diagnostics();
+    let from = c.seen.len();
+    assert_eq!(run(&mut c, server::SET_VALUE, "github"), Value::Null);
+    let e = applied(&c, from);
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0]["newText"], format!(" (sealed)\"{SEALED}\""));
+    assert_eq!(
+        e[0]["range"]["start"],
+        json!({ "line": 3, "character": 12 })
+    );
+    assert_eq!(e[0]["range"]["end"], json!({ "line": 3, "character": 12 }));
+    {
+        let asked = svc.asked.lock().expect("lock");
+        assert_eq!(asked[0].how, SealHow::Generate);
+        let r = asked[0].recipe.clone().expect("recipe");
+        assert_eq!((r.length, r.sets.as_deref()), (Some(8), Some("digits")));
+        assert_eq!(asked[1].item, "github");
+        assert_eq!(asked[1].item_type, "login");
+        assert_eq!(asked[1].how, SealHow::Set);
+        assert_eq!(asked[1].recipe, None);
+    }
+
+    // Cancelled in the prompt: nothing happens, quietly.
+    let from = c.seen.len();
+    assert_eq!(run(&mut c, server::SET_VALUE, "github"), Value::Null);
+    // skeletald said no: its reason, and no edit.
+    let r = run(&mut c, server::SET_VALUE, "github");
+    assert_eq!(r["error"], "that vault isn't one of yours");
+    // Sealed text that could break out of the string is never written.
+    let r = run(&mut c, server::SET_VALUE, "github");
+    assert!(r["error"].is_string(), "{r}");
+    assert!(applied(&c, from).is_empty());
+    // A field that isn't there, or no generate recipe.
+    assert!(run(&mut c, server::SET_VALUE, "nope")["error"].is_string());
+    assert!(run(&mut c, server::GENERATE, "github")["error"].is_string());
+    assert_eq!(svc.asked.lock().expect("lock").len(), 5);
+
+    // Saving records the session's seals; what's left waits, by name.
+    c.notify("textDocument/didSave", Client::doc(URI));
+    let m = c.wait_for("window/showMessage");
+    assert!(
+        m["message"].as_str().unwrap_or("").contains("github"),
+        "{m}"
+    );
+    assert_eq!(
+        *svc.saved.lock().expect("lock"),
+        vec!["vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c".to_owned()]
+    );
+    c.shutdown();
+}
+
+#[test]
+fn no_seal_actions_without_apply_edit() {
+    let mut c = Client::start(json!({}));
+    c.open(URI, PLAIN);
+    assert_eq!(actions_at(&mut c, 9, 6, json!([])), json!([]));
     c.shutdown();
 }

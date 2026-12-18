@@ -291,7 +291,7 @@ pub struct WriteResult {
 
 method!(ItemPut, "item.put", ItemPutParams, WriteResult);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeParams {
     #[serde(default)]
@@ -302,6 +302,12 @@ pub struct RecipeParams {
     /// Passphrase of this many words instead of characters.
     #[serde(default)]
     pub words: Option<u32>,
+    /// Between passphrase words.
+    #[serde(default)]
+    pub separator: Option<String>,
+    /// Characters never used.
+    #[serde(default)]
+    pub exclude: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -696,3 +702,61 @@ pub struct DocMeta {
 }
 
 method!(DocMetaGet, "doc.meta", DocMetaParams, DocMeta);
+
+/// How `doc.seal` gets the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SealHow {
+    /// Typed or pasted into skeletald's own entry prompt.
+    Set,
+    /// Made from a recipe; a prompt only to replace a value (E3).
+    Generate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSealParams {
+    /// The vault id from the file.
+    pub vault: String,
+    pub item: String,
+    /// The item's type as the file says, for a new item.
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub field: String,
+    pub how: SealHow,
+    /// For `generate`: the recipe in the editor, which may not be saved.
+    #[serde(default)]
+    pub recipe: Option<RecipeParams>,
+}
+
+/// The `skeletal:v1:…` text to put in the file as `(sealed)"…"`. Bound to
+/// the vault, item, type and field; recorded when the file is saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSealResult {
+    pub sealed: String,
+}
+
+// Seals a new value for the editor (SPEC-005 section 4, V3). The value
+// never passes through the editor: skeletald asks for it itself.
+method!(DocSeal, "doc.seal", DocSealParams, DocSealResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSavedParams {
+    /// The vault id; skeletald reads the file itself.
+    pub vault: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSavedResult {
+    /// Items whose changes were recorded.
+    pub recorded: Vec<String>,
+    /// Items with changes that need "Accept these changes" (E1).
+    pub waiting: Vec<String>,
+}
+
+// The editor saved a vault file: record what this session sealed and the
+// plain edits that need no gesture (E1). Everything else stays flagged.
+method!(DocSaved, "doc.saved", DocSavedParams, DocSavedResult);

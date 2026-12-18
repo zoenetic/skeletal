@@ -889,6 +889,68 @@ pub fn ask(prompter: &dyn Prompter, show: Show) -> Result<String, RpcError> {
     }
 }
 
+/// The editor's "Set value…": skeletald's own hidden entry for one field
+/// (SPEC-005, V3). The value never passes through the editor.
+pub fn entry_show(peer: &Peer, path: &str, replacing: bool) -> Show {
+    Show {
+        version: 0,
+        id: String::new(),
+        kind: Kind::Entry,
+        title: cut(
+            &if replacing {
+                format!("New value for {path}")
+            } else {
+                format!("Value for {path}")
+            },
+            skel_proto::prompt::MAX_TITLE,
+        ),
+        detail: None,
+        command: None,
+        names: Vec::new(),
+        from: from(peer),
+        choices: vec![choice("cancel", "Cancel"), primary("save", "Save")],
+    }
+}
+
+/// The editor's "Generate now" on a field that already holds a value:
+/// replacing it takes an OK (E3).
+pub fn replace_show(peer: &Peer, path: &str) -> Show {
+    confirm(
+        peer,
+        &cut(
+            &format!("Replace the value of {path}?"),
+            skel_proto::prompt::MAX_TITLE,
+        ),
+        Some("The old value stays in its history.".into()),
+        Vec::new(),
+        vec![choice("cancel", "Cancel"), primary("replace", "Replace")],
+    )
+}
+
+/// Asks for a value. `Ok(None)` when cancelled.
+pub fn ask_value(
+    prompter: &dyn Prompter,
+    show: Show,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, RpcError> {
+    match prompter.ask_value(show) {
+        Ok(Some(v)) if !v.is_empty() => Ok(v),
+        Ok(_) | Err(NoAnswer::Dismissed) => Err(rpc(Code::Refused, "not set")),
+        Err(NoAnswer::Unavailable(why)) => Err(rpc(
+            Code::Refused,
+            format!("Skeletal's own window couldn't open ({why})"),
+        )
+        .fix("run it again from your desktop session")),
+        Err(NoAnswer::Invalid(why)) => Err(rpc(
+            Code::Invalid,
+            format!("can't show that in a prompt: {why}"),
+        )),
+        Err(e @ NoAnswer::Mismatch(_)) => {
+            eprintln!("skeletald: {e}");
+            Err(rpc(Code::Refused, "not set"))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

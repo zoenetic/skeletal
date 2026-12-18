@@ -54,6 +54,8 @@ fn connect(kh: &Arc<Mutex<Keyholder>>, class: Class) -> Client {
 #[derive(Debug, Default)]
 struct Scripted {
     answer: Option<&'static str>,
+    /// What the entry prompt returns (None: cancelled).
+    value: Option<&'static str>,
     shown: Mutex<Vec<skel_proto::prompt::Show>>,
 }
 
@@ -68,6 +70,20 @@ impl crate::prompt::Prompter for Scripted {
         };
         self.shown.lock().unwrap().push(show);
         Ok(pick)
+    }
+
+    fn ask_value(
+        &self,
+        mut show: skel_proto::prompt::Show,
+    ) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::prompt::NoAnswer> {
+        show.version = skel_proto::prompt::VERSION;
+        show.id = "test".into();
+        show.check().map_err(crate::prompt::NoAnswer::Invalid)?;
+        assert_eq!(show.kind, skel_proto::prompt::Kind::Entry);
+        self.shown.lock().unwrap().push(show);
+        Ok(self
+            .value
+            .map(|v| zeroize::Zeroizing::new(v.as_bytes().to_vec())))
     }
 }
 
@@ -274,6 +290,7 @@ fn whole_flow() {
             length: Some(40),
             sets: Some("letters digits".into()),
             words: None,
+            ..Default::default()
         }),
     };
     c.call::<ItemGenerate>(&g, &[]).unwrap();
@@ -1006,6 +1023,7 @@ fn restore_keeps_tags_recipes_and_typed_values() {
             length: Some(30),
             sets: Some("letters".into()),
             words: None,
+            ..Default::default()
         }),
     };
     c.call::<ItemGenerate>(&g, &[]).unwrap();
@@ -1171,7 +1189,10 @@ fn who_may_call_what() {
         assert_eq!(allowed(Class::Agent, false, m), agent, "agent {m}");
         let other = matches!(m, "hello" | "status");
         assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
-        let lsp = matches!(m, "hello" | "status" | "doc.meta");
+        let lsp = matches!(
+            m,
+            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved"
+        );
         assert_eq!(allowed(Class::Lsp, false, m), lsp, "lsp {m}");
         // V7: root only ever unlocks, whatever it looks like.
         let root = matches!(m, "hello" | "unlock.password");
@@ -1500,6 +1521,135 @@ fn the_language_server_gets_metadata_only() {
         )
         .unwrap_err();
     assert_eq!(code(locked), Code::Locked);
+}
+
+/// "Set value…" in the editor: skeletald asks for the value in its own
+/// entry prompt and hands back only sealed text. Saving the file records
+/// it; anything the session didn't seal waits for "Accept" (E1).
+#[test]
+fn editor_seals_are_recorded_on_save() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "one")],
+    )
+    .unwrap();
+    let (vaults, _) = t.call::<VaultList>(&Empty {}, &[]).unwrap();
+    let vault = vaults[0].id.clone();
+    let file = home.0.join("personal.skel.kdl");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let old_sealed = original
+        .split("(sealed)\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap()
+        .to_owned();
+
+    let prompt = Arc::new(Scripted {
+        value: Some("CANARY-two"),
+        ..Default::default()
+    });
+    let mut lsp = connect_prompted(&kh, Class::Lsp, prompt.clone());
+    let seal = |how| DocSealParams {
+        vault: vault.clone(),
+        item: "github".into(),
+        item_type: "login".into(),
+        field: "password".into(),
+        how,
+        recipe: None,
+    };
+    let (r, _) = lsp.call::<DocSeal>(&seal(SealHow::Set), &[]).unwrap();
+    assert!(r.sealed.starts_with("skeletal:v1:") && !r.sealed.contains("CANARY"));
+    {
+        let shown = prompt.shown.lock().unwrap();
+        assert_eq!(shown[0].title, "New value for personal/github#password");
+    }
+    // Not recorded until saved.
+    assert_eq!(get(&mut t, "personal/github#password").unwrap(), "one");
+
+    let saved = |text: &str| {
+        std::fs::write(&file, text).unwrap();
+    };
+    let doc_saved = |lsp: &mut Client| {
+        lsp.call::<DocSaved>(
+            &DocSavedParams {
+                vault: vault.clone(),
+            },
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    saved(&original.replace(&old_sealed, &r.sealed));
+    let res = doc_saved(&mut lsp);
+    assert_eq!(res.recorded, ["github"]);
+    assert!(res.waiting.is_empty());
+    assert_eq!(
+        get(&mut t, "personal/github#password").unwrap(),
+        "CANARY-two"
+    );
+    let (h, _) = t
+        .call::<ItemHistory>(
+            &PathParams {
+                path: "personal/github#password".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(h.len(), 2);
+    let current = std::fs::read_to_string(&file).unwrap();
+
+    // Putting the old value back (a rollback) waits for Accept.
+    saved(&current.replace(&r.sealed, &old_sealed));
+    let res = doc_saved(&mut lsp);
+    assert_eq!(res.waiting, ["github"]);
+    assert!(get(&mut t, "personal/github#password").is_err(), "flagged");
+
+    // A plain field is recorded without asking; a url waits.
+    saved(&current.replace(
+        "login \"github\" {",
+        "login \"github\" {\n    username \"oz\"",
+    ));
+    let res = doc_saved(&mut lsp);
+    assert_eq!(res.recorded, ["github"]);
+    let current = std::fs::read_to_string(&file).unwrap();
+    saved(&current.replace("username \"oz\"", "username \"oz\"\n    url \"https://x\""));
+    assert_eq!(doc_saved(&mut lsp).waiting, ["github"]);
+    saved(&current);
+    assert!(doc_saved(&mut lsp).waiting.is_empty());
+
+    // Generate on a field with a value asks to replace it first (E3); a
+    // cancelled replace seals nothing.
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Default::default()
+    });
+    let mut lsp2 = connect_prompted(&kh, Class::Lsp, no.clone());
+    let e = lsp2
+        .call::<DocSeal>(&seal(SealHow::Generate), &[])
+        .unwrap_err();
+    assert_eq!(code(e), Code::Refused);
+    assert_eq!(
+        no.shown.lock().unwrap()[0].title,
+        "Replace the value of personal/github#password?"
+    );
+    // On an empty field it's silent.
+    let mut p = seal(SealHow::Generate);
+    p.field = "totp".into();
+    let (g, _) = lsp2.call::<DocSeal>(&p, &[]).unwrap();
+    assert!(g.sealed.starts_with("skeletal:v1:"));
+    assert_eq!(no.shown.lock().unwrap().len(), 1);
+    // A cancelled entry seals nothing.
+    let cancel = Arc::new(Scripted::default());
+    let mut lsp3 = connect_prompted(&kh, Class::Lsp, cancel);
+    let e = lsp3.call::<DocSeal>(&seal(SealHow::Set), &[]).unwrap_err();
+    assert_eq!(code(e), Code::Refused);
 }
 
 /// The panel applet sees state and today's agent runs, can lock, and

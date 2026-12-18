@@ -104,7 +104,10 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         // The panel applet: state and the Lock button, never values.
         Class::Helper => matches!(method, "hello" | "status" | "lock" | "applet.state"),
         // V3: the language server gets metadata only.
-        Class::Lsp => matches!(method, "hello" | "status" | "doc.meta"),
+        Class::Lsp => matches!(
+            method,
+            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved"
+        ),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
     }
@@ -318,6 +321,10 @@ impl Server {
                 _ => {}
             }
         }
+        // It asks with no lock held, so it takes the lock itself.
+        if req.method == DocSeal::NAME {
+            return self.doc_seal(peer, req);
+        }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::apply_pending(&mut *kh, &self.drop_pending);
         match req.method.as_str() {
@@ -389,6 +396,10 @@ impl Server {
             VaultList::NAME => {
                 let _: Empty = req.params()?;
                 ok(id, &kh.vaults()?)
+            }
+            DocSaved::NAME => {
+                let p: DocSavedParams = req.params()?;
+                ok(id, &kh.doc_saved(&p.vault)?)
             }
             DocMetaGet::NAME => {
                 let p: DocMetaParams = req.params()?;
@@ -761,6 +772,48 @@ fn quiet(method: &str) -> bool {
 }
 
 impl Server {
+    /// `doc.seal`: check, ask (the hidden entry, or the replace OK) with no
+    /// lock held, then seal.
+    fn doc_seal(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {
+        let id = req.id;
+        {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            crate::session::apply_pending(&mut *kh, &self.drop_pending);
+        }
+        let p: DocSealParams = req.params()?;
+        // Check first, then ask with no lock held, then seal.
+        let (vault, has_value, recipe) = {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            kh.doc_seal_check(&p)?
+        };
+        let path = format!("{vault}/{}#{}", p.item, p.field);
+        let value = match p.how {
+            SealHow::Set => crate::gesture::ask_value(
+                &*self.prompter,
+                crate::gesture::entry_show(peer, &path, has_value),
+            )?,
+            SealHow::Generate => {
+                if has_value {
+                    crate::gesture::ask(
+                        &*self.prompter,
+                        crate::gesture::replace_show(peer, &path),
+                    )?;
+                }
+                let r = recipe.unwrap_or_default();
+                let v = skel_core::generate::generate(&r)
+                    .map_err(|e| rpc(Code::Invalid, e.to_string()))?;
+                Zeroizing::new(v.as_bytes().to_vec())
+            }
+        };
+        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        ok(
+            id,
+            &DocSealResult {
+                sealed: kh.doc_seal(&p, &value)?,
+            },
+        )
+    }
+
     /// Writes the call's audit entry, plus one line on stderr for the
     /// journal. Who, what, allowed or refused; never values (T7, X-5).
     fn record(

@@ -1,13 +1,20 @@
 //! Talking to skeletald, off the protocol thread (SPEC-005 LSP-1).
 //!
-//! The server asks for a vault file's metadata; a worker thread makes the
-//! blocking call and sends the answer back. skeletald classes this process
-//! as `lsp` (or as an agent, under one) and serves metadata only (V3).
+//! The server asks for a vault file's metadata, a new sealed value, or to
+//! record a save; a worker thread makes the blocking calls, one at a time,
+//! and sends the answers back. skeletald classes this process as `lsp` (or
+//! as an agent, under one) and serves metadata and `doc.*` only (V3).
+//!
+//! A value never passes through here: for "Set value…" skeletald draws its
+//! own prompt and hands back only the sealed text.
 
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
-use skel_proto::methods::{DocMeta, DocMetaGet, DocMetaParams};
+use skel_proto::methods::{
+    DocMeta, DocMetaGet, DocMetaParams, DocSaved, DocSavedParams, DocSavedResult, DocSeal,
+    DocSealParams,
+};
 use skel_proto::{Client, Code};
 
 /// Why there's no metadata.
@@ -21,26 +28,78 @@ pub enum Why {
     Refused,
 }
 
+/// Why a value wasn't sealed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSealed {
+    /// Not there, locked, or not for this editor.
+    Why(Why),
+    /// Cancelled in the prompt (or the prompt was refused): say nothing.
+    Cancelled,
+    /// skeletald said no, and why (its messages never hold a value).
+    Failed(String),
+}
+
 /// What the server can ask of skeletald.
 pub trait Service: Send {
     fn meta(&mut self, vault: &str) -> Result<DocMeta, Why>;
+
+    /// Seals a new value for a field; skeletald asks for it, or makes it.
+    fn seal(&mut self, _: &DocSealParams) -> Result<String, NotSealed> {
+        Err(NotSealed::Why(Why::Unreachable))
+    }
+
+    /// The editor saved a vault file.
+    fn saved(&mut self, _vault: &str) -> Result<DocSavedResult, Why> {
+        Err(Why::Unreachable)
+    }
+}
+
+/// A question for the worker.
+#[derive(Debug)]
+pub enum Job {
+    Meta(String),
+    /// `token` comes back with the answer.
+    Seal(u64, DocSealParams),
+    Saved(String),
 }
 
 /// An answer for the protocol thread.
 #[derive(Debug)]
-pub struct Answer {
-    pub vault: String,
-    pub meta: Result<DocMeta, Why>,
+pub enum Answer {
+    Meta {
+        vault: String,
+        meta: Result<DocMeta, Why>,
+    },
+    Seal {
+        token: u64,
+        sealed: Result<String, NotSealed>,
+    },
+    Saved {
+        saved: Result<DocSavedResult, Why>,
+    },
 }
 
-/// Starts the worker. Questions go in, answers come out.
-pub fn spawn(mut svc: Box<dyn Service>) -> (Sender<String>, Receiver<Answer>) {
-    let (ask_tx, ask_rx) = crossbeam_channel::unbounded::<String>();
+/// Starts the worker. Questions go in, answers come out, in order: a save
+/// asked before a metadata refresh is recorded before it.
+pub fn spawn(mut svc: Box<dyn Service>) -> (Sender<Job>, Receiver<Answer>) {
+    let (ask_tx, ask_rx) = crossbeam_channel::unbounded::<Job>();
     let (ans_tx, ans_rx) = crossbeam_channel::unbounded();
     thread::spawn(move || {
-        for vault in ask_rx {
-            let meta = svc.meta(&vault);
-            if ans_tx.send(Answer { vault, meta }).is_err() {
+        for job in ask_rx {
+            let a = match job {
+                Job::Meta(vault) => Answer::Meta {
+                    meta: svc.meta(&vault),
+                    vault,
+                },
+                Job::Seal(token, p) => Answer::Seal {
+                    token,
+                    sealed: svc.seal(&p),
+                },
+                Job::Saved(vault) => Answer::Saved {
+                    saved: svc.saved(&vault),
+                },
+            };
+            if ans_tx.send(a).is_err() {
                 break;
             }
         }
@@ -69,32 +128,72 @@ impl Skeletald {
         c.hello("skel-lsp", env!("CARGO_PKG_VERSION")).ok()?;
         Some(c)
     }
+
+    fn client(&mut self) -> Result<&mut Client, Why> {
+        if self.client.is_none() {
+            self.client = Skeletald::connect();
+        }
+        self.client.as_mut().ok_or(Why::Unreachable)
+    }
+
+    /// Makes one call; a lost connection starts afresh next time.
+    fn call<M: skel_proto::methods::Method>(&mut self, p: &M::Params) -> Result<M::Result, Fail> {
+        let c = self.client().map_err(Fail::Why)?;
+        match c.call::<M>(p, &[]) {
+            Ok((r, _)) => Ok(r),
+            Err(e)
+                if e.code == Code::Locked.number() || e.code == Code::NotInitialised.number() =>
+            {
+                Err(Fail::Why(Why::Locked))
+            }
+            Err(e) if e.code == Code::Refused.number() => Err(Fail::Refused),
+            Err(e) if e.code == Code::Internal.number() || e.code == Code::Parse.number() => {
+                // Lost the connection, or something odd.
+                self.client = None;
+                Err(Fail::Why(Why::Unreachable))
+            }
+            Err(e) => Err(Fail::Said(e.message)),
+        }
+    }
+}
+
+/// How one call failed.
+enum Fail {
+    Why(Why),
+    Refused,
+    Said(String),
 }
 
 impl Service for Skeletald {
     fn meta(&mut self, vault: &str) -> Result<DocMeta, Why> {
-        if self.client.is_none() {
-            self.client = Skeletald::connect();
-        }
-        let c = self.client.as_mut().ok_or(Why::Unreachable)?;
         let p = DocMetaParams {
             vault: vault.to_owned(),
         };
-        match c.call::<DocMetaGet>(&p, &[]) {
-            Ok((m, _)) => Ok(m),
-            Err(e)
-                if e.code == Code::Locked.number() || e.code == Code::NotInitialised.number() =>
-            {
-                Err(Why::Locked)
-            }
-            Err(e) if e.code == Code::Refused.number() => Err(Why::Refused),
-            Err(_) => {
-                // Lost the connection, or something odd: start afresh
-                // next time.
-                self.client = None;
-                Err(Why::Unreachable)
-            }
+        self.call::<DocMetaGet>(&p).map_err(|f| match f {
+            Fail::Why(w) => w,
+            Fail::Refused => Why::Refused,
+            Fail::Said(_) => Why::Unreachable,
+        })
+    }
+
+    fn seal(&mut self, p: &DocSealParams) -> Result<String, NotSealed> {
+        match self.call::<DocSeal>(p) {
+            Ok(r) => Ok(r.sealed),
+            Err(Fail::Why(w)) => Err(NotSealed::Why(w)),
+            Err(Fail::Refused) => Err(NotSealed::Cancelled),
+            Err(Fail::Said(m)) => Err(NotSealed::Failed(m)),
         }
+    }
+
+    fn saved(&mut self, vault: &str) -> Result<DocSavedResult, Why> {
+        let p = DocSavedParams {
+            vault: vault.to_owned(),
+        };
+        self.call::<DocSaved>(&p).map_err(|f| match f {
+            Fail::Why(w) => w,
+            Fail::Refused => Why::Refused,
+            Fail::Said(_) => Why::Unreachable,
+        })
     }
 }
 
