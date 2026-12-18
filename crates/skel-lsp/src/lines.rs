@@ -1,8 +1,9 @@
 //! Byte offsets to LSP positions and back.
 //!
 //! LSP positions count UTF-16 code units by default; clients may agree to
-//! UTF-8 instead. Lines end at `\n`, `\r\n` or a lone `\r`, as LSP says. Every conversion clamps, so a bad position from a client
-//! never panics the server.
+//! UTF-8 instead. Lines end at `\n`, `\r\n` or a lone `\r`, as LSP says.
+//! Every conversion clamps, so a bad position from a client never panics
+//! the server.
 
 use lsp_types::{Position, Range};
 
