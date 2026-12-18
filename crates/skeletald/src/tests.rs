@@ -157,6 +157,7 @@ fn get(c: &mut Client, path: &str) -> Result<String, skel_proto::RpcError> {
         &ItemGetParams {
             path: path.into(),
             to: GetTo::Pipe,
+            ask: false,
         },
         &[],
     )?;
@@ -1176,9 +1177,22 @@ fn who_may_call_what() {
             "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
         );
         assert_eq!(allowed(Class::Popup, false, m), popup, "popup {m}");
+        // Opened by another program: the same, but no saving.
+        let opened = popup && m != "item.put";
+        assert_eq!(
+            allowed(Class::OpenedPopup, false, m),
+            opened,
+            "opened popup {m}"
+        );
         // V7: root only ever unlocks, whatever it looks like.
         let root = matches!(m, "hello" | "unlock.password");
-        for class in [Class::Terminal, Class::Agent, Class::Popup, Class::Other] {
+        for class in [
+            Class::Terminal,
+            Class::Agent,
+            Class::Popup,
+            Class::OpenedPopup,
+            Class::Other,
+        ] {
             assert_eq!(allowed(class, true, m), root, "root {class:?} {m}");
         }
     }
@@ -1330,6 +1344,7 @@ fn an_unwritable_log_fails_closed() {
             &ItemGetParams {
                 path: "personal/stripe".into(),
                 to: GetTo::Pipe,
+                ask: false,
             },
             &[],
         )
@@ -1361,6 +1376,7 @@ fn a_flood_of_refusals_is_summed_up() {
             &ItemGetParams {
                 path: "personal/x".into(),
                 to: GetTo::Pipe,
+                ask: false,
             },
             &[],
         );
@@ -1381,6 +1397,7 @@ fn a_flood_of_refusals_is_summed_up() {
             &ItemGetParams {
                 path: "personal/x".into(),
                 to: GetTo::Pipe,
+                ask: false,
             },
             &[],
         );
@@ -1471,6 +1488,7 @@ fn the_applet_sees_state_and_can_lock() {
                 &ItemGetParams {
                     path: "personal/x".into(),
                     to: GetTo::Pipe,
+                    ask: false,
                 },
                 &[],
             )
@@ -1519,6 +1537,7 @@ fn gestures_come_from_our_own_window() {
     let to = |to| ItemGetParams {
         path: "personal/stripe".into(),
         to,
+        ask: false,
     };
     for t in [GetTo::Screen, GetTo::Clipboard, GetTo::Pipe] {
         c.call::<ItemGet>(&to(t), &[]).unwrap();
@@ -1579,6 +1598,7 @@ fn gestures_come_from_our_own_window() {
                 &ItemGetParams {
                     path: "personal/keep".into(),
                     to: GetTo::Screen,
+                    ask: false,
                 },
                 &[],
             )
@@ -2204,6 +2224,7 @@ fn codes_come_from_the_sealed_secret() {
             &ItemGetParams {
                 path: path.into(),
                 to: GetTo::Clipboard,
+                ask: false,
             },
             &[],
         )
@@ -2258,6 +2279,7 @@ fn codes_come_from_the_sealed_secret() {
         &ItemGetParams {
             path: "personal/bank#secret".into(),
             to: GetTo::Pipe,
+            ask: false,
         },
         &[],
     );
@@ -2295,6 +2317,7 @@ fn the_popup_leaves_flagged_items_alone() {
     let get = ItemGetParams {
         path: "personal/bank#password".into(),
         to: GetTo::Clipboard,
+        ask: false,
     };
     assert_eq!(
         code(p.call::<ItemGet>(&get, &[]).unwrap_err()),
@@ -2342,6 +2365,7 @@ fn the_popup_copies_and_edits_fields() {
             &ItemGetParams {
                 path: "personal/github".into(),
                 to,
+                ask: false,
             },
             &[],
         )
@@ -2593,6 +2617,7 @@ fn code_settings_and_refusals() {
             &ItemGetParams {
                 path: path.into(),
                 to: GetTo::Clipboard,
+                ask: false,
             },
             &[],
         )
@@ -2701,6 +2726,7 @@ fn code_settings_and_refusals() {
             &ItemGetParams {
                 path: "personal/site#totp".into(),
                 to,
+                ask: false,
             },
             &[],
         )
@@ -2731,4 +2757,80 @@ fn code_settings_and_refusals() {
         code(ask(&mut p, "personal/site#totp").unwrap_err()),
         Code::Refused
     );
+}
+
+/// A popup another program opened (an editor's click on a sealed value)
+/// asks for every copy, even outside a sensitive vault, and saves
+/// nothing. The shortcut's popup asks too when it says so.
+#[test]
+fn an_opened_popup_asks_for_every_copy() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/bank",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let get = |ask| ItemGetParams {
+        path: "personal/bank#password".into(),
+        to: GetTo::Clipboard,
+        ask,
+    };
+
+    let seen = Arc::new(Scripted::default());
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, seen.clone());
+    let hello = o.hello.clone().unwrap();
+    assert_eq!(hello.caller_class, CallerClass::Popup);
+    assert_eq!(
+        hello.features,
+        [skel_proto::methods::EVERY_VALUE_ASKS.to_owned()]
+    );
+    let (_, fds) = o.call::<ItemGet>(&get(false), &[]).unwrap();
+    assert_eq!(&*secret::from_fd(&fds[0]).unwrap(), b"hunter2");
+    let shown = seen.shown.lock().unwrap().clone();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].title, "Copy this value?");
+    // Nor can it take a value, or save.
+    let pipe = ItemGetParams {
+        to: GetTo::Pipe,
+        ..get(false)
+    };
+    assert_eq!(
+        code(o.call::<ItemGet>(&pipe, &[]).unwrap_err()),
+        Code::Refused
+    );
+    let change = ItemPutParams {
+        path: "personal/bank".into(),
+        plain: [("url".to_owned(), "https://x.example".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    assert_eq!(
+        code(o.call::<ItemPut>(&change, &[]).unwrap_err()),
+        Code::Refused
+    );
+
+    // Cancelled: nothing copied.
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Scripted::default()
+    });
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, no);
+    assert_eq!(
+        code(o.call::<ItemGet>(&get(false), &[]).unwrap_err()),
+        Code::Refused
+    );
+
+    // The shortcut's popup copies without asking, unless it asks to.
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    assert!(p.hello.as_ref().unwrap().features.is_empty());
+    p.call::<ItemGet>(&get(false), &[]).unwrap();
+    assert!(seen.shown.lock().unwrap().is_empty());
+    p.call::<ItemGet>(&get(true), &[]).unwrap();
+    assert_eq!(seen.shown.lock().unwrap().len(), 1);
 }

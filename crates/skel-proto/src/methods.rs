@@ -91,6 +91,10 @@ pub struct HelloResult {
 
 method!(Hello, "hello", HelloParams, HelloResult);
 
+/// In [`HelloResult::features`]: every value this caller gets asks with
+/// Skeletal's prompt first (the popup, when another program started it).
+pub const EVERY_VALUE_ASKS: &str = "every-value-asks";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusResult {
@@ -260,6 +264,11 @@ pub struct ItemGetParams {
     pub path: String,
     #[serde(default)]
     pub to: GetTo,
+    /// Ask with Skeletal's prompt even where it wouldn't. The popup sets
+    /// it when it was opened on an item by another program, not by its
+    /// shortcut.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
 }
 
 method!(ItemGet, "item.get", ItemGetParams, ValueResult);

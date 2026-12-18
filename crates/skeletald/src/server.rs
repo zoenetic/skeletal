@@ -86,7 +86,7 @@ fn class_of(c: Class) -> CallerClass {
         Class::Terminal => CallerClass::Terminal,
         Class::Agent => CallerClass::Agent,
         Class::Helper => CallerClass::Helper,
-        Class::Popup => CallerClass::Popup,
+        Class::Popup | Class::OpenedPopup => CallerClass::Popup,
         Class::Other => CallerClass::Other,
     }
 }
@@ -146,6 +146,13 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         Class::Popup => matches!(
             method,
             "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
+        ),
+        // Started by something other than the shortcut (an editor's click
+        // on a sealed value): finds and copies, but every value asks
+        // (gesture.rs), and it changes nothing; edits belong in the editor.
+        Class::OpenedPopup => matches!(
+            method,
+            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code"
         ),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
@@ -384,7 +391,11 @@ impl Server {
                         api: skel_proto::API,
                         caller_class: class_of(peer.class),
                         session_id: session,
-                        features: vec![],
+                        features: if peer.class == Class::OpenedPopup {
+                            vec![skel_proto::methods::EVERY_VALUE_ASKS.into()]
+                        } else {
+                            vec![]
+                        },
                     },
                 )
             }

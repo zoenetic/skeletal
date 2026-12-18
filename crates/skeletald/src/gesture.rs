@@ -256,7 +256,8 @@ fn confirm(
 
 /// The popup (M3, Oz's Q1): the shortcut, a search and Enter are the
 /// gesture for a copy, so a copy asks nothing more. Still asks for a
-/// sensitive vault, and for Show. An item edited outside Skeletal (F3)
+/// sensitive vault, for Show, and for every copy when another program
+/// opened the popup (an editor's click on a sealed value). An item edited outside Skeletal (F3)
 /// isn't handed out at all until a write confirms it.
 fn popup_get(
     kh: &Mutex<Keyholder>,
@@ -293,7 +294,10 @@ fn popup_get(
                 .unwrap_or_else(|e| e.into_inner())
                 .is_sensitive(&vname)
                 .unwrap_or(true);
-            if !sensitive {
+            // Opened by another program, or asked to: no shortcut
+            // press stands behind this copy, so the prompt is the gesture.
+            let always = p.ask || peer.class == Class::OpenedPopup;
+            if !sensitive && !always {
                 return Ok(Need::Nothing);
             }
             ask(confirm(
@@ -338,7 +342,9 @@ pub fn need(
         })
     };
     match req.method.as_str() {
-        ItemGet::NAME | ItemCode::NAME if peer.class == Class::Popup => {
+        ItemGet::NAME | ItemCode::NAME
+            if matches!(peer.class, Class::Popup | Class::OpenedPopup) =>
+        {
             let p: ItemGetParams = req.params()?;
             if locked() {
                 return Err(locked_err());
