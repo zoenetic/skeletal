@@ -940,16 +940,11 @@ pub fn ask_value(
     }
 }
 
-/// Asks a yes or no. `Ok(false)` when you said no or closed the window;
-/// an error when it couldn't ask.
-pub fn ask_yes(prompter: &dyn Prompter, show: Show) -> Result<bool, RpcError> {
-    let no = show
-        .choices
-        .first()
-        .map(|c| c.id.clone())
-        .unwrap_or_default();
+/// Asks a yes or no. `Ok(true)` only for the `yes` choice; `Ok(false)` for
+/// anything else or a closed window; an error when it couldn't ask.
+pub fn ask_yes(prompter: &dyn Prompter, show: Show, yes: &str) -> Result<bool, RpcError> {
     match prompter.ask(show) {
-        Ok(c) => Ok(c != no),
+        Ok(c) => Ok(c == yes),
         Err(NoAnswer::Dismissed) => Ok(false),
         Err(e) => Err(not_asked(e)),
     }

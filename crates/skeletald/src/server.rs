@@ -766,7 +766,10 @@ fn agent_name(e: &skel_core::audit::Entry) -> String {
     }
 }
 
-/// Calls too routine to log when they succeed.
+/// Allowed calls not written to the audit log (refusals always are).
+/// `doc.meta` runs on every open and save in an editor and gives names
+/// and ages only: a deliberate exception, written into SPEC-003's Audit
+/// section for Oz to confirm.
 fn quiet(method: &str) -> bool {
     matches!(method, "hello" | "status" | "doc.meta")
 }
@@ -801,6 +804,7 @@ impl Server {
                     && !crate::gesture::ask_yes(
                         &*self.prompter,
                         crate::gesture::replace_show(peer, &path),
+                        "replace",
                     )?
                 {
                     return cancelled();

@@ -131,7 +131,8 @@ struct Pending {
 #[derive(Clone)]
 struct Flags(Arc<Mutex<Option<Pending>>>);
 
-#[derive(Debug, Clone)]
+// `Debug` by hand: `Typed` holds what you typed, which never prints.
+#[derive(Clone)]
 enum Message {
     Choose(usize),
     Close,
@@ -145,6 +146,20 @@ enum Message {
     Typed(String),
     /// Show or hide what's in the field.
     Reveal,
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Message::Choose(i) => write!(f, "Choose({i})"),
+            Message::Close => f.write_str("Close"),
+            Message::Focused => f.write_str("Focused"),
+            Message::Key => f.write_str("Key"),
+            Message::KeyOnSafe(on) => write!(f, "KeyOnSafe({on})"),
+            Message::Typed(_) => f.write_str("Typed(..)"),
+            Message::Reveal => f.write_str("Reveal"),
+        }
+    }
 }
 
 struct Prompt {
