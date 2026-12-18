@@ -257,8 +257,9 @@ fn confirm(
 /// The popup (M3, Oz's Q1): the shortcut, a search and Enter are the
 /// gesture for a copy, so a copy asks nothing more. Still asks for a
 /// sensitive vault, for Show, and for every copy when another program
-/// opened the popup (an editor's click on a sealed value). An item edited outside Skeletal (F3)
-/// isn't handed out at all until a write confirms it.
+/// opened the popup (an editor's click on a sealed value). An item
+/// edited outside Skeletal (F3) isn't handed out at all until a write
+/// confirms it, and is refused before anyone is asked.
 fn popup_get(
     kh: &Mutex<Keyholder>,
     peer: &Peer,
