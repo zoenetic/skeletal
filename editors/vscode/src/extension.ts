@@ -50,8 +50,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 }
 
 // (Re)starts the server. A missing or crashing `skel-lsp` gets a warning,
-// not a half-started extension.
-async function restart(): Promise<void> {
+// not a half-started extension. Calls run one at a time, so two restarts
+// (the command, a setting change, activation) can't leave two servers.
+let restarting: Promise<void> = Promise.resolve();
+function restart(): Promise<void> {
+  restarting = restarting.then(doRestart, doRestart);
+  return restarting;
+}
+
+async function doRestart(): Promise<void> {
   const old = client;
   client = undefined;
   await old?.stop().catch(() => undefined);
@@ -72,6 +79,7 @@ async function restart(): Promise<void> {
 }
 
 export async function deactivate(): Promise<void> {
+  await restarting.catch(() => undefined);
   await client?.stop();
   client = undefined;
 }
