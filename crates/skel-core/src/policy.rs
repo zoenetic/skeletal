@@ -40,6 +40,9 @@ pub enum Class {
     /// One of Skeletal's own desktop helpers (the panel applet), started
     /// from its installed path. Sees state and can lock; never values.
     Helper,
+    /// The language server (`skel-lsp`), started from its installed path
+    /// by an editor. Gets file metadata only, never values (V3).
+    Lsp,
     Other,
 }
 
@@ -119,7 +122,8 @@ pub fn is_agent_program(p: &Proc) -> bool {
 
 /// `caller` is the connecting process, `ancestors` its parents up to init.
 /// `orphaned`: the caller's parent is init or a user service manager.
-/// `helper_exes`: installed paths of Skeletal's desktop helpers.
+/// `helper_exes`: installed paths of Skeletal's desktop helpers and its
+/// language server (`skel-lsp`, which gets its own class).
 pub fn classify(
     caller: &Proc,
     ancestors: &[Proc],
@@ -137,7 +141,11 @@ pub fn classify(
             .iter()
             .any(|h| !h.is_empty() && *h == caller.exe)
     {
-        Class::Helper
+        if base(&caller.exe) == "skel-lsp" {
+            Class::Lsp
+        } else {
+            Class::Helper
+        }
     } else {
         Class::Other
     }
@@ -171,6 +179,15 @@ mod tests {
         // Started by an agent, it's the agent.
         let agent = p("/usr/bin/claude", &["claude"]);
         assert_eq!(c(&applet, std::slice::from_ref(&agent)), Class::Agent);
+        // The language server has its own class, from its installed path.
+        let helpers = vec!["/usr/libexec/skel-lsp".to_string()];
+        let lsp = p("/usr/libexec/skel-lsp", &["skel-lsp"]);
+        let editor = p("/usr/bin/nvim", &["nvim"]);
+        let c = |me: &Proc, up: &[Proc]| classify(me, up, SKEL, &helpers, false);
+        assert_eq!(c(&lsp, std::slice::from_ref(&editor)), Class::Lsp);
+        assert_eq!(c(&lsp, std::slice::from_ref(&agent)), Class::Agent);
+        let fake = p("/tmp/skel-lsp", &["skel-lsp"]);
+        assert_eq!(c(&fake, std::slice::from_ref(&editor)), Class::Other);
         let mut hidden = applet.clone();
         hidden.unreadable = true;
         assert_eq!(c(&hidden, std::slice::from_ref(&panel)), Class::Other);
@@ -400,7 +417,7 @@ pub mod run {
                     scrub: true,
                 }
             }
-            Class::Helper | Class::Other => {
+            Class::Helper | Class::Lsp | Class::Other => {
                 Decision::Refused("only the skel command can run things".into())
             }
         }

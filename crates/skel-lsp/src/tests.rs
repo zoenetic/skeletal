@@ -7,7 +7,10 @@ use std::time::Duration;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
 
+use skel_proto::methods::{DocField, DocMeta, DocRef};
+
 use crate::server;
+use crate::service::{Offline, Service, Why};
 
 const SEALED: &str = "skeletal:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
@@ -28,9 +31,13 @@ struct Client {
 
 impl Client {
     fn start(caps: Value) -> Client {
+        Client::start_with(caps, Box::new(Offline))
+    }
+
+    fn start_with(caps: Value, svc: Box<dyn Service>) -> Client {
         let (server, client) = Connection::memory();
         let handle = thread::spawn(move || {
-            let _ = server::run(server);
+            let _ = server::run(server, svc);
         });
         let mut c = Client {
             conn: client,
@@ -89,6 +96,17 @@ impl Client {
         self.send(Notification::new(method.to_owned(), params).into());
     }
 
+    /// Waits for a message from the server with this method.
+    fn wait_for(&mut self, method: &str) -> Value {
+        loop {
+            match self.recv() {
+                Message::Notification(n) if n.method == method => return n.params,
+                Message::Request(r) if r.method == method => return r.params,
+                _ => {}
+            }
+        }
+    }
+
     /// The next diagnostics published.
     fn diagnostics(&mut self) -> Value {
         loop {
@@ -131,19 +149,174 @@ fn clean_vault_has_no_diagnostics() {
     c.shutdown();
 }
 
+/// A skeletald stand-in with one vault.
+struct Fake(Result<DocMeta, Why>);
+
+impl Service for Fake {
+    fn meta(&mut self, _: &str) -> Result<DocMeta, Why> {
+        self.0.clone()
+    }
+}
+
+fn fake_meta(time: i64) -> DocMeta {
+    DocMeta {
+        known: true,
+        name: Some("personal".into()),
+        sensitive: false,
+        fields: vec![DocField {
+            item: "github".into(),
+            field: "password".into(),
+            version: 4,
+            time,
+            device: "laptop".into(),
+            versions: 4,
+        }],
+        flagged: vec!["github".into()],
+        refs: vec![DocRef {
+            vault: "personal".into(),
+            item: "github".into(),
+            item_type: "login".into(),
+            fields: vec!["password".into(), "username".into()],
+        }],
+    }
+}
+
+fn refreshing() -> Value {
+    json!({ "workspace": { "inlayHint": { "refreshSupport": true } } })
+}
+
+fn hints(c: &mut Client) -> Value {
+    c.request(
+        "textDocument/inlayHint",
+        json!({ "textDocument": { "uri": URI },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 99, "character": 0 } } }),
+    )
+}
+
+#[test]
+fn pills_show_age_and_strength_from_skeletald() {
+    let three_days = crate::service::now() - 3 * 86_400 - 60;
+    let mut c = Client::start_with(refreshing(), Box::new(Fake(Ok(fake_meta(three_days)))));
+    let text = vault();
+    c.open(URI, &text);
+    c.wait_for("workspace/inlayHint/refresh");
+    let h = hints(&mut c);
+    assert_eq!(
+        h[0]["label"],
+        format!("{} · set · 3 days ago", server::PILL)
+    );
+
+    // A generated field says its strength instead of "set".
+    let generated = text.replace(
+        &format!("password (sealed)\"{SEALED}\"\n"),
+        &format!(
+            "password (sealed)\"{SEALED}\" {{\n        generate length=20 sets=\"digits\"\n    }}\n"
+        ),
+    );
+    c.notify(
+        "textDocument/didChange",
+        json!({ "textDocument": { "uri": URI, "version": 2 }, "contentChanges": [{ "text": generated }] }),
+    );
+    c.diagnostics();
+    let h = hints(&mut c);
+    assert_eq!(
+        h[0]["label"],
+        format!("{} · 66 bits · 3 days ago", server::PILL)
+    );
+
+    // Hover: when, where, how many kept; flagged items say so.
+    let field = c.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": URI }, "position": { "line": 3, "character": 6 } }),
+    );
+    let v = field["contents"]["value"].as_str().unwrap_or("");
+    assert!(v.contains("**password** · sealed"), "{v}");
+    assert!(
+        v.contains("Set 3 days ago on laptop · 4 versions kept"),
+        "{v}"
+    );
+    assert!(v.contains("Recipe: about 66 bits"), "{v}");
+    let item = c.request(
+        "textDocument/hover",
+        json!({ "textDocument": { "uri": URI }, "position": { "line": 2, "character": 2 } }),
+    );
+    let v = item["contents"]["value"].as_str().unwrap_or("");
+    assert!(
+        v.contains("**github** · login") && v.contains("Edited outside Skeletal"),
+        "{v}"
+    );
+    assert!(!v.contains(SEALED));
+    c.shutdown();
+}
+
+#[test]
+fn locked_or_absent_skeletald_says_locked() {
+    for why in [Why::Locked, Why::Unreachable] {
+        let mut c = Client::start_with(refreshing(), Box::new(Fake(Err(why))));
+        c.open(URI, &vault());
+        if why == Why::Unreachable {
+            let m = c.wait_for("window/showMessage");
+            assert!(
+                m["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("isn't running"))
+            );
+        }
+        c.wait_for("workspace/inlayHint/refresh");
+        assert_eq!(
+            hints(&mut c)[0]["label"],
+            format!("{} · locked", server::PILL)
+        );
+        c.shutdown();
+    }
+    // Refused (an agent's editor): parse-only, bare mask.
+    let mut c = Client::start_with(refreshing(), Box::new(Fake(Err(Why::Refused))));
+    c.open(URI, &vault());
+    c.wait_for("workspace/inlayHint/refresh");
+    assert_eq!(hints(&mut c)[0]["label"], server::PILL);
+    c.shutdown();
+}
+
+#[test]
+fn ref_paths_complete_from_skeletald() {
+    let mut c = Client::start_with(refreshing(), Box::new(Fake(Ok(fake_meta(0)))));
+    let text = vault() + "env \"x\" {\n    value (ref)\"pers\"\n}\n";
+    c.open(URI, &text);
+    c.wait_for("workspace/inlayHint/refresh");
+    let items = c.request(
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": URI }, "position": { "line": 7, "character": 20 } }),
+    );
+    let labels: Vec<_> = items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| i["label"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        labels,
+        ["personal/github#password", "personal/github#username"]
+    );
+    assert_eq!(
+        items[0]["textEdit"]["range"],
+        json!({ "start": { "line": 7, "character": 16 }, "end": { "line": 7, "character": 20 } })
+    );
+    c.shutdown();
+}
+
 #[test]
 fn pills_tokens_outline_and_folding() {
     let mut c = Client::start(json!({}));
     let text = vault();
     c.open(URI, &text);
 
-    let hints = c.request(
-        "textDocument/inlayHint",
-        json!({ "textDocument": { "uri": URI },
-                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 99, "character": 0 } } }),
-    );
+    let hints = hints(&mut c);
     assert_eq!(hints.as_array().map(Vec::len), Some(1));
-    assert_eq!(hints[0]["label"], server::PILL);
+    assert!(
+        hints[0]["label"]
+            .as_str()
+            .is_some_and(|l| l.starts_with(server::PILL))
+    );
     assert_eq!(hints[0]["position"], json!({ "line": 3, "character": 13 }));
 
     let toks = c.request("textDocument/semanticTokens/full", Client::doc(URI));
@@ -266,13 +439,14 @@ fn utf8_positions_when_offered() {
 #[test]
 fn canary_never_leaves_the_server() {
     const CANARY: &str = "CANARY-hunter2-7f3a9";
-    let mut c = Client::start(json!({}));
+    let mut c = Client::start_with(refreshing(), Box::new(Fake(Ok(fake_meta(0)))));
     let text = vault().replace(
         "username \"oz\"",
         &format!("username \"oz\"\n    totp \"{CANARY}\""),
     );
     let d = c.open(URI, &text);
     assert!(d.to_string().contains("SKEL-W101"), "{d}");
+    c.wait_for("workspace/inlayHint/refresh");
     for m in [
         "textDocument/documentSymbol",
         "textDocument/foldingRange",
@@ -287,6 +461,10 @@ fn canary_never_leaves_the_server() {
     );
     for line in 0..8 {
         for character in [0, 4, 10, 20] {
+            c.request(
+                "textDocument/hover",
+                json!({ "textDocument": { "uri": URI }, "position": { "line": line, "character": character } }),
+            );
             c.request(
                 "textDocument/completion",
                 json!({ "textDocument": { "uri": URI }, "position": { "line": line, "character": character } }),

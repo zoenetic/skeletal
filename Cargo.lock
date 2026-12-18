@@ -1499,13 +1499,16 @@ dependencies = [
 name = "skel-lsp"
 version = "0.0.1"
 dependencies = [
+ "crossbeam-channel",
  "kdl",
  "log",
  "lsp-server",
  "lsp-types",
+ "rustix",
  "serde",
  "serde_json",
  "skel-core",
+ "skel-proto",
 ]
 
 [[package]]

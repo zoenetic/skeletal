@@ -80,6 +80,9 @@ pub struct SealedSpan {
     pub end: usize,
     /// Where the string itself starts (after `(sealed)`).
     pub text_start: usize,
+    /// The item and field it belongs to, when it sits in one.
+    pub item: Option<String>,
+    pub field: Option<String>,
 }
 
 /// One node for the outline and folding.
@@ -103,6 +106,8 @@ pub struct Analysis {
     pub parsed: Option<Parsed>,
     pub outline: Vec<Outline>,
     pub sealed: Vec<SealedSpan>,
+    /// The `vault` node's `id`, read even when the rest doesn't check out.
+    pub vault_id: Option<String>,
 }
 
 impl Analysis {
@@ -114,6 +119,7 @@ impl Analysis {
             parsed: None,
             outline: Vec::new(),
             sealed: Vec::new(),
+            vault_id: None,
         };
         if text.len() > BIG_FILE {
             a.mode = Mode::TooBig;
@@ -131,6 +137,15 @@ impl Analysis {
             .and_then(|t| t.nodes().first())
             .map(|n| n.name().value().to_owned());
         a.kind = root.as_deref().and_then(FileKind::from_root);
+        if a.kind == Some(FileKind::Vault) {
+            a.vault_id = tree
+                .as_ref()
+                .and_then(|t| t.nodes().first())
+                .and_then(|n| n.get("id"))
+                .and_then(|v| v.as_string())
+                .filter(|id| format::is_vault_id(id))
+                .map(str::to_owned);
+        }
 
         if claim == Claim::SkelKdl
             && tree.is_some()
@@ -333,15 +348,45 @@ fn outline(text: &str, n: &KdlNode) -> Outline {
 }
 
 fn collect_sealed(text: &str, doc: &KdlDocument, out: &mut Vec<SealedSpan>) {
+    // Items are top-level nodes named by their first argument; fields are
+    // their children.
     for n in doc.nodes() {
+        let item = first_string(n);
+        for f in n.children().map(|c| c.nodes()).unwrap_or_default() {
+            for e in f.entries() {
+                if let Some(mut s) = sealed_span(text, e) {
+                    s.item = item.clone();
+                    s.field = Some(f.name().value().to_owned());
+                    out.push(s);
+                }
+            }
+            // Deeper nodes (a recipe) hold no sealed values in a valid
+            // file, but a broken one might: still pill them.
+            if let Some(c) = f.children() {
+                collect_any(text, c, out);
+            }
+        }
         for e in n.entries() {
             if let Some(s) = sealed_span(text, e) {
                 out.push(s);
             }
         }
+    }
+}
+
+fn collect_any(text: &str, doc: &KdlDocument, out: &mut Vec<SealedSpan>) {
+    for n in doc.nodes() {
+        out.extend(n.entries().iter().filter_map(|e| sealed_span(text, e)));
         if let Some(c) = n.children() {
-            collect_sealed(text, c, out);
+            collect_any(text, c, out);
         }
+    }
+}
+
+fn first_string(n: &KdlNode) -> Option<String> {
+    match n.entries().first().map(|e| (e.name(), e.value())) {
+        Some((None, KdlValue::String(s))) => Some(s.clone()),
+        _ => None,
     }
 }
 
@@ -362,6 +407,8 @@ fn sealed_span(text: &str, e: &KdlEntry) -> Option<SealedSpan> {
         start,
         end,
         text_start,
+        item: None,
+        field: None,
     })
 }
 
@@ -436,6 +483,8 @@ mod tests {
         assert!(VAULT[s.start..].starts_with("(sealed)\"skeletal:v1:"));
         assert!(VAULT[..s.end].ends_with("AA\""));
         assert_eq!(&VAULT[s.text_start..s.text_start + 1], "\"");
+        assert_eq!(s.item.as_deref(), Some("github"));
+        assert_eq!(s.field.as_deref(), Some("password"));
         let names: Vec<_> = a.outline.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["vault", "github", "bank"]);
         assert_eq!(a.outline[1].detail.as_deref(), Some("login"));

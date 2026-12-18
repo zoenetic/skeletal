@@ -2,6 +2,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -142,12 +143,14 @@ fn main() {
         });
     }
     // The panel applet, installed next to us, may see state and lock.
-    let helper_exes: Vec<String> = std::env::current_exe()
+    // So may the language server, for file metadata (its own class).
+    let here = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("skel-applet")))
-        .and_then(|p| p.canonicalize().ok())
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let helper_exes: Vec<String> = ["skel-applet", "skel-lsp"]
+        .iter()
+        .filter_map(|n| here.as_ref()?.join(n).canonicalize().ok())
         .map(|p| p.display().to_string())
-        .into_iter()
         .collect();
     let server = Server {
         keyholder,

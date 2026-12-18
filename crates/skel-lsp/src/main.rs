@@ -8,6 +8,7 @@ mod analysis;
 mod complete;
 mod lines;
 mod server;
+mod service;
 #[cfg(test)]
 mod tests;
 
@@ -48,8 +49,10 @@ fn guard() {
 fn main() -> ExitCode {
     guard();
     let mut args = std::env::args().skip(1);
+    let mut offline = false;
     match args.next().as_deref() {
         None | Some("--stdio") => {}
+        Some("--offline") => offline = true,
         Some("--version") => {
             #[allow(clippy::print_stdout)]
             {
@@ -60,13 +63,18 @@ fn main() -> ExitCode {
         Some(_) => {
             #[allow(clippy::print_stderr)]
             {
-                eprintln!("usage: skel-lsp [--stdio | --version]");
+                eprintln!("usage: skel-lsp [--stdio | --offline | --version]");
             }
             return ExitCode::from(2);
         }
     }
     let (conn, io) = lsp_server::Connection::stdio();
-    let result = server::run(conn);
+    let svc: Box<dyn service::Service> = if offline {
+        Box::new(service::Offline)
+    } else {
+        Box::new(service::Skeletald::default())
+    };
+    let result = server::run(conn, svc);
     let _ = io.join();
     match result {
         Ok(()) => ExitCode::SUCCESS,

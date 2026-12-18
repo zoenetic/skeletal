@@ -86,6 +86,7 @@ fn class_of(c: Class) -> CallerClass {
         Class::Terminal => CallerClass::Terminal,
         Class::Agent => CallerClass::Agent,
         Class::Helper => CallerClass::Helper,
+        Class::Lsp => CallerClass::Lsp,
         Class::Other => CallerClass::Other,
     }
 }
@@ -102,6 +103,8 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         Class::Agent => matches!(method, "hello" | "status" | "run.prepare"),
         // The panel applet: state and the Lock button, never values.
         Class::Helper => matches!(method, "hello" | "status" | "lock" | "applet.state"),
+        // V3: the language server gets metadata only.
+        Class::Lsp => matches!(method, "hello" | "status" | "doc.meta"),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
     }
@@ -386,6 +389,10 @@ impl Server {
             VaultList::NAME => {
                 let _: Empty = req.params()?;
                 ok(id, &kh.vaults()?)
+            }
+            DocMetaGet::NAME => {
+                let p: DocMetaParams = req.params()?;
+                ok(id, &kh.doc_meta(&p.vault)?)
             }
             ItemList::NAME => {
                 let p: ItemListParams = req.params()?;
@@ -750,7 +757,7 @@ fn agent_name(e: &skel_core::audit::Entry) -> String {
 
 /// Calls too routine to log when they succeed.
 fn quiet(method: &str) -> bool {
-    matches!(method, "hello" | "status")
+    matches!(method, "hello" | "status" | "doc.meta")
 }
 
 impl Server {
