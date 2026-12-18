@@ -2834,3 +2834,99 @@ fn an_opened_popup_asks_for_every_copy() {
     p.call::<ItemGet>(&get(true), &[]).unwrap();
     assert_eq!(seen.shown.lock().unwrap().len(), 1);
 }
+
+/// The other paths an opened popup has: a 2FA code asks (and a cancel
+/// gives nothing), Show asks, and an item changed outside Skeletal is
+/// refused before anyone is asked.
+#[test]
+fn an_opened_popup_asks_for_codes_and_shows_too() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/bank",
+        Some("totp"),
+        None,
+        &[("secret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")],
+    )
+    .unwrap();
+    put(
+        &mut t,
+        "personal/mail",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let at = |path: &str, to| ItemGetParams {
+        path: path.into(),
+        to,
+        ask: false,
+    };
+
+    let seen = Arc::new(Scripted::default());
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, seen.clone());
+    let (_, fds) = o
+        .call::<ItemCode>(&at("personal/bank#secret", GetTo::Clipboard), &[])
+        .unwrap();
+    assert_eq!(secret::from_fd(&fds[0]).unwrap().len(), 6);
+    o.call::<ItemGet>(&at("personal/mail#password", GetTo::Screen), &[])
+        .unwrap();
+    let titles: Vec<String> = seen
+        .shown
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.title.clone())
+        .collect();
+    assert_eq!(titles, ["Copy this 2FA code?", "Show this value?"]);
+
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Scripted::default()
+    });
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, no);
+    assert_eq!(
+        code(
+            o.call::<ItemCode>(&at("personal/bank#secret", GetTo::Clipboard), &[])
+                .unwrap_err()
+        ),
+        Code::Refused
+    );
+
+    // Missing, or changed outside Skeletal (F3): refused, and nobody is
+    // asked.
+    let seen = Arc::new(Scripted::default());
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, seen.clone());
+    assert_eq!(
+        code(
+            o.call::<ItemGet>(&at("personal/none#password", GetTo::Clipboard), &[])
+                .unwrap_err()
+        ),
+        Code::NotFound
+    );
+    assert!(seen.shown.lock().unwrap().is_empty());
+    let f = home.0.join("personal.skel.kdl");
+    let flag = ItemPutParams {
+        path: "personal/mail".into(),
+        plain: [("url".to_owned(), "https://mail.example".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&flag, &[]).unwrap();
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("mail.example", "mail-example.evil")).unwrap();
+    let seen = Arc::new(Scripted::default());
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, seen.clone());
+    for to in [GetTo::Clipboard, GetTo::Screen] {
+        assert_eq!(
+            code(
+                o.call::<ItemGet>(&at("personal/mail#password", to), &[])
+                    .unwrap_err()
+            ),
+            Code::Tampered
+        );
+    }
+    assert!(seen.shown.lock().unwrap().is_empty());
+}

@@ -275,6 +275,25 @@ fn popup_get(
             rules: None,
         })
     };
+    if p.to != GetTo::Pipe {
+        // Missing, or changed outside Skeletal: refused before anyone is
+        // asked, not after a prompt that can't lead anywhere.
+        let (vault, item, _) = crate::vault::split_path(&p.path)?;
+        let info = kh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .item_info(&vault, &item)?;
+        let Some(info) = info else {
+            return Err(rpc(Code::NotFound, format!("no item `{vault}/{item}`")));
+        };
+        if info.flagged {
+            return Err(rpc(
+                Code::Tampered,
+                format!("`{vault}/{item}` was changed outside Skeletal"),
+            )
+            .fix("check it in your editor"));
+        }
+    }
     match p.to {
         GetTo::Pipe => Err(rpc(
             Code::Refused,
