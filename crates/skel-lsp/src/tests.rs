@@ -388,6 +388,43 @@ fn completion_in_an_item() {
     c.shutdown();
 }
 
+/// Completion works on text that isn't valid KDL yet: an unclosed item,
+/// an unterminated `sets="…`.
+#[test]
+fn completion_on_half_typed_text() {
+    let mut c = Client::start(json!({}));
+    let head = "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\nlogin \"x\" {\n    username \"u\"\n    ";
+    c.open(URI, head);
+    let labels = |v: Value| -> Vec<String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| i["label"].as_str().unwrap_or("").to_owned())
+            .collect()
+    };
+    let items = c.request(
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": URI }, "position": { "line": 4, "character": 4 } }),
+    );
+    assert_eq!(labels(items), ["password", "url", "totp", "notes"]);
+
+    let text = format!("{head}password {{\n        generate sets=\"letters ");
+    c.notify(
+        "textDocument/didChange",
+        json!({ "textDocument": { "uri": URI, "version": 2 }, "contentChanges": [{ "text": text }] }),
+    );
+    c.diagnostics();
+    let items = c.request(
+        "textDocument/completion",
+        json!({ "textDocument": { "uri": URI }, "position": { "line": 5, "character": 30 } }),
+    );
+    assert_eq!(
+        labels(items),
+        ["letters", "lower", "upper", "digits", "symbols"]
+    );
+    c.shutdown();
+}
+
 #[test]
 fn lockfile_is_read_only_and_others_are_ignored() {
     let mut c = Client::start(json!({}));
@@ -469,6 +506,41 @@ fn canary_never_leaves_the_server() {
                 "textDocument/completion",
                 json!({ "textDocument": { "uri": URI }, "position": { "line": line, "character": character } }),
             );
+        }
+    }
+    // The same secret as a block node's first argument, and half typed.
+    for (v, bad) in [
+        (
+            3,
+            text.replace(
+                &format!("totp \"{CANARY}\""),
+                &format!("totp \"{CANARY}\" {{\n    }}"),
+            ),
+        ),
+        (
+            4,
+            text.replace(&format!("totp \"{CANARY}\""), &format!("totp \"{CANARY}")),
+        ),
+    ] {
+        c.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": URI, "version": v }, "contentChanges": [{ "text": bad }] }),
+        );
+        c.diagnostics();
+        for m in [
+            "textDocument/documentSymbol",
+            "textDocument/foldingRange",
+            "textDocument/semanticTokens/full",
+        ] {
+            c.request(m, Client::doc(URI));
+        }
+        for line in 0..8 {
+            for character in [0, 4, 10, 20] {
+                c.request(
+                    "textDocument/completion",
+                    json!({ "textDocument": { "uri": URI }, "position": { "line": line, "character": character } }),
+                );
+            }
         }
     }
     let seen = c.seen.join("\n");
