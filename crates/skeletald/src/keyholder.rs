@@ -324,8 +324,40 @@ impl Keyholder {
             flagged: Vec::new(),
             refs: Vec::new(),
         };
+        // An id that isn't one of your vaults (a fresh clone, someone
+        // else's file) learns nothing, not even your other vaults' names.
+        let Some(this) = u.vaults.values_mut().find(|v| v.id == vault_id) else {
+            return Ok(meta);
+        };
+        this.refresh(&home)?;
+        meta.known = true;
+        meta.name = Some(this.name.clone());
+        meta.sensitive = sensitive.contains(&this.id);
+        meta.flagged = this.flagged.iter().cloned().collect();
+        for it in this.items() {
+            for f in &it.fields {
+                let key = format!("{}#{}", it.name, f.name);
+                let Some(&version) = this.state.versions.get(&key) else {
+                    continue;
+                };
+                let (time, device) = this.write_info(&key, version);
+                let kept = this.history.versions(&it.name, &f.name).len() as u32 + 1;
+                meta.fields.push(DocField {
+                    item: it.name.clone(),
+                    field: f.name.clone(),
+                    version,
+                    time,
+                    device,
+                    versions: kept,
+                });
+            }
+        }
+        // `(ref)` targets: names only, never from a sensitive vault other
+        // than this one. A vault that won't load is left out, not fatal.
         for v in u.vaults.values_mut() {
-            v.refresh(&home)?;
+            if v.id != vault_id && (sensitive.contains(&v.id) || v.refresh(&home).is_err()) {
+                continue;
+            }
             for it in v.items() {
                 meta.refs.push(DocRef {
                     vault: v.name.clone(),
@@ -333,31 +365,6 @@ impl Keyholder {
                     item_type: it.kind.as_str().to_owned(),
                     fields: it.fields.iter().map(|f| f.name.clone()).collect(),
                 });
-            }
-            if v.id != vault_id {
-                continue;
-            }
-            meta.known = true;
-            meta.name = Some(v.name.clone());
-            meta.sensitive = sensitive.contains(&v.id);
-            meta.flagged = v.flagged.iter().cloned().collect();
-            for it in v.items() {
-                for f in &it.fields {
-                    let key = format!("{}#{}", it.name, f.name);
-                    let Some(&version) = v.state.versions.get(&key) else {
-                        continue;
-                    };
-                    let (time, device) = v.write_info(&key, version);
-                    let kept = v.history.versions(&it.name, &f.name).len() as u32 + 1;
-                    meta.fields.push(DocField {
-                        item: it.name.clone(),
-                        field: f.name.clone(),
-                        version,
-                        time,
-                        device,
-                        versions: kept,
-                    });
-                }
             }
         }
         Ok(meta)

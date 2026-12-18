@@ -1471,7 +1471,7 @@ fn the_language_server_gets_metadata_only() {
 
     let mut lsp = connect(&kh, Class::Lsp);
     let (m, _) = lsp
-        .call::<DocMetaGet>(&DocMetaParams { vault: id }, &[])
+        .call::<DocMetaGet>(&DocMetaParams { vault: id.clone() }, &[])
         .unwrap();
     assert!(m.known);
     assert_eq!(m.name.as_deref(), Some("personal"));
@@ -1498,6 +1498,14 @@ fn the_language_server_gets_metadata_only() {
         )
         .unwrap();
     assert!(!m.known && m.fields.is_empty() && m.name.is_none());
+    // Not even the names of your vaults' items (a fresh clone, E7).
+    assert!(m.refs.is_empty() && m.flagged.is_empty());
+    // A sensitive vault's names go only to its own files.
+    kh.lock().unwrap().set_sensitive("personal", true).unwrap();
+    let (m, _) = lsp
+        .call::<DocMetaGet>(&DocMetaParams { vault: id.clone() }, &[])
+        .unwrap();
+    assert!(m.sensitive && m.refs.len() == 1);
 
     // Never values.
     let refused = lsp
