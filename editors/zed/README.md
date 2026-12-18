@@ -8,7 +8,7 @@ Edit your Skeletal vault files (`*.skel.kdl`, `skeletal.kdl`) in Zed with `skel-
 
 The extension holds no secrets and no logic of its own. It finds `skel-lsp` on your `PATH`.
 
-Zed looks on the `PATH` of the project's shell environment, which a project can change (direnv, a dev shell). The server sees every vault file you open, so the extension refuses a `skel-lsp` inside the project folder, or one that isn't a full path, and says why. A project environment that points `PATH` at a `skel-lsp` somewhere else is still trusted, so only enable direnv or a dev shell for projects you trust.
+Zed looks on the `PATH` of the project's shell environment, which a project can change (direnv, a dev shell). The server sees every vault file you open, so the extension refuses a `skel-lsp` inside the project folder, or one that isn't a full path, and says why. A path with `..` in it is refused too. Zed's extensions can't resolve symlinks, so a link outside the project that points back into it isn't caught. A project environment that points `PATH` at a `skel-lsp` somewhere else is still trusted, so only enable direnv or a dev shell for projects you trust.
 
 ## What Zed can't do yet
 
