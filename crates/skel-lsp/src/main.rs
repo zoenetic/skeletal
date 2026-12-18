@@ -7,6 +7,7 @@
 mod analysis;
 mod complete;
 mod lines;
+mod nav;
 mod server;
 mod service;
 #[cfg(test)]

@@ -85,6 +85,16 @@ pub struct SealedSpan {
     pub field: Option<String>,
 }
 
+/// A `(ref)"vault/item#field"` value in the file, for navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefSpan {
+    /// The string, quotes included (after `(ref)`).
+    pub start: usize,
+    pub end: usize,
+    /// What it says, unparsed.
+    pub path: String,
+}
+
 /// A field of an item, for code actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldSpan {
@@ -126,6 +136,9 @@ pub struct Analysis {
     pub fields: Vec<FieldSpan>,
     /// The `vault` node's `id`, read even when the rest doesn't check out.
     pub vault_id: Option<String>,
+    /// The vault's name, from the file's `vault` node.
+    pub vault_name: Option<String>,
+    pub refs: Vec<RefSpan>,
 }
 
 impl Analysis {
@@ -139,6 +152,8 @@ impl Analysis {
             sealed: Vec::new(),
             fields: Vec::new(),
             vault_id: None,
+            vault_name: None,
+            refs: Vec::new(),
         };
         if text.len() > BIG_FILE {
             a.mode = Mode::TooBig;
@@ -169,6 +184,10 @@ impl Analysis {
                 .and_then(|v| v.as_string())
                 .filter(|id| format::is_vault_id(id))
                 .map(str::to_owned);
+            a.vault_name = tree
+                .as_ref()
+                .and_then(|t| t.nodes().first())
+                .and_then(first_string);
         }
 
         if claim == Claim::SkelKdl
@@ -238,6 +257,7 @@ impl Analysis {
                     .map(|n| outline(text, n, true))
                     .collect();
                 collect_sealed(text, tree, &mut a.sealed);
+                collect_refs(text, tree, &mut a.refs);
                 if a.kind == Some(FileKind::Vault) {
                     collect_fields(text, tree, &mut a.fields);
                 }
@@ -326,7 +346,7 @@ pub fn token_end(text: &str, offset: usize) -> usize {
     offset + i.min(rest.len())
 }
 
-fn word_or_string(rest: &str, mut i: usize) -> usize {
+pub(crate) fn word_or_string(rest: &str, mut i: usize) -> usize {
     let b = rest.as_bytes();
     if b.get(i) == Some(&b'"') {
         i += 1;
@@ -350,7 +370,7 @@ fn word_or_string(rest: &str, mut i: usize) -> usize {
 }
 
 /// Offset of the first non-blank byte at or after `at`.
-fn skip_blank(text: &str, mut at: usize) -> usize {
+pub(crate) fn skip_blank(text: &str, mut at: usize) -> usize {
     let b = text.as_bytes();
     while b.get(at).is_some_and(|c| *c == b' ' || *c == b'\t') {
         at += 1;
@@ -468,6 +488,33 @@ fn collect_any(text: &str, doc: &KdlDocument, out: &mut Vec<SealedSpan>) {
         out.extend(n.entries().iter().filter_map(|e| sealed_span(text, e)));
         if let Some(c) = n.children() {
             collect_any(text, c, out);
+        }
+    }
+}
+
+fn collect_refs(text: &str, doc: &KdlDocument, out: &mut Vec<RefSpan>) {
+    for n in doc.nodes() {
+        for e in n.entries() {
+            if e.ty().map(|t| t.value()) != Some("ref") {
+                continue;
+            }
+            let KdlValue::String(path) = e.value() else {
+                continue;
+            };
+            let at = skip_blank(text, e.span().offset());
+            let Some(close) = text.get(at..).and_then(|r| r.find(')')) else {
+                continue;
+            };
+            let start = skip_blank(text, at + close + 1);
+            let end = word_or_string(text, start).max(start);
+            out.push(RefSpan {
+                start,
+                end,
+                path: path.clone(),
+            });
+        }
+        if let Some(c) = n.children() {
+            collect_refs(text, c, out);
         }
     }
 }

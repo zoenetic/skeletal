@@ -49,4 +49,15 @@ pub mod paths {
     pub fn socket() -> Option<PathBuf> {
         runtime_dir().map(|d| d.join("skeletald.sock"))
     }
+
+    /// Skeletal's home folder: `$SKELETAL_HOME`, else `~/.skeletal`. Home
+    /// vault files are `<name>.skel.kdl` in it.
+    pub fn home() -> Option<PathBuf> {
+        if let Some(h) = std::env::var_os("SKELETAL_HOME").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(h));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| PathBuf::from(h).join(".skeletal"))
+    }
 }

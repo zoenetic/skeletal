@@ -37,9 +37,19 @@ impl Client {
     }
 
     fn start_with(caps: Value, svc: Box<dyn Service>) -> Client {
+        Client::start_in(caps, svc, None, Value::Null)
+    }
+
+    /// With home vault files in `home` and these workspace folders.
+    fn start_in(
+        caps: Value,
+        svc: Box<dyn Service>,
+        home: Option<std::path::PathBuf>,
+        folders: Value,
+    ) -> Client {
         let (server, client) = Connection::memory();
         let handle = thread::spawn(move || {
-            let _ = server::run(server, svc);
+            let _ = server::run_in(server, svc, home);
         });
         let mut c = Client {
             conn: client,
@@ -49,7 +59,8 @@ impl Client {
         };
         let init = c.request(
             "initialize",
-            json!({ "capabilities": caps, "processId": null, "rootUri": null }),
+            json!({ "capabilities": caps, "processId": null, "rootUri": null,
+                    "workspaceFolders": folders }),
         );
         assert!(
             init["capabilities"]["inlayHintProvider"]
@@ -815,5 +826,152 @@ fn outside_edits_are_accepted_through_skeletald() {
         assert_eq!(asked[0].vault, "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c");
         assert_eq!(asked[0].item, "github");
     }
+    c.shutdown();
+}
+
+/// A folder for one test's files, removed when dropped.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("skel-lsp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        Dir(d)
+    }
+
+    fn uri(&self, file: &str) -> String {
+        format!("file://{}/{file}", self.0.display())
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn at(c: &mut Client, method: &str, uri: &str, line: u32, character: u32) -> Value {
+    c.request(
+        method,
+        json!({ "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true } }),
+    )
+}
+
+#[test]
+fn refs_go_to_their_item_and_back() {
+    let home = Dir::new("home");
+    let repo = Dir::new("repo");
+    std::fs::write(
+        home.0.join("work.skel.kdl"),
+        format!(
+            "vault \"work\" id=\"vlt_2b2b2b2b2b2b2b2b2b2b2b2b2b\" format=1\n\n\
+             login \"aws\" {{\n    password (sealed)\"{SEALED}\"\n}}\n"
+        ),
+    )
+    .expect("write");
+    std::fs::write(
+        repo.0.join("team.skel.kdl"),
+        "vault \"team\" id=\"vlt_3c3c3c3c3c3c3c3c3c3c3c3c3c\" format=1\n\n\
+         note \"keys\" {\n    aws (ref)\"work/aws#password\"\n}\n",
+    )
+    .expect("write");
+    // Not a Skeletal file name: never read.
+    std::fs::write(repo.0.join("other.kdl"), "x (ref)\"work/aws\"\n").expect("write");
+    let mut c = Client::start_in(
+        json!({}),
+        Box::new(Offline),
+        Some(home.0.clone()),
+        json!([{ "uri": repo.uri(""), "name": "repo" }]),
+    );
+    let open = "file:///tmp/elsewhere/personal.skel.kdl";
+    c.open(
+        open,
+        "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
+         login \"github\" {\n    token (ref)\"work/aws#password\"\n    all (ref)\"work/aws\"\n}\n",
+    );
+    let work = home.uri("work.skel.kdl");
+
+    // On a field ref: the field's name in the home vault file.
+    let d = at(&mut c, "textDocument/definition", open, 3, 20);
+    assert_eq!(d["uri"], work, "{d}");
+    assert_eq!(d["range"]["start"], json!({ "line": 3, "character": 4 }));
+    assert_eq!(d["range"]["end"], json!({ "line": 3, "character": 12 }));
+    // On an item ref: the item's name.
+    let d = at(&mut c, "textDocument/definition", open, 4, 14);
+    assert_eq!(d["range"]["start"], json!({ "line": 2, "character": 6 }));
+    assert_eq!(d["range"]["end"], json!({ "line": 2, "character": 11 }));
+    // Nowhere else.
+    assert_eq!(
+        at(&mut c, "textDocument/definition", open, 0, 2),
+        Value::Null
+    );
+
+    // References to work/aws#password: its definition, the open file's
+    // ref and the repo file's; not the item-only ref.
+    let r = at(&mut c, "textDocument/references", open, 3, 20);
+    let mut found: Vec<(String, u64)> = r
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|l| {
+            (
+                l["uri"].as_str().unwrap_or("").to_owned(),
+                l["range"]["start"]["line"].as_u64().unwrap_or(99),
+            )
+        })
+        .collect();
+    found.sort();
+    let mut want = vec![
+        (open.to_owned(), 3),
+        (work.clone(), 3),
+        (repo.uri("team.skel.kdl"), 3),
+    ];
+    want.sort();
+    assert_eq!(found, want);
+    // On the item in its own (open) vault file: every ref to the item.
+    c.open(
+        &work,
+        &std::fs::read_to_string(home.0.join("work.skel.kdl")).expect("read"),
+    );
+    let r = at(&mut c, "textDocument/references", &work, 2, 8);
+    assert_eq!(r.as_array().map(Vec::len), Some(4), "{r}");
+    c.shutdown();
+}
+
+#[test]
+fn url_links_only_in_your_own_vaults() {
+    let text = "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
+                login \"github\" {\n    url \"https://github.com/login\"\n    username \"oz\"\n}\n";
+    let links = |c: &mut Client| {
+        c.request(
+            "textDocument/documentLink",
+            json!({ "textDocument": { "uri": URI } }),
+        )
+    };
+    // Not known to skeletald (a file from elsewhere): no links (E8).
+    let mut c = Client::start(json!({}));
+    c.open(URI, text);
+    assert_eq!(links(&mut c), json!([]));
+    c.shutdown();
+
+    let svc = Accepter::default();
+    let mut c = Client::start_with(json!({}), Box::new(svc));
+    c.open(URI, text);
+    // skeletald's answer comes in its own time.
+    let mut l = links(&mut c);
+    for _ in 0..100 {
+        if l != json!([]) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        l = links(&mut c);
+    }
+    assert_eq!(l.as_array().map(Vec::len), Some(1), "{l}");
+    assert_eq!(l[0]["target"], "https://github.com/login");
+    assert_eq!(l[0]["range"]["start"], json!({ "line": 3, "character": 8 }));
+    assert_eq!(l[0]["range"]["end"], json!({ "line": 3, "character": 34 }));
     c.shutdown();
 }
