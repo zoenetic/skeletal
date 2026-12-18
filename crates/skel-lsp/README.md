@@ -37,7 +37,8 @@ rollback) gets a warning, `SKEL-L106`, on its name, and Skeletal won't use
 its values. **Accept these changes…** on it opens Skeletal's own prompt,
 which lists what changed by name; yes trusts the item as the file has it.
 A sealed value is accepted only if it was sealed for that same field, and
-is sealed again at a new version.
+is sealed again at a new version. Accepting works on the saved file, so
+save first: the prompt lists what's on disk, not unsaved edits.
 
 Helix (`languages.toml`):
 
