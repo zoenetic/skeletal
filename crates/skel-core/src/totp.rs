@@ -6,7 +6,7 @@
 //! `algorithm` fields win over the link's.
 
 use hmac::{Hmac, KeyInit, Mac};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Algorithm {
@@ -119,18 +119,26 @@ fn base32(text: &str) -> Result<Zeroizing<Vec<u8>>, String> {
             acc &= (1 << bits) - 1;
         }
     }
+    // The last bits of the secret are still in here.
+    acc.zeroize();
     if out.is_empty() {
         return Err("the 2FA secret is empty".into());
     }
     Ok(out)
 }
 
-/// HMAC of `msg` under `key` with digest `$d`.
+/// HMAC of `msg` under `key` with digest `$d`. The HMAC state holds the
+/// key's pad blocks; with the crates' `zeroize` feature it wipes itself
+/// when `finalize` drops it, and the output is wiped here. Copies the
+/// compiler makes in registers or on the stack can't be reached.
 macro_rules! mac {
     ($d:ty, $key:expr, $msg:expr) => {{
         let mut m = <Hmac<$d> as KeyInit>::new_from_slice($key).expect("HMAC takes any key length");
         m.update($msg);
-        Zeroizing::new(m.finalize().into_bytes().to_vec())
+        let mut out = m.finalize().into_bytes();
+        let kept = Zeroizing::new(out.to_vec());
+        out.as_mut_slice().zeroize();
+        kept
     }};
 }
 
