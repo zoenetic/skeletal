@@ -2361,10 +2361,15 @@ fn the_shell_hook_loads_only_what_you_allowed() {
     // `skel deny` works even with rule edits waiting, and leaves them
     // waiting.
     let file = home.0.join("agents.skel.kdl");
-    let edited = std::fs::read_to_string(&file).unwrap() + "// an edit\n";
+    // The file is never written, so the edits survive whatever happens:
+    // here even bytes that aren't text.
+    let mut edited = std::fs::read(&file).unwrap();
+    edited.extend_from_slice(b"// an edit \xff\n");
     std::fs::write(&file, &edited).unwrap();
     kh.hook_deny(&repo).unwrap();
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+    let (r, _) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.waiting.len(), 3, "deny is in force");
     kh.rules_discard().unwrap();
     let (r, v) = kh.env_resolve(&repo, "").unwrap();
     assert!(v.is_none());

@@ -171,6 +171,10 @@ impl Guard {
 
     /// Makes `file` the accepted version, and `agents.skel.kdl` show it.
     pub fn save(&mut self, home: &Home, file: &AgentsFile) -> Result<(), RpcError> {
+        self.write(home, file, true)
+    }
+
+    fn write(&mut self, home: &Home, file: &AgentsFile, shown: bool) -> Result<(), RpcError> {
         let text = format::agents_text(file);
         // Check it parses back before it replaces anything.
         match format::parse(&text).map(|p| p.file) {
@@ -192,22 +196,20 @@ impl Guard {
         home.write(&mac_path(home), &both).map_err(io)?;
         home.write(&accepted_path(home), text.as_bytes())
             .map_err(io)?;
-        home.write(&path(home), text.as_bytes()).map_err(io)?;
+        if shown {
+            home.write(&path(home), text.as_bytes()).map_err(io)?;
+        }
         home.write(&mac_path(home), &new).map_err(io)?;
         self.seen = n;
         Ok(())
     }
 
     /// Like [`Self::save`], for a change made while `agents.skel.kdl` has
-    /// edits waiting: the rules in force change, and the file keeps its
-    /// edits, still waiting for `skel agents accept` or discard.
+    /// edits waiting: only the rules in force change. The file is never
+    /// written, so its edits stay waiting for `skel agents accept` or
+    /// discard, whatever happens part way.
     pub fn save_in_force(&mut self, home: &Home, file: &AgentsFile) -> Result<(), RpcError> {
-        let edited = home.read(&path(home)).map_err(io)?;
-        self.save(home, file)?;
-        match edited {
-            Some(bytes) => home.write(&path(home), &bytes).map_err(io),
-            None => std::fs::remove_file(path(home)).map_err(io),
-        }
+        self.write(home, file, false)
     }
 
     /// `agents.skel.kdl` as edited, when it differs from what's in force:
