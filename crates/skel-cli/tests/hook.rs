@@ -138,6 +138,18 @@ fn records(digest: &str, note: &str, pairs: &[(String, String)]) -> Vec<u8> {
 /// skel says at the i-th prompt; the environment is dumped after each.
 /// Returns each dump, and stderr.
 fn run(shell: &str, d: &Dir, answers: &[Vec<u8>]) -> (Vec<BTreeMap<String, String>>, String) {
+    run_with(shell, d, answers, "__skel_hook")
+}
+
+/// [`run`], with `step` run at each prompt. The snippet is sourced
+/// twice, as an rc file read twice would, so registering once is tested
+/// everywhere.
+fn run_with(
+    shell: &str,
+    d: &Dir,
+    answers: &[Vec<u8>],
+    step: &str,
+) -> (Vec<BTreeMap<String, String>>, String) {
     let snippet = Command::new(SKEL).args(["hook", shell]).output().unwrap();
     assert!(snippet.status.success());
     let hook = d.0.join("hook.sh");
@@ -168,8 +180,9 @@ fn run(shell: &str, d: &Dir, answers: &[Vec<u8>]) -> (Vec<BTreeMap<String, Strin
         _ => (&["-N", "-i", "-c"], format!("source {}\n", hook.display())),
     };
     script.push_str(&source);
+    script.push_str(&source);
     for i in 0..answers.len() {
-        script.push_str(&format!("__skel_hook\nenv -0 > {}\n", dump(i).display()));
+        script.push_str(&format!("{step}\nenv -0 > {}\n", dump(i).display()));
     }
     let out = Command::new(shell)
         .args(args)
@@ -325,5 +338,41 @@ fn a_new_answer_replaces_the_old() {
         assert!(!e.contains_key("ONE"), "{shell}");
         assert_eq!(e.get("TWO").map(String::as_str), Some("two"));
         assert_eq!(e.get("THREE").map(String::as_str), Some(""), "{shell}");
+    }
+}
+
+/// The snippet hooks itself into each shell's own prompt, once however
+/// often it's sourced, and bash keeps `$?` across it.
+#[test]
+fn it_runs_at_each_prompt_once() {
+    for shell in shells() {
+        let d = Dir::new(&format!("{shell}-prompt"));
+        let fire = match shell {
+            "bash" => "(exit 7); eval \"$PROMPT_COMMAND\"; echo $? >> status",
+            "zsh" => "for f in $precmd_functions; do $f; done",
+            _ => "emit fish_prompt",
+        };
+        let (dumps, stderr) = run_with(
+            shell,
+            &d,
+            &[
+                records("a", "", &[("ONE".into(), "1".into())]),
+                records("", "", &[]),
+            ],
+            fire,
+        );
+        assert_eq!(
+            dumps[0].get("ONE").map(String::as_str),
+            Some("1"),
+            "{shell}: {stderr}"
+        );
+        assert!(!dumps[1].contains_key("ONE"), "{shell}");
+        // One call to skel per prompt: registered once.
+        let calls = std::fs::read_to_string(d.0.join("count")).unwrap();
+        assert_eq!(calls.trim(), "2", "{shell}");
+        if shell == "bash" {
+            let st = std::fs::read_to_string(d.0.join("work/status")).unwrap();
+            assert_eq!(st, "7\n7\n");
+        }
     }
 }

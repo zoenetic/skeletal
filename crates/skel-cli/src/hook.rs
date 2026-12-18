@@ -20,6 +20,7 @@ use std::path::Path;
 
 use skel_proto::methods::*;
 use skel_proto::secret;
+use zeroize::Zeroizing;
 
 use crate::exit;
 use crate::service::{Fail, Result, call, connect};
@@ -49,11 +50,28 @@ pub fn snippet(shell: &str) -> Result<()> {
 /// never sets these, on top of the loader variables `skel run` never sets
 /// (W6). Checked upper-cased.
 pub fn shell_uses(name: &str) -> bool {
-    const PREFIXES: &[&str] = &[
-        "BASH", "ZSH", "ZLE_", "FISH_", "HIST", "PS", "PROMPT", "RPROMPT", "RPS", "SPROMPT",
-        "EPOCH", "COMP_",
-    ];
+    const PREFIXES: &[&str] = &["BASH", "ZSH", "ZLE_", "FISH_", "PROMPT", "RPROMPT", "COMP_"];
     const NAMES: &[&str] = &[
+        "PS0",
+        "PS1",
+        "PS2",
+        "PS3",
+        "PS4",
+        "PSVAR",
+        "RPS1",
+        "RPS2",
+        "SPROMPT",
+        "HISTFILE",
+        "HISTSIZE",
+        "HISTFILESIZE",
+        "HISTCONTROL",
+        "HISTIGNORE",
+        "HISTTIMEFORMAT",
+        "HISTCMD",
+        "HISTCHARS",
+        "SAVEHIST",
+        "EPOCHSECONDS",
+        "EPOCHREALTIME",
         "FPATH",
         "MODULE_PATH",
         "MAIL",
@@ -120,22 +138,26 @@ pub fn loadable(name: &str) -> bool {
 pub struct State {
     pub digest: String,
     pub note: String,
-    pub pairs: Vec<(String, String)>,
+    /// Values are wiped when dropped.
+    pub pairs: Vec<(String, Zeroizing<String>)>,
 }
 
 impl State {
     /// The records the snippet reads.
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut put = |s: &str| {
-            out.extend_from_slice(s.as_bytes());
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let parts = [self.digest.as_str(), self.note.as_str()]
+            .into_iter()
+            .chain(
+                self.pairs
+                    .iter()
+                    .flat_map(|(n, v)| [n.as_str(), v.as_str()]),
+            );
+        // Sized up front, so no value is left behind in a reallocation.
+        let len = parts.clone().map(|p| p.len() + 1).sum();
+        let mut out = Zeroizing::new(Vec::with_capacity(len));
+        for p in parts {
+            out.extend_from_slice(p.as_bytes());
             out.push(0);
-        };
-        put(&self.digest);
-        put(&self.note);
-        for (n, v) in &self.pairs {
-            put(n);
-            put(v);
         }
         out
     }
@@ -191,8 +213,8 @@ fn resolve(have: &str) -> Result<Option<State>> {
     if r.digest == have {
         return Ok(None);
     }
-    let raw = match (r.values, got.first()) {
-        (Some(_), Some(v)) => v.clone(),
+    let raw = match (r.values, got.into_iter().next()) {
+        (Some(_), Some(v)) => v,
         (Some(_), None) => {
             return Err(Fail::new(
                 "SKEL-E411",
@@ -200,7 +222,7 @@ fn resolve(have: &str) -> Result<Option<State>> {
                 "skeletald promised values but sent none",
             ));
         }
-        (None, _) => Default::default(),
+        (None, _) => Zeroizing::new(Vec::new()),
     };
     let decoded = if raw.is_empty() {
         vec![]
@@ -213,11 +235,12 @@ fn resolve(have: &str) -> Result<Option<State>> {
             )
         })?
     };
+    drop(raw);
     let mut pairs = Vec::new();
     let mut skipped = Vec::new();
     for (n, v) in decoded {
-        match String::from_utf8(v.to_vec()) {
-            Ok(v) if loadable(&n) => pairs.push((n, v)),
+        match std::str::from_utf8(&v) {
+            Ok(text) if loadable(&n) => pairs.push((n, Zeroizing::new(text.to_owned()))),
             _ => skipped.push(n),
         }
     }
@@ -269,7 +292,15 @@ mod tests {
 
     #[test]
     fn names_the_hook_sets() {
-        for ok in ["OPENAI_API_KEY", "_X", "A1", "STRIPE_KEY"] {
+        for ok in [
+            "OPENAI_API_KEY",
+            "_X",
+            "A1",
+            "STRIPE_KEY",
+            "PSQL_PASSWORD",
+            "HISTORIAN_TOKEN",
+            "EPOCH_API_KEY",
+        ] {
             assert!(loadable(ok), "{ok}");
         }
         for bad in [
@@ -300,9 +331,12 @@ mod tests {
         let s = State {
             digest: "d".into(),
             note: String::new(),
-            pairs: vec![("A".into(), "x\ny".into()), ("B".into(), String::new())],
+            pairs: vec![
+                ("A".into(), Zeroizing::new("x\ny".into())),
+                ("B".into(), Zeroizing::new(String::new())),
+            ],
         };
-        assert_eq!(s.encode(), b"d\0\0A\0x\ny\0B\0\0");
+        assert_eq!(&s.encode()[..], b"d\0\0A\0x\ny\0B\0\0");
     }
 
     #[test]

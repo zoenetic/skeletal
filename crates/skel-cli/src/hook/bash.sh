@@ -5,8 +5,8 @@
 # from a repo or a vault is ever run as shell code.
 if [[ $- == *i* ]] && [[ ";${PROMPT_COMMAND[*]:-};" != *";__skel_hook;"* ]]; then
   __skel_have=""
-  __skel_names=()
-  declare -A __skel_prev=()
+  declare -ga __skel_names=()
+  declare -gA __skel_prev=()
   __skel_hook() {
     local s=$? n v i
     local -a r=()
