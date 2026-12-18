@@ -15,6 +15,8 @@ use skel_proto::methods::{
 use crate::server;
 use crate::service::{NotSealed, Offline, Service, Why};
 
+mod sync_fuzz;
+
 const SEALED: &str = "skeletal:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn vault() -> String {

@@ -3,7 +3,7 @@
 //! files and the workspace folders' Skeletal files. Read-only: names and
 //! places, never values.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use lsp_types::{Location, Uri};
@@ -84,6 +84,23 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
+/// What identifies one version of a file: if all of these match, the
+/// text read last time is still the file's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+/// Texts read from disk, kept by path while the file is unchanged, so a
+/// navigation request opens and checks each file but only reads the ones
+/// that changed.
+#[derive(Debug, Default)]
+pub struct DiskCache(HashMap<PathBuf, (Stamp, String)>);
+
 /// Skeletal files on disk that aren't open: `*.skel.kdl` in the home
 /// folder, and `*.skel.kdl` and `skeletal.kdl` at the top of each
 /// workspace folder. Not recursive: committed config sits at the root.
@@ -93,8 +110,10 @@ pub fn disk_sources(
     home: Option<&Path>,
     roots: &[PathBuf],
     open: &HashSet<PathBuf>,
+    cache: &mut DiskCache,
 ) -> Vec<Source> {
     let mut out = Vec::new();
+    let mut fresh = HashMap::new();
     let mut seen = HashSet::new();
     let dirs = home
         .into_iter()
@@ -116,26 +135,34 @@ pub fn disk_sources(
         paths.sort();
         for p in paths {
             if out.len() >= MAX_FILES {
-                return out;
+                break;
             }
             let Some(uri) = file_uri(&p) else { continue };
             if open.contains(&p) || !seen.insert(uri.clone()) {
                 continue;
             }
-            if let Some(text) = read_regular(&p) {
-                out.push(Source { uri, text });
+            if let Some((stamp, text)) = read_regular(&p, cache.0.remove(&p)) {
+                out.push(Source {
+                    uri,
+                    text: text.clone(),
+                });
+                fresh.insert(p, (stamp, text));
             }
         }
     }
+    // Files gone or no longer listed drop out.
+    cache.0 = fresh;
     out
 }
 
 /// A small regular file's text. Opened without following a symlink and
 /// without blocking (a FIFO), then checked on the open handle, so a file
-/// swapped for a link between listing and reading is never read.
-fn read_regular(p: &Path) -> Option<String> {
+/// swapped for a link between listing and reading is never read. The text
+/// in `cached` is used if the file is unchanged since it was read.
+fn read_regular(p: &Path, cached: Option<(Stamp, String)>) -> Option<(Stamp, String)> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
     let fd = rustix::fs::open(
         p,
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
@@ -147,11 +174,23 @@ fn read_regular(p: &Path) -> Option<String> {
     if !meta.file_type().is_file() || meta.len() > BIG_FILE as u64 {
         return None;
     }
+    let stamp = Stamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: (meta.mtime(), meta.mtime_nsec()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+    };
+    if let Some((s, text)) = cached
+        && s == stamp
+    {
+        return Some((stamp, text));
+    }
     let mut text = String::new();
     file.take(BIG_FILE as u64 + 1)
         .read_to_string(&mut text)
         .ok()?;
-    (text.len() <= BIG_FILE).then_some(text)
+    (text.len() <= BIG_FILE).then_some((stamp, text))
 }
 
 /// The item's name string, after its type word.
@@ -272,4 +311,39 @@ pub fn references(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(dir: &Path, cache: &mut DiskCache) -> Vec<String> {
+        disk_sources(None, &[dir.to_path_buf()], &HashSet::new(), cache)
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    }
+
+    #[test]
+    fn disk_texts_are_reread_only_when_the_file_changes() {
+        let dir = std::env::temp_dir().join(format!("skel-lsp-nav-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let f = dir.join("a.skel.kdl");
+        std::fs::write(&f, "vault \"a\"\n").expect("write");
+        let mut cache = DiskCache::default();
+        assert_eq!(texts(&dir, &mut cache), ["vault \"a\"\n"]);
+        assert_eq!(cache.0.len(), 1);
+        // Same length, new text: the stamp changes, so it's read again.
+        std::fs::write(&f, "vault \"b\"\n").expect("write");
+        assert_eq!(texts(&dir, &mut cache), ["vault \"b\"\n"]);
+        // Swapped for a symlink: skipped, and out of the cache.
+        std::fs::remove_file(&f).expect("rm");
+        let other = dir.join("elsewhere");
+        std::fs::write(&other, "vault \"c\"\n").expect("write");
+        std::os::unix::fs::symlink(&other, &f).expect("symlink");
+        assert!(texts(&dir, &mut cache).is_empty());
+        assert!(cache.0.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
