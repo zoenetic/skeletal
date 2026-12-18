@@ -1573,7 +1573,8 @@ fn editor_seals_are_recorded_on_save() {
         recipe: None,
     };
     let (r, _) = lsp.call::<DocSeal>(&seal(SealHow::Set), &[]).unwrap();
-    assert!(r.sealed.starts_with("skeletal:v1:") && !r.sealed.contains("CANARY"));
+    let r = r.sealed.unwrap();
+    assert!(r.starts_with("skeletal:v1:") && !r.contains("CANARY"));
     {
         let shown = prompt.shown.lock().unwrap();
         assert_eq!(shown[0].title, "New value for personal/github#password");
@@ -1594,7 +1595,7 @@ fn editor_seals_are_recorded_on_save() {
         .unwrap()
         .0
     };
-    saved(&original.replace(&old_sealed, &r.sealed));
+    saved(&original.replace(&old_sealed, &r));
     let res = doc_saved(&mut lsp);
     assert_eq!(res.recorded, ["github"]);
     assert!(res.waiting.is_empty());
@@ -1614,7 +1615,7 @@ fn editor_seals_are_recorded_on_save() {
     let current = std::fs::read_to_string(&file).unwrap();
 
     // Putting the old value back (a rollback) waits for Accept.
-    saved(&current.replace(&r.sealed, &old_sealed));
+    saved(&current.replace(&r, &old_sealed));
     let res = doc_saved(&mut lsp);
     assert_eq!(res.waiting, ["github"]);
     assert!(get(&mut t, "personal/github#password").is_err(), "flagged");
@@ -1633,16 +1634,14 @@ fn editor_seals_are_recorded_on_save() {
     assert!(doc_saved(&mut lsp).waiting.is_empty());
 
     // Generate on a field with a value asks to replace it first (E3); a
-    // cancelled replace seals nothing.
+    // cancelled replace seals nothing, and says so (not a refusal).
     let no = Arc::new(Scripted {
         answer: Some("cancel"),
         ..Default::default()
     });
     let mut lsp2 = connect_prompted(&kh, Class::Lsp, no.clone());
-    let e = lsp2
-        .call::<DocSeal>(&seal(SealHow::Generate), &[])
-        .unwrap_err();
-    assert_eq!(code(e), Code::Refused);
+    let (g, _) = lsp2.call::<DocSeal>(&seal(SealHow::Generate), &[]).unwrap();
+    assert_eq!(g.sealed, None);
     assert_eq!(
         no.shown.lock().unwrap()[0].title,
         "Replace the value of personal/github#password?"
@@ -1651,13 +1650,193 @@ fn editor_seals_are_recorded_on_save() {
     let mut p = seal(SealHow::Generate);
     p.field = "totp".into();
     let (g, _) = lsp2.call::<DocSeal>(&p, &[]).unwrap();
-    assert!(g.sealed.starts_with("skeletal:v1:"));
+    assert!(g.sealed.unwrap().starts_with("skeletal:v1:"));
     assert_eq!(no.shown.lock().unwrap().len(), 1);
     // A cancelled entry seals nothing.
     let cancel = Arc::new(Scripted::default());
     let mut lsp3 = connect_prompted(&kh, Class::Lsp, cancel);
-    let e = lsp3.call::<DocSeal>(&seal(SealHow::Set), &[]).unwrap_err();
-    assert_eq!(code(e), Code::Refused);
+    let (c, _) = lsp3.call::<DocSeal>(&seal(SealHow::Set), &[]).unwrap();
+    assert_eq!(c.sealed, None);
+}
+
+/// Every way a save can change a secret without this session's own seal
+/// waits for "Accept" (E1): none of them is recorded silently.
+#[test]
+fn editor_saves_that_need_accept() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "one")],
+    )
+    .unwrap();
+    let (vaults, _) = t.call::<VaultList>(&Empty {}, &[]).unwrap();
+    let vault = vaults[0].id.clone();
+    let file = home.0.join("personal.skel.kdl");
+    let current = std::fs::read_to_string(&file).unwrap();
+    let old = current
+        .split("(sealed)\"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap()
+        .to_owned();
+    let prompt = Arc::new(Scripted {
+        value: Some("two"),
+        ..Default::default()
+    });
+    let mut lsp = connect_prompted(&kh, Class::Lsp, prompt);
+    let seal = |lsp: &mut Client, item: &str, field: &str, how| {
+        lsp.call::<DocSeal>(
+            &DocSealParams {
+                vault: vault.clone(),
+                item: item.into(),
+                item_type: "login".into(),
+                field: field.into(),
+                how,
+                recipe: None,
+            },
+            &[],
+        )
+        .unwrap()
+        .0
+        .sealed
+        .unwrap()
+    };
+    let save = |lsp: &mut Client, text: &str| {
+        std::fs::write(&file, text).unwrap();
+        lsp.call::<DocSaved>(
+            &DocSavedParams {
+                vault: vault.clone(),
+            },
+            &[],
+        )
+        .unwrap()
+        .0
+    };
+    let waits = |lsp: &mut Client, text: &str, why: &str| {
+        let r = save(lsp, text);
+        assert_eq!(r.waiting, ["github"], "{why}");
+        assert!(r.recorded.is_empty(), "{why}");
+        // Putting the file back clears it.
+        assert!(save(lsp, &current).waiting.is_empty(), "{why}: back");
+    };
+    let a = seal(&mut lsp, "github", "password", SealHow::Set);
+    let b = seal(&mut lsp, "github", "password", SealHow::Set);
+    let sealed_line = format!("password (sealed)\"{old}\"");
+
+    waits(
+        &mut lsp,
+        &current.replace(&sealed_line, "password \"two\""),
+        "plain over sealed",
+    );
+    waits(
+        &mut lsp,
+        &current.replace(&sealed_line, "username \"oz\""),
+        "secret removed",
+    );
+    waits(
+        &mut lsp,
+        &current.replace("login \"github\"", "note \"github\""),
+        "type change",
+    );
+    waits(
+        &mut lsp,
+        &current.replace(
+            &sealed_line,
+            &format!("{sealed_line}\n    username (ref)\"personal/github#password\""),
+        ),
+        "a ref",
+    );
+    waits(
+        &mut lsp,
+        &current.replace(
+            &sealed_line,
+            &format!("{sealed_line}\n    pin (sealed)\"{a}\""),
+        ),
+        "a seal made for another field",
+    );
+    waits(
+        &mut lsp,
+        &current.replace(&sealed_line, &format!("password (sealed)\"{a}\" \"two\"")),
+        "a seal plus another value",
+    );
+    // A seal made for another item.
+    let r = save(
+        &mut lsp,
+        &format!("{current}\nlogin \"gitlab\" {{\n    password (sealed)\"{a}\"\n}}\n"),
+    );
+    assert_eq!(r.waiting, ["gitlab"]);
+    assert!(save(&mut lsp, &current).waiting.is_empty());
+
+    // Recording b makes a stale: same version, so it can't come back.
+    let r = save(&mut lsp, &current.replace(&old, &b));
+    assert_eq!(r.recorded, ["github"]);
+    let current_b = std::fs::read_to_string(&file).unwrap();
+    let r = save(&mut lsp, &current_b.replace(&b, &a));
+    assert_eq!(r.waiting, ["github"], "stale seal");
+    save(&mut lsp, &current_b);
+
+    // Past the limit the oldest seal is forgotten, and then waits too.
+    let first = seal(&mut lsp, "github", "totp", SealHow::Generate);
+    let mut last = String::new();
+    for _ in 0..crate::keyholder::MAX_EDITOR_SEALS {
+        last = seal(&mut lsp, "github", "totp", SealHow::Generate);
+    }
+    let with = |s: &str| {
+        current_b.replace(
+            "login \"github\" {",
+            &format!("login \"github\" {{\n    totp (sealed)\"{s}\""),
+        )
+    };
+    assert_eq!(save(&mut lsp, &with(&first)).waiting, ["github"], "evicted");
+    save(&mut lsp, &current_b);
+    assert_eq!(save(&mut lsp, &with(&last)).recorded, ["github"]);
+
+    // A field that got a value while the prompt was open isn't replaced
+    // without the confirm (E3).
+    let p = DocSealParams {
+        vault: vault.clone(),
+        item: "github".into(),
+        item_type: "login".into(),
+        field: "password".into(),
+        how: SealHow::Generate,
+        recipe: None,
+    };
+    let e = kh.lock().unwrap().doc_seal(&p, b"x", false).unwrap_err();
+    assert_eq!(code(e), Code::Conflict);
+
+    // Recipe limits.
+    for r in [
+        RecipeParams {
+            words: Some(4),
+            separator: Some("x".repeat(17)),
+            ..Default::default()
+        },
+        RecipeParams {
+            exclude: Some("x".repeat(257)),
+            ..Default::default()
+        },
+    ] {
+        let e = lsp
+            .call::<DocSeal>(
+                &DocSealParams {
+                    vault: vault.clone(),
+                    item: "github".into(),
+                    item_type: "login".into(),
+                    field: "pin".into(),
+                    how: SealHow::Generate,
+                    recipe: Some(r),
+                },
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(code(e), Code::Invalid);
+    }
 }
 
 /// The panel applet sees state and today's agent runs, can lock, and

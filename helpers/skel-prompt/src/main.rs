@@ -21,6 +21,7 @@ use cosmic::widget::{self, button, text};
 use cosmic::{ApplicationExt, Element, cosmic_theme, executor};
 use skel_proto::Conn;
 use skel_proto::prompt::{Kind, Show, client};
+use skel_proto::zeroize::Zeroizing;
 
 /// Window size: fixed, so tiling floats it. The width is libcosmic's
 /// dialog width.
@@ -154,8 +155,11 @@ struct Prompt {
     first: widget::Id,
     /// A key tried to press a choice that needs a click: say so.
     hint: bool,
-    /// The hidden field (entry prompts only) and its id.
-    value: String,
+    /// The hidden field (entry prompts only) and its id. Each new text
+    /// wipes the one before (libcosmic's text input keeps its own copy,
+    /// which this program can't wipe: it goes when the process exits,
+    /// right after the answer).
+    value: Zeroizing<String>,
     field: widget::Id,
     /// Whether the field shows what's typed (it starts hidden).
     shown: bool,
@@ -192,7 +196,7 @@ impl cosmic::Application for Prompt {
             conn: Some(p.conn),
             first: first.clone(),
             hint: false,
-            value: String::new(),
+            value: Zeroizing::new(String::new()),
             field: widget::Id::unique(),
             shown: false,
         };
@@ -251,13 +255,14 @@ impl cosmic::Application for Prompt {
                     eprintln!("skel-prompt: couldn't send the answer ({})", e.kind());
                     std::process::exit(1);
                 }
-                // Exiting right away ends the only copy this program has
-                // (it can't be read by other programs while it runs:
-                // see `main`).
+                // Exit right away: that ends the copies this program can't
+                // wipe (the text input's own). While it runs, other
+                // programs can't read its memory (non-dumpable, see
+                // `main`).
                 std::process::exit(0);
             }
             Message::Typed(v) => {
-                self.value = v;
+                self.value = Zeroizing::new(v);
                 Task::none()
             }
             Message::Reveal => {

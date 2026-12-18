@@ -787,17 +787,23 @@ impl Server {
             kh.doc_seal_check(&p)?
         };
         let path = format!("{vault}/{}#{}", p.item, p.field);
+        let cancelled = || ok(id, &DocSealResult { sealed: None });
         let value = match p.how {
-            SealHow::Set => crate::gesture::ask_value(
-                &*self.prompter,
-                crate::gesture::entry_show(peer, &path, has_value),
-            )?,
+            SealHow::Set => {
+                let show = crate::gesture::entry_show(peer, &path, has_value);
+                match crate::gesture::ask_value(&*self.prompter, show)? {
+                    Some(v) => v,
+                    None => return cancelled(),
+                }
+            }
             SealHow::Generate => {
-                if has_value {
-                    crate::gesture::ask(
+                if has_value
+                    && !crate::gesture::ask_yes(
                         &*self.prompter,
                         crate::gesture::replace_show(peer, &path),
-                    )?;
+                    )?
+                {
+                    return cancelled();
                 }
                 let r = recipe.unwrap_or_default();
                 let v = skel_core::generate::generate(&r)
@@ -809,7 +815,7 @@ impl Server {
         ok(
             id,
             &DocSealResult {
-                sealed: kh.doc_seal(&p, &value)?,
+                sealed: Some(kh.doc_seal(&p, &value, has_value)?),
             },
         )
     }

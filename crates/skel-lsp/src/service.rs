@@ -33,7 +33,7 @@ pub enum Why {
 pub enum NotSealed {
     /// Not there, locked, or not for this editor.
     Why(Why),
-    /// Cancelled in the prompt (or the prompt was refused): say nothing.
+    /// You cancelled in the prompt: say nothing.
     Cancelled,
     /// skeletald said no, and why (its messages never hold a value).
     Failed(String),
@@ -146,7 +146,7 @@ impl Skeletald {
             {
                 Err(Fail::Why(Why::Locked))
             }
-            Err(e) if e.code == Code::Refused.number() => Err(Fail::Refused),
+            Err(e) if e.code == Code::Refused.number() => Err(Fail::Refused(e.message)),
             Err(e) if e.code == Code::Internal.number() || e.code == Code::Parse.number() => {
                 // Lost the connection, or something odd.
                 self.client = None;
@@ -160,7 +160,7 @@ impl Skeletald {
 /// How one call failed.
 enum Fail {
     Why(Why),
-    Refused,
+    Refused(String),
     Said(String),
 }
 
@@ -171,17 +171,17 @@ impl Service for Skeletald {
         };
         self.call::<DocMetaGet>(&p).map_err(|f| match f {
             Fail::Why(w) => w,
-            Fail::Refused => Why::Refused,
+            Fail::Refused(_) => Why::Refused,
             Fail::Said(_) => Why::Unreachable,
         })
     }
 
     fn seal(&mut self, p: &DocSealParams) -> Result<String, NotSealed> {
         match self.call::<DocSeal>(p) {
-            Ok(r) => Ok(r.sealed),
+            Ok(r) => r.sealed.ok_or(NotSealed::Cancelled),
             Err(Fail::Why(w)) => Err(NotSealed::Why(w)),
-            Err(Fail::Refused) => Err(NotSealed::Cancelled),
-            Err(Fail::Said(m)) => Err(NotSealed::Failed(m)),
+            // Not a cancel: no window, an agent, a bad answer. Say why.
+            Err(Fail::Refused(m) | Fail::Said(m)) => Err(NotSealed::Failed(m)),
         }
     }
 
@@ -191,7 +191,7 @@ impl Service for Skeletald {
         };
         self.call::<DocSaved>(&p).map_err(|f| match f {
             Fail::Why(w) => w,
-            Fail::Refused => Why::Refused,
+            Fail::Refused(_) => Why::Refused,
             Fail::Said(_) => Why::Unreachable,
         })
     }

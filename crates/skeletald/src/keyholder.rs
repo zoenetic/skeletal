@@ -63,11 +63,13 @@ struct EditorSeal {
     item: String,
     field: String,
     version: u32,
+    /// Order sealed in, so the oldest goes first.
+    seq: u64,
 }
 
 /// Most unsaved editor seals kept; past that the oldest go (they'd just
 /// need setting again).
-const MAX_EDITOR_SEALS: usize = 256;
+pub(crate) const MAX_EDITOR_SEALS: usize = 256;
 
 #[derive(Debug)]
 pub struct Keyholder {
@@ -416,7 +418,23 @@ impl Keyholder {
 
     /// Seals `value` for the editor. Nothing is recorded until the file is
     /// saved (`doc.saved`); the sealed text is all the editor gets.
-    pub fn doc_seal(&mut self, p: &DocSealParams, value: &[u8]) -> Result<String, RpcError> {
+    ///
+    /// `had_value` is what `doc_seal_check` said before the prompt: if the
+    /// field got a value since (a `skel set`, a sync), sealing now would
+    /// replace it without the confirm (E3), so it's refused.
+    pub fn doc_seal(
+        &mut self,
+        p: &DocSealParams,
+        value: &[u8],
+        had_value: bool,
+    ) -> Result<String, RpcError> {
+        let (_, has_value, _) = self.doc_seal_check(p)?;
+        if has_value && !had_value {
+            return Err(rpc(
+                Code::Conflict,
+                "the field got a value while Skeletal was asking; try again",
+            ));
+        }
         let kind = ItemType::from_name(&p.item_type).ok_or_else(|| {
             rpc(
                 Code::Invalid,
@@ -427,9 +445,10 @@ impl Keyholder {
         let v = vault_by_id(u, &p.vault)?;
         let (text, version) = v.seal_value(kind, &p.item, &p.field, value)?;
         let seals = &mut u.sealed_for_editor;
+        let seq = seals.values().map(|s| s.seq + 1).max().unwrap_or(0);
         if seals.len() >= MAX_EDITOR_SEALS {
-            // No order kept: drop any one; it only needs setting again.
-            if let Some(k) = seals.keys().next().copied() {
+            // The oldest goes; it only needs setting again.
+            if let Some(k) = seals.iter().min_by_key(|(_, s)| s.seq).map(|(k, _)| *k) {
                 seals.remove(&k);
             }
         }
@@ -440,6 +459,7 @@ impl Keyholder {
                 item: p.item.clone(),
                 field: p.field.clone(),
                 version,
+                seq,
             },
         );
         Ok(text)

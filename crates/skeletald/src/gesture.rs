@@ -927,27 +927,48 @@ pub fn replace_show(peer: &Peer, path: &str) -> Show {
     )
 }
 
-/// Asks for a value. `Ok(None)` when cancelled.
+/// Asks for a value. `Ok(None)` when you cancelled or closed the window;
+/// an error when it couldn't ask (no window, a bad answer).
 pub fn ask_value(
     prompter: &dyn Prompter,
     show: Show,
-) -> Result<zeroize::Zeroizing<Vec<u8>>, RpcError> {
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, RpcError> {
     match prompter.ask_value(show) {
-        Ok(Some(v)) if !v.is_empty() => Ok(v),
-        Ok(_) | Err(NoAnswer::Dismissed) => Err(rpc(Code::Refused, "not set")),
-        Err(NoAnswer::Unavailable(why)) => Err(rpc(
+        Ok(Some(v)) if !v.is_empty() => Ok(Some(v)),
+        Ok(_) | Err(NoAnswer::Dismissed) => Ok(None),
+        Err(e) => Err(not_asked(e)),
+    }
+}
+
+/// Asks a yes or no. `Ok(false)` when you said no or closed the window;
+/// an error when it couldn't ask.
+pub fn ask_yes(prompter: &dyn Prompter, show: Show) -> Result<bool, RpcError> {
+    let no = show
+        .choices
+        .first()
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
+    match prompter.ask(show) {
+        Ok(c) => Ok(c != no),
+        Err(NoAnswer::Dismissed) => Ok(false),
+        Err(e) => Err(not_asked(e)),
+    }
+}
+
+/// A prompt that never got an answer from you.
+fn not_asked(e: NoAnswer) -> RpcError {
+    match e {
+        NoAnswer::Invalid(why) => rpc(Code::Invalid, format!("can't show that in a prompt: {why}")),
+        NoAnswer::Mismatch(_) => {
+            eprintln!("skeletald: {e}");
+            rpc(Code::Refused, "the prompt's answer didn't match")
+        }
+        NoAnswer::Unavailable(why) => rpc(
             Code::Refused,
             format!("Skeletal's own window couldn't open ({why})"),
         )
-        .fix("run it again from your desktop session")),
-        Err(NoAnswer::Invalid(why)) => Err(rpc(
-            Code::Invalid,
-            format!("can't show that in a prompt: {why}"),
-        )),
-        Err(e @ NoAnswer::Mismatch(_)) => {
-            eprintln!("skeletald: {e}");
-            Err(rpc(Code::Refused, "not set"))
-        }
+        .fix("run it again from your desktop session"),
+        NoAnswer::Dismissed => rpc(Code::Refused, "not approved"),
     }
 }
 

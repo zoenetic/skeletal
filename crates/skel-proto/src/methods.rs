@@ -729,12 +729,14 @@ pub struct DocSealParams {
     pub recipe: Option<RecipeParams>,
 }
 
-/// The `skeletal:v1:…` text to put in the file as `(sealed)"…"`. Bound to
-/// the vault, item, type and field; recorded when the file is saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocSealResult {
-    pub sealed: String,
+    /// The `skeletal:v1:…` text to put in the file as `(sealed)"…"`. Bound
+    /// to the vault, item, type and field; recorded when the file is
+    /// saved. `None`: you cancelled in the prompt, and nothing changed.
+    #[serde(default)]
+    pub sealed: Option<String>,
 }
 
 // Seals a new value for the editor (SPEC-005 section 4, V3). The value
