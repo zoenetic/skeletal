@@ -42,6 +42,16 @@ fn have(shell: &str) -> bool {
     found
 }
 
+/// The fake `skel` first, then the caller's PATH, so the shells and
+/// `env` are found wherever they live (the Nix build has no /usr/bin).
+fn path(d: &Dir) -> std::ffi::OsString {
+    let mut dirs = vec![d.0.join("bin")];
+    dirs.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    std::env::join_paths(dirs).unwrap()
+}
+
 /// Small deterministic generator, so a failure can be replayed.
 struct Rng(u64);
 
@@ -189,10 +199,7 @@ fn run_with(
         .arg(&script)
         .current_dir(d.0.join("work"))
         .env_clear()
-        .env(
-            "PATH",
-            format!("{}:/usr/bin:/bin", d.0.join("bin").display()),
-        )
+        .env("PATH", path(d))
         .env("HOME", &d.0)
         .env("TERM", "dumb")
         .env("KEEP_ME", "before")
