@@ -151,12 +151,21 @@ fn display_ok_in(runtime: &Path, key: &str, value: &str) -> bool {
 }
 
 /// The desktop's display variables as the user's service manager has
-/// them now (desktops set them there once they're up). Empty if it can't
-/// be asked within a couple of seconds.
+/// them now (desktops set them there once they're up), for when
+/// skeletald's own display is missing or gone (it started before the
+/// desktop, or the compositor restarted). While its own display still
+/// answers, that one is kept, so a running skeletald's prompt can't be
+/// moved elsewhere through the manager. Empty if it can't be asked
+/// within a couple of seconds.
 pub fn display_env() -> Vec<(String, String)> {
     // The whole lookup, checking each display's socket too: a socket that
     // never accepts can hold a blocking connect forever.
-    let lookup = || manager_env().map(|e| pick_display_vars(&e, display_ok));
+    let lookup = || {
+        if own_display_answers() {
+            return Ok(Vec::new());
+        }
+        manager_env().map(|e| pick_display_vars(&e, display_ok))
+    };
     match within(LOOKUP_TIMEOUT, lookup) {
         Some(Ok(vars)) => vars,
         Some(Err(e)) => {
@@ -173,6 +182,13 @@ pub fn display_env() -> Vec<(String, String)> {
             Vec::new()
         }
     }
+}
+
+/// Whether the display skeletald started with is still there.
+fn own_display_answers() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| display_ok(k, &v)))
 }
 
 /// The longest a prompt waits to learn the desktop's display.
@@ -257,21 +273,20 @@ mod tests {
 
     #[test]
     fn a_display_is_checked_at_its_socket() {
-        let dir = std::env::temp_dir().join(format!("skel-display-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        assert!(!display_ok_in(&dir, "WAYLAND_DISPLAY", "wayland-test"));
+        let d = Private::new("display");
+        let dir = &d.0;
+        assert!(!display_ok_in(dir, "WAYLAND_DISPLAY", "wayland-test"));
         let l = std::os::unix::net::UnixListener::bind(dir.join("wayland-test")).unwrap();
         // Ours, so it passes unless this test itself runs under an agent.
         let want = !crate::peer::started_by_agent();
-        assert_eq!(display_ok_in(&dir, "WAYLAND_DISPLAY", "wayland-test"), want);
+        assert_eq!(display_ok_in(dir, "WAYLAND_DISPLAY", "wayland-test"), want);
         assert!(!display_ok_in(
-            &dir,
+            dir,
             "WAYLAND_DISPLAY",
             &dir.join("wayland-test").display().to_string()
         ));
-        assert!(!display_ok_in(&dir, "DISPLAY", "remote:0"));
+        assert!(!display_ok_in(dir, "DISPLAY", "remote:0"));
         drop(l);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
