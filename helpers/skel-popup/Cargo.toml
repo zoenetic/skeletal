@@ -16,4 +16,5 @@ libcosmic = { workspace = true, features = ["single-instance"] }
 rustix = { version = "1.1.6", features = ["net", "process", "std"] }
 skel-pick = { path = "../../crates/skel-pick" }
 skel-proto.workspace = true
+zeroize = "1.9.2"
 tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
