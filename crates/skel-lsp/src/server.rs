@@ -164,6 +164,8 @@ pub struct Server {
     answers: Receiver<Answer>,
     metas: HashMap<String, Meta>,
     sealing: HashMap<u64, Sealing>,
+    /// Per vault, the items last shown as edited outside Skeletal.
+    flags: HashMap<String, Vec<String>>,
     /// `doc.accept` calls waiting on skeletald: the request and its file.
     accepting: HashMap<u64, (RequestId, Uri)>,
     next_token: u64,
@@ -214,6 +216,7 @@ pub fn run(
         answers,
         metas: HashMap::new(),
         sealing: HashMap::new(),
+        flags: HashMap::new(),
         accepting: HashMap::new(),
         next_token: 1,
         refresh_hints,
@@ -372,16 +375,24 @@ impl Server {
                 Meta::Missing(why, Instant::now())
             }
         };
+        let flagged = |m: Option<&Meta>| match m {
+            Some(Meta::Ready(m)) if m.known => m.flagged.clone(),
+            _ => Vec::new(),
+        };
+        let after = flagged(Some(&meta));
         self.metas.insert(vault.clone(), meta);
-        // Items edited outside Skeletal get their warning.
-        let uris: Vec<Uri> = self
-            .docs
-            .iter()
-            .filter(|(_, d)| d.vault.as_deref() == Some(vault.as_str()))
-            .filter_map(|(u, _)| u.parse().ok())
-            .collect();
-        for uri in uris {
-            self.publish(&uri)?;
+        // Items edited outside Skeletal get their warning, or lose it.
+        let before = self.flags.insert(vault.clone(), after.clone());
+        if before.unwrap_or_default() != after {
+            let uris: Vec<Uri> = self
+                .docs
+                .iter()
+                .filter(|(_, d)| d.vault.as_deref() == Some(vault.as_str()))
+                .filter_map(|(u, _)| u.parse().ok())
+                .collect();
+            for uri in uris {
+                self.publish(&uri)?;
+            }
         }
         if self.refresh_hints {
             let id = RequestId::from(format!("skel-{}", self.next_id));
