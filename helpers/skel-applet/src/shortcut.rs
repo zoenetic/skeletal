@@ -15,6 +15,9 @@
 
 use std::path::Path;
 
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
 use cosmic::cosmic_config::{self, ConfigGet, ConfigSet};
 use cosmic_settings_config::shortcuts::{self, Action, Binding, Shortcuts};
 
@@ -103,45 +106,85 @@ fn update(
     }
 }
 
+/// Where settings are kept: COSMIC's config in the program, memory in tests.
+trait Store {
+    /// Ok(None) when the key isn't set; Err when it can't be read or parsed.
+    fn read<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, ()>;
+    fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), ()>;
+}
+
+impl Store for cosmic_config::Config {
+    fn read<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, ()> {
+        match self.get(key) {
+            Ok(v) => Ok(Some(v)),
+            Err(cosmic_config::Error::NotFound) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), ()> {
+        self.set(key, value).map_err(|_| ())
+    }
+}
+
 /// Adds or moves the shortcut as `update` says. Quiet on failure: the popup
 /// can still be bound by hand.
 pub fn ensure() {
     let Some(cmd) = std::env::current_exe().ok().and_then(|exe| command(&exe)) else {
         return;
     };
-    let Ok(own) = cosmic_config::Config::new(crate::ID, 1) else {
+    let (Ok(own), Ok(settings)) = (
+        cosmic_config::Config::new(crate::ID, 1),
+        cosmic_config::Config::new(shortcuts::ID, VERSION),
+    ) else {
         return;
     };
-    let written = match own.get::<String>(WRITTEN) {
-        Ok(w) => Some(w),
-        Err(cosmic_config::Error::NotFound) => None,
-        Err(_) => return,
+    apply(&own, &settings, &cmd);
+}
+
+/// Anything unreadable leaves the person's shortcuts alone, and the applet
+/// tries again at its next start; so does a failed write, since what it
+/// wrote is only noted once the write succeeds.
+fn apply(own: &impl Store, settings: &impl Store, cmd: &str) {
+    let Ok(written) = own.read::<String>(WRITTEN) else {
+        return;
     };
     if written.as_deref().is_some_and(|w| w.is_empty() || w == cmd) {
         return;
     }
-    let Ok(settings) = cosmic_config::Config::new(shortcuts::ID, VERSION) else {
+    let (Ok(defaults), Ok(custom)) = (
+        settings.read::<Shortcuts>("defaults"),
+        settings.read::<Shortcuts>("custom"),
+    ) else {
         return;
     };
-    let defaults = settings.get::<Shortcuts>("defaults").unwrap_or_default();
-    let mut custom = match settings.get::<Shortcuts>("custom") {
-        Ok(custom) => custom,
-        Err(cosmic_config::Error::NotFound) => Shortcuts::default(),
-        // Unreadable: leave the person's shortcuts alone and try next time.
-        Err(_) => return,
-    };
-    let before = custom.clone();
-    let Some(now) = update(&defaults, &mut custom, written.as_deref(), &cmd) else {
+    let defaults = defaults.unwrap_or_default();
+    let before = custom.unwrap_or_default();
+    let mut custom = before.clone();
+    let Some(now) = update(&defaults, &mut custom, written.as_deref(), cmd) else {
         return;
     };
-    if custom != before && settings.set("custom", &custom).is_err() {
-        return;
+    if custom != before {
+        // COSMIC Settings writes the whole map too. Read it again right
+        // before writing, so a shortcut the person saved meanwhile isn't
+        // lost; if it changed, try again next start. (Only a save landing in
+        // the moment between this read and the write could still be lost.)
+        match settings.read::<Shortcuts>("custom") {
+            Ok(seen) if seen.as_ref().unwrap_or(&Shortcuts::default()) == &before => {}
+            _ => return,
+        }
+        if settings.write("custom", &custom).is_err() {
+            return;
+        }
     }
-    let _ = own.set(WRITTEN, now);
+    let _ = own.write(WRITTEN, &now);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
     use super::*;
 
     const AT: &str = "/nix/store/new-skeletal/bin/skel-popup";
@@ -251,6 +294,122 @@ mod tests {
         assert_eq!(command(Path::new("skel-applet")), None, "not absolute");
         assert_eq!(command(Path::new("/a b/skel-applet")), None, "would split");
         std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    /// Settings in memory, as RON text like COSMIC keeps them.
+    #[derive(Default)]
+    struct Mem {
+        data: RefCell<HashMap<String, String>>,
+        unreadable: Vec<&'static str>,
+        fail_writes: bool,
+        /// Replaces `custom` after it is first read, as if COSMIC Settings
+        /// saved in between.
+        then_custom: RefCell<Option<String>>,
+    }
+
+    impl Mem {
+        fn with(key: &str, value: impl Serialize) -> Mem {
+            let m = Mem::default();
+            m.put(key, value);
+            m
+        }
+
+        fn put(&self, key: &str, value: impl Serialize) {
+            let text = ron::to_string(&value).expect("ron");
+            self.data.borrow_mut().insert(key.to_owned(), text);
+        }
+
+        fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
+            let text = self.data.borrow().get(key).cloned()?;
+            Some(ron::from_str(&text).expect("parse"))
+        }
+    }
+
+    impl Store for Mem {
+        fn read<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, ()> {
+            if self.unreadable.contains(&key) {
+                return Err(());
+            }
+            let value = self.get(key);
+            let next = (key == "custom")
+                .then(|| self.then_custom.borrow_mut().take())
+                .flatten();
+            if let Some(next) = next {
+                self.data.borrow_mut().insert(key.to_owned(), next);
+            }
+            Ok(value)
+        }
+
+        fn write<T: Serialize>(&self, key: &str, value: &T) -> Result<(), ()> {
+            if self.fail_writes {
+                return Err(());
+            }
+            self.put(key, value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn first_start_writes_and_remembers() {
+        let (own, settings) = (Mem::default(), Mem::default());
+        apply(&own, &settings, AT);
+        let custom: Shortcuts = settings.get("custom").expect("written");
+        assert_eq!(custom.0.values().next(), Some(&spawn(AT)));
+        assert_eq!(own.get::<String>(WRITTEN).as_deref(), Some(AT));
+    }
+
+    #[test]
+    fn unreadable_settings_are_left_alone() {
+        for key in ["custom", "defaults"] {
+            let own = Mem::default();
+            let settings = Mem {
+                unreadable: vec![key],
+                ..Mem::default()
+            };
+            apply(&own, &settings, AT);
+            assert!(settings.data.borrow().is_empty(), "{key}");
+            assert_eq!(
+                own.get::<String>(WRITTEN),
+                None,
+                "{key}: try again next start"
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_not_remembered() {
+        let own = Mem::default();
+        let settings = Mem {
+            fail_writes: true,
+            ..Mem::default()
+        };
+        apply(&own, &settings, AT);
+        assert_eq!(own.get::<String>(WRITTEN), None);
+    }
+
+    #[test]
+    fn a_save_in_between_wins() {
+        let own = Mem::default();
+        let settings = Mem::with("custom", with("Ctrl+Alt+t", spawn("terminal")));
+        let theirs = with("Super+e", spawn("files"));
+        *settings.then_custom.borrow_mut() = Some(ron::to_string(&theirs).expect("ron"));
+        apply(&own, &settings, AT);
+        assert_eq!(settings.get::<Shortcuts>("custom"), Some(theirs));
+        assert_eq!(own.get::<String>(WRITTEN), None);
+    }
+
+    #[test]
+    fn nothing_is_read_once_done() {
+        for done in ["", AT] {
+            let own = Mem::with(WRITTEN, done);
+            let settings = Mem {
+                unreadable: vec!["custom", "defaults"],
+                fail_writes: true,
+                ..Mem::default()
+            };
+            apply(&own, &settings, AT);
+            assert_eq!(own.get::<String>(WRITTEN).as_deref(), Some(done));
+        }
     }
 
     #[test]

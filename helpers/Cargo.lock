@@ -4682,6 +4682,7 @@ dependencies = [
  "libcosmic",
  "ron",
  "rustix 1.1.6",
+ "serde",
  "skel-proto",
  "tokio",
 ]
