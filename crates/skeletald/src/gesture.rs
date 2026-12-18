@@ -378,17 +378,22 @@ pub fn need(
             if locked() {
                 return Err(locked_err());
             }
+            let what = if req.method == ItemCode::NAME {
+                "2FA code"
+            } else {
+                "value"
+            };
             match p.to {
                 GetTo::Screen => ask(confirm(
                     peer,
-                    "Show this value on screen?",
+                    &format!("Show this {what} on screen?"),
                     None,
                     vec![p.path],
                     vec![choice("cancel", "Cancel"), primary("show", "Show")],
                 )),
                 GetTo::Clipboard => ask(confirm(
                     peer,
-                    "Copy this value?",
+                    &format!("Copy this {what}?"),
                     Some("The clipboard is cleared after 30 seconds".into()),
                     vec![p.path],
                     vec![choice("cancel", "Cancel"), primary("copy", "Copy")],
