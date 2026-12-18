@@ -21,7 +21,7 @@
           buildAndTestSubdir = "helpers";
           # libcosmic and its forks come from GitHub. Update this hash when
           # helpers/Cargo.lock changes: `nix build .#helpers` prints the new one.
-          cargoHash = "sha256-1H4SwjXJ5mMpZAEcuXjX27d8IOZBsq8FuyTxVW4fxZA=";
+          cargoHash = "sha256-r85WjCQ3ypyb/0QLQiiJBJpzXIpiyosn7xKOyOo1h1s=";
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = with pkgs; [ libxkbcommon wayland expat fontconfig freetype ];
           # The windowing and GPU libraries are loaded at run time.
