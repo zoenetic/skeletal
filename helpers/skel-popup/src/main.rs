@@ -58,7 +58,8 @@ enum Seen {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Seen(Seen),
+    /// What skeletald said, for the opening it was asked in.
+    Seen(u64, Seen),
     Query(String),
     /// Up or Down.
     Move(isize),
@@ -91,6 +92,8 @@ struct Popup {
     hits: Vec<Hit>,
     sel: usize,
     input: widget::Id,
+    /// Counts openings, so an answer to an earlier one is dropped.
+    opening: u64,
 }
 
 fn main() -> cosmic::iced::Result {
@@ -112,7 +115,7 @@ fn connect() -> Result<Client, Seen> {
     let hello = c
         .hello("skel-popup", env!("CARGO_PKG_VERSION"))
         .map_err(|_| Seen::Unreachable)?;
-    if hello.caller_class != CallerClass::Helper {
+    if hello.caller_class != CallerClass::Popup {
         return Err(Seen::NotShortcut);
     }
     Ok(c)
@@ -152,13 +155,14 @@ fn load(shared: &Shared) -> Seen {
 impl Popup {
     fn fetch(&self) -> Task<Message> {
         let shared = self.conn.clone();
+        let opening = self.opening;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || load(&shared))
                     .await
                     .unwrap_or(Seen::Unreachable)
             },
-            |s| cosmic::Action::App(Message::Seen(s)),
+            move |s| cosmic::Action::App(Message::Seen(opening, s)),
         )
     }
 
@@ -167,6 +171,7 @@ impl Popup {
             return Task::none();
         }
         self.open = true;
+        self.opening += 1;
         self.seen = Seen::Loading;
         let window = self.window;
         let surface = cosmic::surface::surface_task(app_layer_shell(
@@ -205,6 +210,8 @@ impl Popup {
         if matches!(self.seen, Seen::NotShortcut) {
             std::process::exit(0);
         }
+        // The list goes too, not only what was found in it.
+        self.seen = Seen::Loading;
         destroy_layer_surface(self.window)
     }
 
@@ -250,6 +257,7 @@ impl cosmic::Application for Popup {
             hits: Vec::new(),
             sel: 0,
             input: widget::Id::unique(),
+            opening: 0,
         };
         // The first run is a press of the shortcut too.
         let task = app.show();
@@ -258,7 +266,9 @@ impl cosmic::Application for Popup {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Seen(s) => {
+            // Closed meanwhile, or from an earlier opening: dropped.
+            Message::Seen(n, _) if !self.open || n != self.opening => {}
+            Message::Seen(_, s) => {
                 if let Seen::Items(items) = &s {
                     self.index = Some(Index::new(items.as_ref().clone()));
                     self.search();
