@@ -35,7 +35,12 @@ impl Home {
 
     /// `$SKELETAL_HOME`, else `~/.skeletal`.
     pub fn from_env() -> Option<Home> {
-        skel_proto::paths::home().map(Home::new)
+        if let Some(h) = std::env::var_os("SKELETAL_HOME").filter(|v| !v.is_empty()) {
+            return Some(Home::new(h));
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| Home::new(PathBuf::from(h).join(".skeletal")))
     }
 
     pub fn root(&self) -> &Path {

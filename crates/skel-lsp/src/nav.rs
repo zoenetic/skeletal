@@ -29,6 +29,17 @@ pub struct Target {
     pub field: Option<String>,
 }
 
+/// Skeletal's home folder: `$SKELETAL_HOME`, else `~/.skeletal` (as
+/// skeletald finds it). Home vault files are `<name>.skel.kdl` in it.
+pub fn home() -> Option<PathBuf> {
+    if let Some(h) = std::env::var_os("SKELETAL_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(h));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".skeletal"))
+}
+
 /// `file:///…` for a path, percent-encoding all but plain path bytes.
 pub fn file_uri(path: &Path) -> Option<String> {
     let s = path.to_str()?;
@@ -70,7 +81,13 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
 /// Skeletal files on disk that aren't open: `*.skel.kdl` in the home
 /// folder, and `*.skel.kdl` and `skeletal.kdl` at the top of each
 /// workspace folder. Not recursive: committed config sits at the root.
-pub fn disk_sources(home: Option<&Path>, roots: &[PathBuf], open: &HashSet<String>) -> Vec<Source> {
+/// Regular files only: a symlink (a clone could ship one pointing
+/// anywhere) is skipped. `open` holds the paths of open documents.
+pub fn disk_sources(
+    home: Option<&Path>,
+    roots: &[PathBuf],
+    open: &HashSet<PathBuf>,
+) -> Vec<Source> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let dirs = home
@@ -96,11 +113,11 @@ pub fn disk_sources(home: Option<&Path>, roots: &[PathBuf], open: &HashSet<Strin
                 return out;
             }
             let Some(uri) = file_uri(&p) else { continue };
-            if open.contains(&uri) || !seen.insert(uri.clone()) {
+            if open.contains(&p) || !seen.insert(uri.clone()) {
                 continue;
             }
-            let small =
-                std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= BIG_FILE as u64);
+            let small = std::fs::symlink_metadata(&p)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() <= BIG_FILE as u64);
             if !small {
                 continue;
             }
