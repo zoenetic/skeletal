@@ -11,4 +11,4 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-skel-proto = { path = "../skel-proto" }
+skel-proto = { version = "0.0.1", path = "../skel-proto" }
