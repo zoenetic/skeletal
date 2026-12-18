@@ -51,6 +51,15 @@
           postInstall = ''
             install -Dm644 helpers/skel-applet/data/dev.skeletal.Applet.desktop \
               $out/share/applications/dev.skeletal.Applet.desktop
+            # systemd user units: the socket from login, skeletald on first
+            # use. lib/ for NixOS (systemd.packages), share/ for profiles.
+            for u in skeletald.socket skeletald.service; do
+              mkdir -p $out/lib/systemd/user
+              substitute packaging/systemd/$u $out/lib/systemd/user/$u \
+                --subst-var-by bindir $out/bin
+            done
+            mkdir -p $out/share/systemd
+            ln -s ../../lib/systemd/user $out/share/systemd/user
           '';
           meta = {
             description = "Secrets and password management for Linux";
@@ -60,6 +69,27 @@
         };
         default = skeletal;
       });
+
+      # NixOS: `services.skeletal.enable = true;` installs Skeletal and
+      # listens on every user's socket from login.
+      nixosModules.default = { config, lib, pkgs, ... }:
+        let cfg = config.services.skeletal; in
+        {
+          options.services.skeletal = {
+            enable = lib.mkEnableOption "Skeletal, with skeletald started at login";
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.stdenv.hostPlatform.system}.skeletal;
+              defaultText = lib.literalExpression "skeletal.packages.\${system}.skeletal";
+              description = "The Skeletal package to use.";
+            };
+          };
+          config = lib.mkIf cfg.enable {
+            environment.systemPackages = [ cfg.package ];
+            systemd.packages = [ cfg.package ];
+            systemd.user.sockets.skeletald.wantedBy = [ "sockets.target" ];
+          };
+        };
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {
@@ -80,6 +110,39 @@
           done
           touch $out
         '';
+        # On a NixOS machine with the module on: the socket is there from
+        # login, before skeletald runs, and the first `skel` starts it.
+        service = pkgs.testers.runNixOSTest {
+          name = "skeletald-at-login";
+          nodes.machine = {
+            imports = [ self.nixosModules.default ];
+            services.skeletal.enable = true;
+            users.users.alice = { isNormalUser = true; uid = 1000; linger = true; };
+          };
+          testScript = ''
+            def alice(cmd):
+                return f"su - alice -c 'XDG_RUNTIME_DIR=/run/user/1000 {cmd}'"
+
+            machine.wait_for_unit("user@1000.service")
+            machine.wait_until_succeeds(alice("systemctl --user is-active skeletald.socket"))
+            machine.succeed("test -S /run/user/1000/skeletal/skeletald.sock")
+            machine.succeed("test $(stat -c %a /run/user/1000/skeletal) = 700")
+            machine.succeed("test $(stat -c %a /run/user/1000/skeletal/skeletald.sock) = 600")
+            machine.fail(alice("systemctl --user is-active skeletald.service"))
+
+            out = machine.succeed(alice("skel status 2>&1 || true"))
+            assert "skel init" in out, out
+            machine.succeed(alice("systemctl --user is-active skeletald.service"))
+            pid = machine.succeed(alice("systemctl --user show -P MainPID skeletald.service")).strip()
+            machine.succeed(f"test $(readlink /proc/{pid}/exe) = $(readlink -f $(which skeletald))")
+
+            # Stopped (or crashed), it comes back on the next use.
+            machine.succeed(alice("systemctl --user stop skeletald.service"))
+            machine.succeed("test -S /run/user/1000/skeletal/skeletald.sock")
+            machine.succeed(alice("skel status 2>&1 || true"))
+            machine.succeed(alice("systemctl --user is-active skeletald.service"))
+          '';
+        };
       });
     };
 }
