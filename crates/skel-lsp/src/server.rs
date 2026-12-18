@@ -1100,7 +1100,7 @@ impl Server {
             .iter()
             .map(|(uri, d)| nav::Source {
                 uri: uri.clone(),
-                text: d.text.clone(),
+                text: std::sync::Arc::from(d.text.as_str()),
             })
             .collect();
         out.sort_by(|a, b| a.uri.cmp(&b.uri));

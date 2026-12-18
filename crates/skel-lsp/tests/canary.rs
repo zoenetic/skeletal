@@ -4,6 +4,7 @@
 //! garbage or asks for logs.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -23,8 +24,18 @@ fn frame(v: &Value) -> Vec<u8> {
 fn run(args: &[&str], input: &[u8]) -> (String, String) {
     static N: AtomicUsize = AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
-    let tmp = std::env::temp_dir().join(format!("skel-lsp-canary-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&tmp).expect("temp dir");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let tmp = std::env::temp_dir().join(format!(
+        "skel-lsp-canary-{}-{n}-{nanos}",
+        std::process::id()
+    ));
+    // A new private folder: fails rather than use one someone else made.
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&tmp)
+        .expect("temp dir");
     let mut child = Command::new(env!("CARGO_BIN_EXE_skel-lsp"))
         .args(args)
         .env_clear()

@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use lsp_types::{Location, Uri};
 use skel_core::format::{FileKind, RefPath};
@@ -18,7 +20,7 @@ const MAX_FILES: usize = 256;
 /// A file to look in: an open document's text, or one read from disk.
 pub struct Source {
     pub uri: String,
-    pub text: String,
+    pub text: Arc<str>,
 }
 
 /// What a request is about: an item, or one of its fields.
@@ -97,9 +99,15 @@ struct Stamp {
 
 /// Texts read from disk, kept by path while the file is unchanged, so a
 /// navigation request opens and checks each file but only reads the ones
-/// that changed.
+/// that changed. A file changed in the last [`RACY`] is always reread: a
+/// same-length rewrite within one timestamp tick keeps its stamp (git's
+/// "racily clean" rule). The texts stay in memory, not zeroised, while
+/// the server runs; vault files hold only sealed values.
 #[derive(Debug, Default)]
-pub struct DiskCache(HashMap<PathBuf, (Stamp, String)>);
+pub struct DiskCache(HashMap<PathBuf, (Stamp, Arc<str>)>);
+
+/// How recent a change is too recent to trust the stamp.
+const RACY: Duration = Duration::from_secs(2);
 
 /// Skeletal files on disk that aren't open: `*.skel.kdl` in the home
 /// folder, and `*.skel.kdl` and `skeletal.kdl` at the top of each
@@ -144,7 +152,7 @@ pub fn disk_sources(
             if let Some((stamp, text)) = read_regular(&p, cache.0.remove(&p)) {
                 out.push(Source {
                     uri,
-                    text: text.clone(),
+                    text: Arc::clone(&text),
                 });
                 fresh.insert(p, (stamp, text));
             }
@@ -159,7 +167,7 @@ pub fn disk_sources(
 /// without blocking (a FIFO), then checked on the open handle, so a file
 /// swapped for a link between listing and reading is never read. The text
 /// in `cached` is used if the file is unchanged since it was read.
-fn read_regular(p: &Path, cached: Option<(Stamp, String)>) -> Option<(Stamp, String)> {
+fn read_regular(p: &Path, cached: Option<(Stamp, Arc<str>)>) -> Option<(Stamp, Arc<str>)> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
@@ -181,8 +189,14 @@ fn read_regular(p: &Path, cached: Option<(Stamp, String)>) -> Option<(Stamp, Str
         mtime: (meta.mtime(), meta.mtime_nsec()),
         ctime: (meta.ctime(), meta.ctime_nsec()),
     };
+    let settled = meta
+        .modified()
+        .ok()
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age >= RACY);
     if let Some((s, text)) = cached
         && s == stamp
+        && settled
     {
         return Some((stamp, text));
     }
@@ -190,7 +204,7 @@ fn read_regular(p: &Path, cached: Option<(Stamp, String)>) -> Option<(Stamp, Str
     file.take(BIG_FILE as u64 + 1)
         .read_to_string(&mut text)
         .ok()?;
-    (text.len() <= BIG_FILE).then_some((stamp, text))
+    (text.len() <= BIG_FILE).then(|| (stamp, Arc::from(text)))
 }
 
 /// The item's name string, after its type word.
@@ -314,33 +328,65 @@ pub fn references(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::fs::File;
+
+    /// A fresh, private (0700) folder: never one someone else made.
+    pub(crate) fn private_dir(tag: &str) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("{tag}-{}-{nanos}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .expect("new private dir");
+        dir
+    }
 
     fn texts(dir: &Path, cache: &mut DiskCache) -> Vec<String> {
         disk_sources(None, &[dir.to_path_buf()], &HashSet::new(), cache)
             .into_iter()
-            .map(|s| s.text)
+            .map(|s| s.text.to_string())
             .collect()
+    }
+
+    fn write_at(p: &Path, text: &str, secs_ago: u64) {
+        std::fs::write(p, text).expect("write");
+        let at = SystemTime::now() - Duration::from_secs(secs_ago);
+        File::options()
+            .write(true)
+            .open(p)
+            .and_then(|f| f.set_modified(at))
+            .expect("set mtime");
     }
 
     #[test]
     fn disk_texts_are_reread_only_when_the_file_changes() {
-        let dir = std::env::temp_dir().join(format!("skel-lsp-nav-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("dir");
+        let dir = private_dir("skel-lsp-nav");
         let f = dir.join("a.skel.kdl");
-        std::fs::write(&f, "vault \"a\"\n").expect("write");
         let mut cache = DiskCache::default();
+        write_at(&f, "vault \"a\"\n", 100);
         assert_eq!(texts(&dir, &mut cache), ["vault \"a\"\n"]);
-        assert_eq!(cache.0.len(), 1);
-        // Same length, new text: the stamp changes, so it's read again.
-        std::fs::write(&f, "vault \"b\"\n").expect("write");
+        let first = Arc::clone(&cache.0[&f].1);
+        // Unchanged and settled: the same text, not read again.
+        texts(&dir, &mut cache);
+        assert!(Arc::ptr_eq(&first, &cache.0[&f].1));
+        // Same length, new text and mtime: read again.
+        write_at(&f, "vault \"b\"\n", 50);
         assert_eq!(texts(&dir, &mut cache), ["vault \"b\"\n"]);
+        // Changed just now: always read, even if the stamp matched.
+        write_at(&f, "vault \"c\"\n", 0);
+        texts(&dir, &mut cache);
+        let recent = Arc::clone(&cache.0[&f].1);
+        texts(&dir, &mut cache);
+        assert!(!Arc::ptr_eq(&recent, &cache.0[&f].1));
         // Swapped for a symlink: skipped, and out of the cache.
         std::fs::remove_file(&f).expect("rm");
         let other = dir.join("elsewhere");
-        std::fs::write(&other, "vault \"c\"\n").expect("write");
+        std::fs::write(&other, "vault \"d\"\n").expect("write");
         std::os::unix::fs::symlink(&other, &f).expect("symlink");
         assert!(texts(&dir, &mut cache).is_empty());
         assert!(cache.0.is_empty());
