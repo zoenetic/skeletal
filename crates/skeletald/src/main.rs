@@ -141,17 +141,23 @@ fn main() {
             }
         });
     }
-    // The panel applet, installed next to us, may see state and lock.
-    let helper_exes: Vec<String> = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("skel-applet")))
-        .and_then(|p| p.canonicalize().ok())
-        .map(|p| p.display().to_string())
-        .into_iter()
-        .collect();
+    // The panel applet and the popup, installed next to us.
+    let beside = |name: &str| -> Vec<String> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(name)))
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.display().to_string())
+            .into_iter()
+            .collect()
+    };
+    let helpers = skel_core::policy::Helpers {
+        applet: beside("skel-applet"),
+        popup: beside("skel-popup"),
+    };
     let server = Server {
         keyholder,
-        helper_exes,
+        helpers,
         audit,
         prompter,
         refusals,

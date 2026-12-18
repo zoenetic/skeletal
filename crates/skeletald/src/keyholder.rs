@@ -374,6 +374,16 @@ impl Keyholder {
         })
     }
 
+    /// One item's metadata, as `item.list` gives it.
+    pub fn item_info(&mut self, vault: &str, item: &str) -> Result<Option<ItemInfo>, RpcError> {
+        let p = ItemListParams {
+            vault: Some(vault.to_owned()),
+            query: Some(item.to_owned()),
+            item_type: None,
+        };
+        Ok(self.list(&p)?.into_iter().find(|i| i.name == item))
+    }
+
     pub fn get(&mut self, path: &str) -> Result<Zeroizing<Vec<u8>>, RpcError> {
         self.with_field(path, |v, _, _, item, field| v.open_field(item, field))
     }

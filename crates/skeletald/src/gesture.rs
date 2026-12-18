@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use skel_core::format::{AgentsFile, HomeGrant, RepoRule};
+use skel_core::policy::Class;
 use skel_proto::RpcError;
 use skel_proto::error::Code;
 use skel_proto::methods::*;
@@ -253,6 +254,53 @@ fn confirm(
     }
 }
 
+/// The popup (M3, Oz's Q1): the shortcut, a search and Enter are the
+/// gesture for a copy, so a copy asks nothing more. Still asks for a
+/// sensitive vault, and for Show. An item edited outside Skeletal (F3)
+/// isn't handed out at all until a write confirms it.
+fn popup_get(kh: &Mutex<Keyholder>, peer: &Peer, p: ItemGetParams) -> Result<Need, RpcError> {
+    let ask = |show| {
+        Ok(Need::Ask {
+            show: Box::new(show),
+            remember: None,
+            grants: None,
+            agent: None,
+            rules: None,
+        })
+    };
+    match p.to {
+        GetTo::Pipe => Err(rpc(
+            Code::Refused,
+            "the popup copies or shows values; it can't take them",
+        )),
+        GetTo::Screen => ask(confirm(
+            peer,
+            "Show this value?",
+            None,
+            vec![p.path],
+            vec![choice("cancel", "Cancel"), primary("show", "Show")],
+        )),
+        GetTo::Clipboard => {
+            let (vname, _, _) = crate::vault::split_path(&p.path)?;
+            let sensitive = kh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_sensitive(&vname)
+                .unwrap_or(true);
+            if !sensitive {
+                return Ok(Need::Nothing);
+            }
+            ask(confirm(
+                peer,
+                "Copy this value?",
+                Some("The clipboard is cleared after 30 seconds".into()),
+                vec![p.path],
+                vec![choice("cancel", "Cancel"), primary("copy", "Copy")],
+            ))
+        }
+    }
+}
+
 /// Refusing here, not skipping the ask, means an unlock between this
 /// check and the request can't let it through unasked.
 fn locked_err() -> RpcError {
@@ -284,6 +332,36 @@ pub fn need(
         })
     };
     match req.method.as_str() {
+        ItemGet::NAME if peer.class == Class::Popup => {
+            let p: ItemGetParams = req.params()?;
+            if locked() {
+                return Err(locked_err());
+            }
+            popup_get(kh, peer, p)
+        }
+        ItemPut::NAME if peer.class == Class::Popup => {
+            let p: ItemPutParams = req.params()?;
+            if locked() {
+                return Err(locked_err());
+            }
+            let (vname, _, _) = crate::vault::split_path(&p.path)?;
+            let sensitive = kh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_sensitive(&vname)
+                .unwrap_or(true);
+            if sensitive {
+                ask(confirm(
+                    peer,
+                    "Save this change?",
+                    None,
+                    vec![p.path],
+                    vec![choice("cancel", "Cancel"), primary("save", "Save")],
+                ))
+            } else {
+                Ok(Need::Nothing)
+            }
+        }
         ItemGet::NAME => {
             let p: ItemGetParams = req.params()?;
             if locked() {
@@ -910,7 +988,7 @@ mod tests {
             .init("personal", b"correct horse")
             .unwrap();
         let (a, _b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut peer = crate::peer::inspect(&a, "", &[]).unwrap();
+        let mut peer = crate::peer::inspect(&a, "", &Default::default()).unwrap();
         let long = format!("personal/{}", "x".repeat(100));
         let req = |m: &str, p: serde_json::Value| Request::new(1, m, &p, 0);
         let path = serde_json::json!({ "path": long });
@@ -955,7 +1033,7 @@ mod tests {
             assert_eq!(show.check(), Ok(()), "{}", r.method);
         }
         // A parent we can't read: no "Until locked", nothing remembered.
-        let mut hidden = crate::peer::inspect(&a, "", &[]).unwrap();
+        let mut hidden = crate::peer::inspect(&a, "", &Default::default()).unwrap();
         hidden.parent = None;
         hidden.parent_exe = None;
         hidden.parent_argv = None;
@@ -969,7 +1047,7 @@ mod tests {
         let script = dir.join("deploy.sh");
         std::fs::write(&script, "sleep 30; true\n").unwrap();
         let (sh, kid) = crate::peer::script_parent(&dir, "deploy.sh");
-        let mut named = crate::peer::inspect(&a, "", &[]).unwrap();
+        let mut named = crate::peer::inspect(&a, "", &Default::default()).unwrap();
         named.pid = kid;
         named.parent = Some("sh deploy.sh".into());
         named.parent_pid = Some(sh.id() as i32);
@@ -1022,7 +1100,7 @@ mod tests {
         show.id = "x".into();
         assert_eq!(show.check(), Ok(()), "rules.allow");
         assert!(show.names[0].ends_with(&found[0].1), "says which vault");
-        let mut agent = crate::peer::inspect(&a, "", &[]).unwrap();
+        let mut agent = crate::peer::inspect(&a, "", &Default::default()).unwrap();
         agent.agent = Some("claude".repeat(30));
         let argv: Vec<String> = ["npm", "run", "it's \"odd\"", "a\nb"]
             .map(String::from)

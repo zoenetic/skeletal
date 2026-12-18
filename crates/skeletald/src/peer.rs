@@ -182,7 +182,7 @@ fn uid_of(pid: i32) -> Option<u32> {
 pub fn inspect(
     stream: &UnixStream,
     skel_exe: &str,
-    helper_exes: &[String],
+    helpers: &policy::Helpers,
 ) -> std::io::Result<Peer> {
     let cred = rustix::net::sockopt::socket_peercred(stream)?;
     let pid = cred.pid.as_raw_nonzero().get();
@@ -213,7 +213,7 @@ pub fn inspect(
     if stat(pid).map(|s| s.1) != Some(start) {
         return Err(std::io::Error::other("the caller went away"));
     }
-    let class = policy::classify(&caller, &ancestors, skel_exe, helper_exes, orphaned);
+    let class = policy::classify(&caller, &ancestors, skel_exe, helpers, orphaned);
     let (session, mcp) = agent_facts(&caller, (pid, start), &ancestors, &ids);
     let up = ancestors.first().filter(|p| !p.unreadable);
     Ok(Peer {
@@ -717,7 +717,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let p = inspect(&a, &me, &[]).unwrap();
+        let p = inspect(&a, &me, &Default::default()).unwrap();
         assert_eq!(p.pid as u32, std::process::id());
         assert_eq!(p.uid, rustix::process::getuid().as_raw());
         // Run under an agent or not, the class is one of these two.

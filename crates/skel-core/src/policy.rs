@@ -40,8 +40,26 @@ pub enum Class {
     /// One of Skeletal's own desktop helpers (the panel applet), started
     /// from its installed path. Sees state and can lock; never values.
     Helper,
+    /// Skeletal's search popup, from its installed path, started by the
+    /// desktop's own shortcut handler (see [`POPUP_LAUNCHERS`]). Lists
+    /// items, copies on Enter, saves one item's existing fields (M3, Q1).
+    Popup,
     Other,
 }
+
+/// Installed paths of Skeletal's desktop helpers, by role.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Helpers {
+    pub applet: Vec<String>,
+    pub popup: Vec<String>,
+}
+
+/// Programs that start the popup when you press its shortcut, by
+/// executable name. COSMIC runs shortcut commands itself, through
+/// `/bin/sh -c`, which execs the command, so the popup's parent is the
+/// compositor. Started any other way (a terminal, a script), the popup
+/// is nobody special and gets no values.
+pub const POPUP_LAUNCHERS: &[&str] = &["cosmic-comp"];
 
 /// Agent programs by executable or script name.
 pub const AGENT_NAMES: &[&str] = &[
@@ -119,24 +137,27 @@ pub fn is_agent_program(p: &Proc) -> bool {
 
 /// `caller` is the connecting process, `ancestors` its parents up to init.
 /// `orphaned`: the caller's parent is init or a user service manager.
-/// `helper_exes`: installed paths of Skeletal's desktop helpers.
+/// `helpers`: installed paths of Skeletal's desktop helpers.
 pub fn classify(
     caller: &Proc,
     ancestors: &[Proc],
     skel_exe: &str,
-    helper_exes: &[String],
+    helpers: &Helpers,
     orphaned: bool,
 ) -> Class {
+    let is = |paths: &[String]| {
+        !caller.unreadable && !orphaned && paths.iter().any(|h| !h.is_empty() && *h == caller.exe)
+    };
+    let launched = ancestors
+        .first()
+        .is_some_and(|p| !p.unreadable && POPUP_LAUNCHERS.contains(&base(&p.exe)));
     if is_agent(caller) || ancestors.iter().any(is_agent) {
         Class::Agent
     } else if !skel_exe.is_empty() && caller.exe == skel_exe && !caller.unreadable && !orphaned {
         Class::Terminal
-    } else if !caller.unreadable
-        && !orphaned
-        && helper_exes
-            .iter()
-            .any(|h| !h.is_empty() && *h == caller.exe)
-    {
+    } else if is(&helpers.popup) && launched {
+        Class::Popup
+    } else if is(&helpers.applet) {
         Class::Helper
     } else {
         Class::Other
@@ -159,8 +180,47 @@ mod tests {
     const SKEL: &str = "/usr/bin/skel";
 
     #[test]
+    fn the_popup_counts_only_when_the_desktop_started_it() {
+        let helpers = Helpers {
+            applet: vec!["/opt/skel/skel-applet".to_string()],
+            popup: vec!["/opt/skel/skel-popup".to_string()],
+        };
+        let popup = p("/opt/skel/skel-popup", &["skel-popup"]);
+        let comp = p("/usr/bin/cosmic-comp", &["cosmic-comp"]);
+        let shell = p("/usr/bin/bash", &["bash"]);
+        let c = |me: &Proc, up: &[Proc], orphaned| classify(me, up, SKEL, &helpers, orphaned);
+        // Pressed the shortcut: COSMIC's sh execs it, so the parent is the
+        // compositor.
+        assert_eq!(c(&popup, std::slice::from_ref(&comp), false), Class::Popup);
+        // Run from a terminal or a script: nobody special.
+        assert_eq!(
+            c(&popup, &[shell.clone(), comp.clone()], false),
+            Class::Other
+        );
+        assert_eq!(c(&popup, &[], true), Class::Other);
+        // The applet's path doesn't make a popup, or the reverse.
+        let applet = p("/opt/skel/skel-applet", &["skel-applet"]);
+        assert_eq!(
+            c(&applet, std::slice::from_ref(&comp), false),
+            Class::Helper
+        );
+        let fake = p("/tmp/skel-popup", &["skel-popup"]);
+        assert_eq!(c(&fake, std::slice::from_ref(&comp), false), Class::Other);
+        // A compositor we can't read proves nothing.
+        let mut hidden = comp.clone();
+        hidden.unreadable = true;
+        assert_eq!(c(&popup, &[hidden], false), Class::Other);
+        // An agent above it still wins.
+        let agent = p("/usr/bin/claude", &["claude"]);
+        assert_eq!(c(&popup, &[comp, agent], false), Class::Agent);
+    }
+
+    #[test]
     fn helpers_are_known_by_path() {
-        let helpers = vec!["/usr/libexec/skel-applet".to_string()];
+        let helpers = Helpers {
+            applet: vec!["/usr/libexec/skel-applet".to_string()],
+            popup: vec![],
+        };
         let applet = p("/usr/libexec/skel-applet", &["skel-applet"]);
         let panel = p("/usr/bin/cosmic-panel", &["cosmic-panel"]);
         let c = |me: &Proc, up: &[Proc]| classify(me, up, SKEL, &helpers, false);
@@ -184,7 +244,13 @@ mod tests {
         let shell = p("/usr/bin/bash", &["bash"]);
         let skel = p(SKEL, &["skel", "get", "x"]);
         assert_eq!(
-            classify(&skel, std::slice::from_ref(&shell), SKEL, &[], false),
+            classify(
+                &skel,
+                std::slice::from_ref(&shell),
+                SKEL,
+                &Helpers::default(),
+                false
+            ),
             Class::Terminal
         );
         assert_eq!(
@@ -192,7 +258,7 @@ mod tests {
                 &p("/usr/bin/python3", &["python3", "x.py"]),
                 std::slice::from_ref(&shell),
                 SKEL,
-                &[],
+                &Helpers::default(),
                 false
             ),
             Class::Other
@@ -211,7 +277,7 @@ mod tests {
                 &skel,
                 &[shell.clone(), claude, shell.clone()],
                 SKEL,
-                &[],
+                &Helpers::default(),
                 false
             ),
             Class::Agent
@@ -222,26 +288,35 @@ mod tests {
                 &skel,
                 &[p("/home/oz/.local/bin/claude", &["claude"])],
                 SKEL,
-                &[],
+                &Helpers::default(),
                 false
             ),
             Class::Agent
         );
         assert_eq!(
-            classify(&skel, &[p("/usr/bin/aider", &["aider"])], SKEL, &[], false),
+            classify(
+                &skel,
+                &[p("/usr/bin/aider", &["aider"])],
+                SKEL,
+                &Helpers::default(),
+                false
+            ),
             Class::Agent
         );
         // The marker in the environment.
         let mut marked = shell.clone();
         marked.agent_env = true;
-        assert_eq!(classify(&skel, &[marked], SKEL, &[], false), Class::Agent);
+        assert_eq!(
+            classify(&skel, &[marked], SKEL, &Helpers::default(), false),
+            Class::Agent
+        );
         // A program merely named like a file doesn't count.
         assert_eq!(
             classify(
                 &p("/usr/bin/vim", &["vim", "notes/claude-ideas.md"]),
                 &[],
                 SKEL,
-                &[],
+                &Helpers::default(),
                 false
             ),
             Class::Other
@@ -254,18 +329,30 @@ mod tests {
         let skel = p(SKEL, &["skel", "get", "x"]);
         let up = std::slice::from_ref(&shell);
         // Orphaned (double fork, setsid): not a terminal.
-        assert_eq!(classify(&skel, &[], SKEL, &[], true), Class::Other);
+        assert_eq!(
+            classify(&skel, &[], SKEL, &Helpers::default(), true),
+            Class::Other
+        );
         // Unreadable caller: not a terminal.
         let hidden = Proc {
             unreadable: true,
             ..skel.clone()
         };
-        assert_eq!(classify(&hidden, up, SKEL, &[], false), Class::Other);
+        assert_eq!(
+            classify(&hidden, up, SKEL, &Helpers::default(), false),
+            Class::Other
+        );
         // skel not found next to skeletald: nobody is a terminal, and an
         // unreadable exe ("") never matches.
         let blank = p("", &[]);
-        assert_eq!(classify(&blank, up, "", &[], false), Class::Other);
-        assert_eq!(classify(&skel, up, "", &[], false), Class::Other);
+        assert_eq!(
+            classify(&blank, up, "", &Helpers::default(), false),
+            Class::Other
+        );
+        assert_eq!(
+            classify(&skel, up, "", &Helpers::default(), false),
+            Class::Other
+        );
     }
 
     #[test]
@@ -280,12 +367,21 @@ mod tests {
                 "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
             ],
         );
-        assert_eq!(classify(&skel, &[node], SKEL, &[], false), Class::Agent);
+        assert_eq!(
+            classify(&skel, &[node], SKEL, &Helpers::default(), false),
+            Class::Agent
+        );
         let py = p("/usr/bin/python3", &["python3", "-u", "-m", "aider"]);
-        assert_eq!(classify(&skel, &[py], SKEL, &[], false), Class::Agent);
+        assert_eq!(
+            classify(&skel, &[py], SKEL, &Helpers::default(), false),
+            Class::Agent
+        );
         // A file argument named like an agent is still just a file.
         let cat = p("/usr/bin/cat", &["cat", "-n", "claude.md"]);
-        assert_eq!(classify(&skel, &[cat], SKEL, &[], false), Class::Terminal);
+        assert_eq!(
+            classify(&skel, &[cat], SKEL, &Helpers::default(), false),
+            Class::Terminal
+        );
         // Item paths that look like agent packages are data, not a script.
         for args in [
             &["skel", "get", "aider-chat/key"][..],
@@ -293,7 +389,7 @@ mod tests {
         ] {
             let me = p(SKEL, args);
             assert_eq!(
-                classify(&me, &[], SKEL, &[], false),
+                classify(&me, &[], SKEL, &Helpers::default(), false),
                 Class::Terminal,
                 "{args:?}"
             );
@@ -400,7 +496,7 @@ pub mod run {
                     scrub: true,
                 }
             }
-            Class::Helper | Class::Other => {
+            Class::Helper | Class::Popup | Class::Other => {
                 Decision::Refused("only the skel command can run things".into())
             }
         }
