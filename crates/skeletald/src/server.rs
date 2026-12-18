@@ -145,7 +145,7 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         // which ask), and saves one item's existing fields (M3 Q1, D38).
         Class::Popup => matches!(
             method,
-            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.put"
+            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
         ),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
@@ -441,6 +441,23 @@ impl Server {
                 let v = kh.get(&p.path)?;
                 let fd = secret::to_fd(&v).map_err(|e| rpc(Code::Internal, e.to_string()))?;
                 Ok((Response::ok(id, &ValueResult { value: 0 }, 1), vec![fd]))
+            }
+            ItemCode::NAME => {
+                let p: ItemGetParams = req.params()?;
+                let (code, expires_in) = kh.code(&p.path)?;
+                let fd = secret::to_fd(code.as_bytes())
+                    .map_err(|e| rpc(Code::Internal, e.to_string()))?;
+                Ok((
+                    Response::ok(
+                        id,
+                        &CodeResult {
+                            value: 0,
+                            expires_in,
+                        },
+                        1,
+                    ),
+                    vec![fd],
+                ))
             }
             ItemPut::NAME => {
                 let p: ItemPutParams = req.params()?;

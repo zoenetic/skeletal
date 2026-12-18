@@ -11,5 +11,6 @@ pub mod ids;
 pub mod policy;
 pub mod recovery;
 pub mod scrub;
+pub mod totp;
 pub mod vault;
 pub mod wire;
