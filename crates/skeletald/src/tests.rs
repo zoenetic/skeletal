@@ -57,6 +57,16 @@ struct Scripted {
     /// What the entry prompt returns (None: cancelled).
     value: Option<&'static str>,
     shown: Mutex<Vec<skel_proto::prompt::Show>>,
+    /// Runs once while the prompt is open (no lock held).
+    during: Mutex<Option<During>>,
+}
+
+struct During(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for During {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("During")
+    }
 }
 
 impl crate::prompt::Prompter for Scripted {
@@ -69,6 +79,9 @@ impl crate::prompt::Prompter for Scripted {
             None => show.choices.last().unwrap().id.clone(),
         };
         self.shown.lock().unwrap().push(show);
+        if let Some(During(f)) = self.during.lock().unwrap().take() {
+            f();
+        }
         Ok(pick)
     }
 
@@ -2986,5 +2999,101 @@ fn renames_reseal_and_move_refs() {
     assert_eq!(
         code(agent.call::<ItemMove>(&p, &[]).unwrap_err()),
         Code::Refused
+    );
+}
+
+#[test]
+fn renames_reach_other_vaults_and_recheck_refs() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    let vid = init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "pw-7Qe")],
+    )
+    .unwrap();
+    let wid = kh
+        .lock()
+        .unwrap()
+        .add_vault_for_test("work", b"correct horse");
+    let work = home.0.join("work.skel.kdl");
+    // A ref from the work vault, written by hand and accepted.
+    let (w, wv) = (work.clone(), wid.clone());
+    let add_ref = move |kh: &Arc<Mutex<Keyholder>>, item: &str, to: &str| {
+        let (work, wid) = (w.as_path(), &wv);
+        let text = std::fs::read_to_string(work).unwrap();
+        std::fs::write(
+            work,
+            format!("{text}\nnote \"{item}\" {{\n    a (ref)\"personal/{to}#password\"\n}}\n"),
+        )
+        .unwrap();
+        let p = DocAcceptParams {
+            vault: wid.clone(),
+            item: item.into(),
+        };
+        let mut k = kh.lock().unwrap();
+        let (_, _, shown) = k.doc_accept_check(&p).unwrap();
+        k.doc_accept(&p, &shown).unwrap();
+    };
+    add_ref(&kh, "deploy", "github");
+
+    let yes = Arc::new(Scripted::default());
+    let mut lsp = connect_prompted(&kh, Class::Lsp, yes.clone());
+    let rename = |lsp: &mut Client, item: &str, to: &str| {
+        lsp.call::<DocRename>(
+            &DocRenameParams {
+                vault: vid.clone(),
+                item: item.into(),
+                to: to.into(),
+            },
+            &[],
+        )
+    };
+    let (r, _) = rename(&mut lsp, "github", "gh").unwrap();
+    assert_eq!(r.vaults, [vid.clone(), wid.clone()]);
+    assert_eq!(yes.shown.lock().unwrap()[0].names, ["work/deploy"]);
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert!(now.contains("a (ref)\"personal/gh#password\""), "{now}");
+    assert_eq!(get(&mut t, "personal/gh#password").unwrap(), "pw-7Qe");
+    let (saved, _) = lsp
+        .call::<DocSaved>(&DocSavedParams { vault: wid.clone() }, &[])
+        .unwrap();
+    assert!(saved.waiting.is_empty(), "{:?}", saved.waiting);
+
+    // A new ref arrives while the prompt is open: not what was shown, so
+    // nothing is renamed.
+    let racing = Arc::new(Scripted::default());
+    let k2 = kh.clone();
+    let add = add_ref.clone();
+    *racing.during.lock().unwrap() = Some(During(Box::new(move || add(&k2, "deploy2", "gh"))));
+    let mut lsp2 = connect_prompted(&kh, Class::Lsp, racing.clone());
+    let e = rename(&mut lsp2, "gh", "hub").unwrap_err();
+    assert!(
+        e.message.contains("changed while you were asked"),
+        "{}",
+        e.message
+    );
+    assert_eq!(code(e), Code::Conflict);
+    assert_eq!(racing.shown.lock().unwrap()[0].names, ["work/deploy"]);
+    assert_eq!(get(&mut t, "personal/gh#password").unwrap(), "pw-7Qe");
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert!(!now.contains("hub"), "{now}");
+
+    // Asked again, both refs are shown and follow.
+    let (r, _) = rename(&mut lsp, "gh", "hub").unwrap();
+    assert_eq!(r.vaults, [vid, wid]);
+    assert_eq!(
+        yes.shown.lock().unwrap()[1].names,
+        ["work/deploy", "work/deploy2"]
+    );
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert_eq!(
+        now.matches("(ref)\"personal/hub#password\"").count(),
+        2,
+        "{now}"
     );
 }

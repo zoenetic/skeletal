@@ -1006,6 +1006,8 @@ fn url_links_only_in_your_own_vaults() {
 struct Renamer {
     file: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     asked: std::sync::Arc<std::sync::Mutex<Vec<DocRenameParams>>>,
+    /// If set, a rename waits for a message here (skeletald's prompt).
+    gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
 }
 
 impl Service for Renamer {
@@ -1019,6 +1021,9 @@ impl Service for Renamer {
             return Err(NotSealed::Failed(
                 "personal already has an item `gitlab`".into(),
             ));
+        }
+        if let Some(gate) = self.gate.lock().expect("lock").as_ref() {
+            gate.recv().expect("gate");
         }
         let path = self.file.lock().expect("lock").clone().expect("file");
         let text = std::fs::read_to_string(&path).expect("read");
@@ -1123,4 +1128,89 @@ fn home_matches_skeletald() {
         let daemon = skeletald::home::Home::from_vars(get).map(|h| h.root().to_path_buf());
         assert_eq!(crate::nav::home_from(get), daemon, "{vars:?}");
     }
+}
+
+#[test]
+fn rename_edits_are_versioned_and_spare_new_typing() {
+    let dir = Dir::new("rename-typed");
+    let path = dir.0.join("personal.skel.kdl");
+    let text = vault();
+    std::fs::write(&path, &text).expect("write");
+    let svc = Renamer::default();
+    *svc.file.lock().expect("lock") = Some(path.clone());
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    *svc.gate.lock().expect("lock") = Some(gate);
+    let caps = json!({ "workspace": { "workspaceEdit": { "documentChanges": true } } });
+    let mut c = Client::start_in(caps, Box::new(svc.clone()), None, Value::Null);
+    let uri = dir.uri("personal.skel.kdl");
+    c.open(&uri, &text);
+    let rename_params = |to: &str| {
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 9 },
+                "newName": to })
+    };
+    let change = |c: &mut Client, v: i32, t: &str| {
+        c.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": uri, "version": v }, "contentChanges": [{ "text": t }] }),
+        );
+        c.diagnostics();
+    };
+    // Wait until the vault is known.
+    for _ in 0..100 {
+        let p = c.request(
+            "textDocument/prepareRename",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 9 } }),
+        );
+        if p["placeholder"].is_string() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Typed in while skeletald asks: that file is left alone, with a note.
+    let id = RequestId::from(9000);
+    c.send(
+        Request::new(
+            id.clone(),
+            "textDocument/rename".into(),
+            rename_params("gh"),
+        )
+        .into(),
+    );
+    change(&mut c, 2, &text.replace("\"oz\"", "\"zo\""));
+    open_gate.send(()).expect("gate");
+    let mut warned = None;
+    let answer = loop {
+        match c.recv() {
+            Message::Response(r) if r.id == id => break r.response_result.expect("renamed"),
+            Message::Notification(n) if n.method == "window/showMessage" => {
+                warned = Some(n.params);
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(answer["documentChanges"], json!([]), "{answer}");
+    let warned = warned.unwrap_or_else(|| c.wait_for("window/showMessage"));
+    let msg = warned["message"].as_str().expect("message");
+    assert!(
+        msg.contains("personal.skel.kdl changed while Skeletal asked"),
+        "{msg}"
+    );
+
+    // Not typed in: the new file, for the version the editor has.
+    let disk = std::fs::read_to_string(&path).expect("read");
+    change(&mut c, 3, &disk);
+    open_gate.send(()).expect("gate");
+    let e = c.request("textDocument/rename", rename_params("gh2"));
+    let doc = &e["documentChanges"][0];
+    assert_eq!(
+        doc["textDocument"],
+        json!({ "uri": uri, "version": 3 }),
+        "{e}"
+    );
+    assert_eq!(
+        doc["edits"][0]["newText"],
+        disk.replace("\"gh\"", "\"gh2\"")
+    );
+    c.shutdown();
 }

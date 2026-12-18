@@ -22,8 +22,9 @@ use lsp_types::request::{
 };
 use lsp_types::{
     ApplyWorkspaceEditParams, CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
-    CodeActionParams, CodeActionProviderCapability, Command, ExecuteCommandOptions,
-    ExecuteCommandParams, WorkspaceEdit,
+    CodeActionParams, CodeActionProviderCapability, Command, DocumentChanges,
+    ExecuteCommandOptions, ExecuteCommandParams, OptionalVersionedTextDocumentIdentifier,
+    TextDocumentEdit, WorkspaceEdit,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
@@ -177,14 +178,18 @@ pub struct Server {
     flags: HashMap<String, Vec<String>>,
     /// `doc.accept` calls waiting on skeletald: the request and its file.
     accepting: HashMap<u64, (RequestId, Uri)>,
-    /// `doc.rename` calls waiting on skeletald.
-    renaming: HashMap<u64, RequestId>,
+    /// `doc.rename` calls waiting on skeletald, with the version of each
+    /// open vault file when the rename started.
+    renaming: HashMap<u64, (RequestId, HashMap<String, i32>)>,
     next_token: u64,
     /// The client can be told to ask for inlay hints again.
     refresh_hints: bool,
     /// The client applies edits the server sends (`workspace/applyEdit`):
     /// without it there are no seal actions.
     apply_edit: bool,
+    /// The client takes versioned edits (`documentChanges`), so it can
+    /// refuse one made for text it no longer has.
+    versioned_edits: bool,
     told_unreachable: bool,
     next_id: i32,
     /// Skeletal's home folder, for your home vault files.
@@ -231,6 +236,13 @@ pub fn run_in(
         .as_ref()
         .and_then(|w| w.apply_edit)
         .unwrap_or(false);
+    let versioned_edits = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|w| w.workspace_edit.as_ref())
+        .and_then(|e| e.document_changes)
+        .unwrap_or(false);
     #[allow(deprecated)] // `root_uri`: older clients send only that.
     let roots: Vec<PathBuf> = match &params.workspace_folders {
         Some(f) => f
@@ -258,6 +270,7 @@ pub fn run_in(
         next_token: 1,
         refresh_hints,
         apply_edit,
+        versioned_edits,
         told_unreachable: false,
         next_id: 1,
         home,
@@ -932,6 +945,12 @@ impl Server {
         if unsaved {
             return Err(failed("Save your open vault files first."));
         }
+        let versions = self
+            .docs
+            .iter()
+            .filter(|(_, d)| d.vault.is_some())
+            .map(|(uri, d)| (uri.clone(), d.version))
+            .collect();
         let token = self.next_token;
         self.next_token += 1;
         self.asks
@@ -944,19 +963,22 @@ impl Server {
                 },
             ))
             .map_err(|_| failed("Skeletal isn't running."))?;
-        self.renaming.insert(token, id);
+        self.renaming.insert(token, (id, versions));
         Ok(())
     }
 
     /// skeletald renamed: each open file of a changed vault becomes what's
-    /// on disk now.
+    /// on disk now, unless it was edited while skeletald asked (its text
+    /// is no longer what was on disk, so replacing it would lose typing).
+    /// Edits are versioned where the client allows, so one that crosses
+    /// new typing on the way is refused by the client.
     #[allow(clippy::mutable_key_type)] // as in `Server::sealed`
     fn renamed(
         &mut self,
         token: u64,
         moved: Result<Vec<String>, NotSealed>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let Some(req) = self.renaming.remove(&token) else {
+        let Some((req, versions)) = self.renaming.remove(&token) else {
             return Ok(());
         };
         let vaults = match moved {
@@ -972,31 +994,67 @@ impl Server {
             }
         };
         let mut changes = HashMap::new();
+        let mut versioned = Vec::new();
         let mut refresh = Vec::new();
-        for (uri, d) in &self.docs {
+        let mut typed = Vec::new();
+        let mut uris: Vec<&String> = self.docs.keys().collect();
+        uris.sort();
+        for uri in uris {
+            let d = &self.docs[uri];
             if !d.vault.as_ref().is_some_and(|v| vaults.contains(v)) {
                 continue;
             }
             let (Some(path), Ok(u)) = (nav::uri_path(uri), uri.parse::<Uri>()) else {
                 continue;
             };
+            if versions.get(uri) != Some(&d.version) {
+                typed.push(
+                    path.file_name()
+                        .map_or_else(|| uri.clone(), |n| n.to_string_lossy().into_owned()),
+                );
+                continue;
+            }
             let Ok(text) = std::fs::read_to_string(path) else {
                 continue;
             };
             refresh.push(u.clone());
-            changes.insert(
-                u,
-                vec![TextEdit {
-                    range: d.lines.range(&d.text, 0, d.text.len(), self.enc),
-                    new_text: text,
-                }],
-            );
+            let te = TextEdit {
+                range: d.lines.range(&d.text, 0, d.text.len(), self.enc),
+                new_text: text,
+            };
+            if self.versioned_edits {
+                versioned.push(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: u,
+                        version: Some(d.version),
+                    },
+                    edits: vec![OneOf::Left(te)],
+                });
+            } else {
+                changes.insert(u, vec![te]);
+            }
         }
-        let edit = WorkspaceEdit {
-            changes: Some(changes),
-            ..Default::default()
+        let edit = if self.versioned_edits {
+            WorkspaceEdit {
+                document_changes: Some(DocumentChanges::Edits(versioned)),
+                ..Default::default()
+            }
+        } else {
+            WorkspaceEdit {
+                changes: Some(changes),
+                ..Default::default()
+            }
         };
         self.conn.sender.send(Response::new_ok(req, edit).into())?;
+        if !typed.is_empty() {
+            self.show(
+                MessageType::WARNING,
+                format!(
+                    "Renamed on disk, but {} changed while Skeletal asked. Reload it from disk before you save.",
+                    typed.join(", ")
+                ),
+            )?;
+        }
         for u in refresh {
             self.want_meta(&u, true);
         }

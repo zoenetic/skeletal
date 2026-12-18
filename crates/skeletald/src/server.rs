@@ -804,16 +804,22 @@ impl Server {
             let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
             kh.rename_check(&p.vault, &p.item, &p.to)?
         };
-        let show = crate::gesture::rename_show(
-            peer,
-            &format!("{vault}/{}", p.item),
-            &format!("{vault}/{}", p.to),
-            refs,
-        );
+        let from = format!("{vault}/{}", p.item);
+        let show =
+            crate::gesture::rename_show(peer, &from, &format!("{vault}/{}", p.to), refs.clone());
         if !crate::gesture::ask_yes(&*self.prompter, show, "rename")? {
             return ok(id, &MoveResult { vaults: Vec::new() });
         }
+        // Only what was shown: refs added or gone while the prompt was
+        // open mean another look.
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        if kh.rename_check(&p.vault, &p.item, &p.to)?.1 != refs {
+            return Err(rpc(
+                Code::Conflict,
+                format!("the refs to {from} changed while you were asked"),
+            )
+            .fix("rename it again"));
+        }
         ok(id, &kh.rename(&p.vault, &p.item, &p.to)?)
     }
 

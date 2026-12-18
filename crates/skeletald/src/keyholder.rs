@@ -247,6 +247,26 @@ impl Keyholder {
         Ok((vault_id, device, words))
     }
 
+    /// Tests only: another vault for this device, as a later milestone's
+    /// "new vault" will make. Opens every vault again.
+    #[cfg(test)]
+    pub(crate) fn add_vault_for_test(&mut self, name: &str, password: &[u8]) -> String {
+        let home = self.cfg.home.clone();
+        let bytes = home.read(&home.device_key()).unwrap().unwrap();
+        let DeviceKeyFile::Software(sk) = DeviceKeyFile::parse(&bytes).unwrap();
+        let secret = sk.unwrap(password).unwrap();
+        let me = Me {
+            device_id: sk.public().id.clone(),
+            signing: secret.signing(),
+        };
+        let recovery = Recovery::generate().unwrap();
+        let id =
+            crate::vault::new_vault_state(&home, &me, &sk.public().xwing, &recovery, name, now())
+                .unwrap();
+        self.unlock_with(&secret, me).unwrap();
+        id
+    }
+
     pub fn unlock_password(&mut self, password: &[u8]) -> Result<(), RpcError> {
         let bytes = self
             .cfg
@@ -905,19 +925,25 @@ impl Keyholder {
         }
         let t = now();
         let mut changed = vec![id.to_owned()];
+        let mut changed_names = vec![name.clone()];
         vault_by_id_in(vaults, id)?.rename_item(&home, me, t, from, to)?;
         for v in vaults.values_mut().filter(|v| v.id != id) {
+            // Nothing rolls back: say what was written, so the caller can
+            // read those files again.
             let moved = v.retarget(&home, me, t, &name, from, to).map_err(|e| {
                 rpc(
                     Code::Internal,
                     format!(
-                        "renamed, but refs in {} still name `{from}`: {}",
-                        v.name, e.data.message
+                        "renamed, but refs in {} still name `{from}`: {} (changed: {})",
+                        v.name,
+                        e.data.message,
+                        changed_names.join(", ")
                     ),
                 )
             })?;
             if moved {
                 changed.push(v.id.clone());
+                changed_names.push(v.name.clone());
             }
         }
         Ok(MoveResult { vaults: changed })
