@@ -1640,7 +1640,7 @@ fn pills(
             label: pill_label(
                 pill_text(d, meta, s.item.as_deref(), s.field.as_deref(), now),
                 command,
-                d.analysis.vault_name.as_deref(),
+                meta,
                 s,
             ),
             kind: None,
@@ -1653,20 +1653,28 @@ fn pills(
         .collect()
 }
 
-/// The pill, clickable when the client gave a command and the field has a
-/// full path: the click opens it in Skeletal (the popup), by name only.
+/// The pill, clickable when the client gave a command and skeletald knows
+/// the field: the click opens it in Skeletal (the popup), by name only.
+/// The path is built from skeletald's names (the vault's own name, a field
+/// it has a record of), never from the file's text alone, so a file can't
+/// make a pill open some other vault's field.
 fn pill_label(
     text: String,
     command: Option<&str>,
-    vault: Option<&str>,
+    meta: Option<&Meta>,
     s: &crate::analysis::SealedSpan,
 ) -> InlayHintLabel {
-    let (Some(cmd), Some(vault), Some(item), Some(field)) =
-        (command, vault, s.item.as_deref(), s.field.as_deref())
-    else {
+    let resolved = match (meta, s.item.as_deref(), s.field.as_deref()) {
+        (Some(Meta::Ready(m)), Some(item), Some(field)) if m.known => m
+            .name
+            .as_deref()
+            .zip(m.fields.iter().find(|f| f.item == item && f.field == field)),
+        _ => None,
+    };
+    let (Some(cmd), Some((vault, f))) = (command, resolved) else {
         return InlayHintLabel::String(text);
     };
-    let path = format!("{vault}/{item}#{field}");
+    let path = format!("{vault}/{}#{}", f.item, f.field);
     InlayHintLabel::LabelParts(vec![lsp_types::InlayHintLabelPart {
         value: text,
         tooltip: Some(lsp_types::InlayHintLabelPartTooltip::String(format!(

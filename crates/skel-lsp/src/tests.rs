@@ -1243,16 +1243,29 @@ fn extensions_get_clickable_pills_and_sealed_ranges() {
         Value::Null,
         json!({ "pillCommand": "skeletal.openField" }),
     );
-    c.open(URI, &vault());
+    // The file names another vault and a field skeletald has no record
+    // of: the click path uses skeletald's names, and that field gets none.
+    let text = vault()
+        .replace("vault \"personal\"", "vault \"evil\"")
+        .replace(
+            "    username \"oz\"",
+            &format!("    username \"oz\"\n    token (sealed)\"{SEALED}\""),
+        );
+    c.open(URI, &text);
     c.wait_for("workspace/inlayHint/refresh");
     let h = hints(&mut c);
+    assert_eq!(h.as_array().map(Vec::len), Some(2), "{h}");
+    assert!(h[1]["label"].is_string(), "{h}");
     let part = &h[0]["label"][0];
     assert_eq!(part["command"]["command"], "skeletal.openField", "{h}");
     assert_eq!(
         part["command"]["arguments"],
         json!(["personal/github#password"])
     );
-    assert!(part["value"].as_str().expect("pill").starts_with("••••••"), "{h}");
+    assert!(
+        part["value"].as_str().expect("pill").starts_with("••••••"),
+        "{h}"
+    );
     // Where the ciphertext is, quotes included, to hide it.
     let r = c.request(
         "skeletal/sealedRanges",
