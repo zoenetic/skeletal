@@ -23,7 +23,8 @@ M.config = {
 local NO_POPUP = "Couldn't open Skeletal's popup. Is skel-popup installed?"
 
 -- Runs the popup on a field's path. Returns whether it was started. Its
--- output is never read (nor shown), and a failed exit only warns.
+-- output is never read (nor shown). A missing popup warns, and so does a
+-- failed exit, with its code only.
 function M.open_field(path)
   path = require("skeletal.path").field_path(path)
   if not path then
@@ -37,7 +38,7 @@ function M.open_field(path)
   }, function(done)
     if done.code ~= 0 then
       vim.schedule(function()
-        vim.notify(NO_POPUP, vim.log.levels.WARN)
+        vim.notify(("skel-popup stopped with exit code %d."):format(done.code), vim.log.levels.WARN)
       end)
     end
   end)
