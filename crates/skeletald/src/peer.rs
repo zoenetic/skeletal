@@ -858,13 +858,19 @@ mod tests {
         assert!(!super::root_installed(&me, &f));
         std::fs::remove_dir_all(&dir).unwrap();
 
-        // A system program, where this host has one that's root's all the
-        // way up (not in a build sandbox, where the store isn't root's).
+        // A system program, where this host has a plain one that's root's
+        // all the way up. A build sandbox's /usr/bin/env is a link into a
+        // store laid out by the builder, so it's skipped there.
         let env = "/usr/bin/env";
+        let plain = std::fs::symlink_metadata(env).is_ok_and(|m| m.is_file());
         let roots = std::path::Path::new(env)
             .ancestors()
-            .all(|d| std::fs::metadata(d).is_ok_and(|m| m.uid() == 0));
-        if roots {
+            .enumerate()
+            .all(|(i, d)| {
+                std::fs::symlink_metadata(d)
+                    .is_ok_and(|m| super::root_only(m.uid(), m.mode(), i > 0))
+            });
+        if plain && roots {
             assert!(super::root_installed(env, env));
         }
     }
