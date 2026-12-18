@@ -103,8 +103,21 @@ struct Stamp {
 /// same-length rewrite within one timestamp tick keeps its stamp (git's
 /// "racily clean" rule). The texts stay in memory, not zeroised, while
 /// the server runs; vault files hold only sealed values.
-#[derive(Debug, Default)]
-pub struct DiskCache(HashMap<PathBuf, (Stamp, Arc<str>)>);
+#[derive(Debug)]
+pub struct DiskCache {
+    files: HashMap<PathBuf, (Stamp, Arc<str>)>,
+    /// [`RACY`], except in tests.
+    racy: Duration,
+}
+
+impl Default for DiskCache {
+    fn default() -> Self {
+        DiskCache {
+            files: HashMap::new(),
+            racy: RACY,
+        }
+    }
+}
 
 /// How recent a change is too recent to trust the stamp.
 const RACY: Duration = Duration::from_secs(2);
@@ -149,7 +162,7 @@ pub fn disk_sources(
             if open.contains(&p) || !seen.insert(uri.clone()) {
                 continue;
             }
-            if let Some((stamp, text)) = read_regular(&p, cache.0.remove(&p)) {
+            if let Some((stamp, text)) = read_regular(&p, cache.files.remove(&p), cache.racy) {
                 out.push(Source {
                     uri,
                     text: Arc::clone(&text),
@@ -159,7 +172,7 @@ pub fn disk_sources(
         }
     }
     // Files gone or no longer listed drop out.
-    cache.0 = fresh;
+    cache.files = fresh;
     out
 }
 
@@ -167,7 +180,11 @@ pub fn disk_sources(
 /// without blocking (a FIFO), then checked on the open handle, so a file
 /// swapped for a link between listing and reading is never read. The text
 /// in `cached` is used if the file is unchanged since it was read.
-fn read_regular(p: &Path, cached: Option<(Stamp, Arc<str>)>) -> Option<(Stamp, Arc<str>)> {
+fn read_regular(
+    p: &Path,
+    cached: Option<(Stamp, Arc<str>)>,
+    racy: Duration,
+) -> Option<(Stamp, Arc<str>)> {
     use rustix::fs::{Mode, OFlags};
     use std::io::Read as _;
     use std::os::unix::fs::MetadataExt as _;
@@ -189,11 +206,19 @@ fn read_regular(p: &Path, cached: Option<(Stamp, Arc<str>)>) -> Option<(Stamp, A
         mtime: (meta.mtime(), meta.mtime_nsec()),
         ctime: (meta.ctime(), meta.ctime_nsec()),
     };
-    let settled = meta
-        .modified()
-        .ok()
-        .and_then(|m| SystemTime::now().duration_since(m).ok())
-        .is_some_and(|age| age >= RACY);
+    // Age from the later of mtime and ctime: `touch -r` or `cp -p` can
+    // put an old mtime on new text, but not an old ctime.
+    let changed = [stamp.mtime, stamp.ctime]
+        .into_iter()
+        .max()
+        .and_then(|(s, ns)| {
+            let s = u64::try_from(s).ok()?;
+            let ns = u32::try_from(ns).ok()?;
+            SystemTime::UNIX_EPOCH.checked_add(Duration::new(s, ns))
+        });
+    let settled = changed
+        .and_then(|c| SystemTime::now().duration_since(c).ok())
+        .is_some_and(|age| age >= racy);
     if let Some((s, text)) = cached
         && s == stamp
         && settled
@@ -367,29 +392,36 @@ pub(crate) mod tests {
     fn disk_texts_are_reread_only_when_the_file_changes() {
         let dir = private_dir("skel-lsp-nav");
         let f = dir.join("a.skel.kdl");
-        let mut cache = DiskCache::default();
+        // ctime can't be set, so the window is zero here, and the
+        // default window is checked below.
+        let mut cache = DiskCache {
+            racy: Duration::ZERO,
+            ..DiskCache::default()
+        };
         write_at(&f, "vault \"a\"\n", 100);
         assert_eq!(texts(&dir, &mut cache), ["vault \"a\"\n"]);
-        let first = Arc::clone(&cache.0[&f].1);
+        let first = Arc::clone(&cache.files[&f].1);
         // Unchanged and settled: the same text, not read again.
         texts(&dir, &mut cache);
-        assert!(Arc::ptr_eq(&first, &cache.0[&f].1));
+        assert!(Arc::ptr_eq(&first, &cache.files[&f].1));
         // Same length, new text and mtime: read again.
         write_at(&f, "vault \"b\"\n", 50);
         assert_eq!(texts(&dir, &mut cache), ["vault \"b\"\n"]);
-        // Changed just now: always read, even if the stamp matched.
-        write_at(&f, "vault \"c\"\n", 0);
+        // Changed just now (ctime is now): always read, even if the
+        // stamp matched, despite an old mtime (as `touch -r` leaves it).
+        cache.racy = RACY;
+        write_at(&f, "vault \"c\"\n", 100);
         texts(&dir, &mut cache);
-        let recent = Arc::clone(&cache.0[&f].1);
+        let recent = Arc::clone(&cache.files[&f].1);
         texts(&dir, &mut cache);
-        assert!(!Arc::ptr_eq(&recent, &cache.0[&f].1));
+        assert!(!Arc::ptr_eq(&recent, &cache.files[&f].1));
         // Swapped for a symlink: skipped, and out of the cache.
         std::fs::remove_file(&f).expect("rm");
         let other = dir.join("elsewhere");
         std::fs::write(&other, "vault \"d\"\n").expect("write");
         std::os::unix::fs::symlink(&other, &f).expect("symlink");
         assert!(texts(&dir, &mut cache).is_empty());
-        assert!(cache.0.is_empty());
+        assert!(cache.files.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
