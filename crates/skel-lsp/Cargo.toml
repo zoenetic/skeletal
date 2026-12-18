@@ -1,0 +1,24 @@
+[package]
+name = "skel-lsp"
+description = "Skeletal language server: edit vault files in your own editor"
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "skel-lsp"
+path = "src/main.rs"
+
+[dependencies]
+kdl = { version = "=6.7.1", default-features = false, features = ["span"] }
+log = "0.4"
+lsp-server = "0.10"
+lsp-types = "0.97"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+skel-core = { version = "0.0.1", path = "../skel-core" }

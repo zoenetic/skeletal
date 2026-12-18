@@ -7,6 +7,7 @@ members = [
     "crates/skel-proto",
     "crates/skeletald",
     "crates/skel-cli",
+    "crates/skel-lsp",
 ]
 # The desktop helpers are their own workspace (helpers/Cargo.toml).
 exclude = ["helpers"]
