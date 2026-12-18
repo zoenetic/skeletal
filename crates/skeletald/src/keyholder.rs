@@ -1033,15 +1033,10 @@ impl Keyholder {
 
     /// The shell hook's answer for `cwd` (CLI-4): the approved `want`s you
     /// allowed for the shell, from the vault you allowed each from. New
-    /// names, or a name now from another vault, wait for `skel hook
-    /// allow` (C1, N4); sensitive vaults never load (V4, D18). `skel use`
-    /// plays no part (M9). Returns whether anything changed, and the
-    /// values when it did.
-    pub fn env_resolve(
-        &mut self,
-        cwd: &Path,
-        have: &str,
-    ) -> Result<Resolved, RpcError> {
+    /// names, or a name now from another vault, wait for `skel allow`
+    /// (C1, N4); sensitive vaults never load (V4, D18). `skel use` plays
+    /// no part (M9). Values are sent only when the answer changed.
+    pub fn env_resolve(&mut self, cwd: &Path, have: &str) -> Result<Resolved, RpcError> {
         let Some(repo) = Self::repo_of(cwd)? else {
             return Ok((EnvResolveResult::default(), None));
         };
