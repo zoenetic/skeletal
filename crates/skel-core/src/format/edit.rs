@@ -7,7 +7,7 @@ use kdl::{KdlDocument, KdlEntry, KdlNode, KdlValue};
 
 use super::error::Diagnostic;
 use super::model::{FileKind, Recipe};
-use super::{Parsed, parse};
+use super::{Parsed, RefPath, parse};
 
 /// A value to write into a field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,8 @@ pub enum EditError {
     NotVault,
     ReadOnly,
     NoItem,
+    /// An item of that name is already there.
+    Exists,
     /// The edit made a file the parser refuses (bad name, type, …).
     Invalid(Vec<Diagnostic>),
 }
@@ -34,6 +36,7 @@ impl std::fmt::Display for EditError {
                 f.write_str("this vault was written by a newer Skeletal; update to edit it")
             }
             EditError::NoItem => f.write_str("no such item"),
+            EditError::Exists => f.write_str("an item of that name is already there"),
             EditError::Invalid(d) => match d.first() {
                 Some(d) => write!(f, "{}", d.message),
                 None => f.write_str("the edit isn't valid"),
@@ -223,6 +226,63 @@ impl Editor {
             None => self.doc.nodes_mut().push(node),
         }
         true
+    }
+
+    /// Renames an item, keeping its type, fields, recipes and comments.
+    /// Its sealed values stay as they are: they're bound to the old name,
+    /// so the caller seals them again under the new one.
+    pub fn rename_item(&mut self, from: &str, to: &str) -> Result<(), EditError> {
+        if from == to || self.has_item(to) {
+            return Err(EditError::Exists);
+        }
+        let n = self.item_mut(from).ok_or(EditError::NoItem)?;
+        let e = n
+            .entries_mut()
+            .iter_mut()
+            .find(|e| e.name().is_none())
+            .ok_or(EditError::NoItem)?;
+        e.set_value(KdlValue::String(to.to_owned()));
+        e.clear_format();
+        Ok(())
+    }
+
+    /// Points every `(ref)"vault/from…"` at `vault/to…`, field kept.
+    /// Returns the items whose refs changed.
+    pub fn retarget_refs(&mut self, vault: &str, from: &str, to: &str) -> Vec<String> {
+        let mut changed = Vec::new();
+        for n in self.doc.nodes_mut().iter_mut().skip(1) {
+            let Some(item) = arg0(n).map(str::to_owned) else {
+                continue;
+            };
+            let Some(children) = n.children_mut() else {
+                continue;
+            };
+            let mut hit = false;
+            for f in children.nodes_mut() {
+                for e in f.entries_mut() {
+                    if e.ty().map(|t| t.value()) != Some("ref") {
+                        continue;
+                    }
+                    let Some(r) = e.value().as_string().and_then(|s| RefPath::parse(s).ok()) else {
+                        continue;
+                    };
+                    if r.vault != vault || r.item != from {
+                        continue;
+                    }
+                    let new = match &r.field {
+                        Some(f) => format!("{vault}/{to}#{f}"),
+                        None => format!("{vault}/{to}"),
+                    };
+                    e.set_value(KdlValue::String(new));
+                    e.clear_format();
+                    hit = true;
+                }
+            }
+            if hit {
+                changed.push(item);
+            }
+        }
+        changed
     }
 
     pub fn remove_item(&mut self, item: &str) -> bool {
@@ -440,6 +500,34 @@ mod tests {
         let out = e.finish().unwrap();
         assert_eq!(vault(&out).items.len(), 1);
         assert!(!out.canonical().contains("my bank"));
+    }
+
+    #[test]
+    fn renames_keep_the_item_and_move_refs() {
+        let s = sealed("password");
+        let text = format!(
+            "vault \"personal\" id=\"{ID}\" format=1\n\n// my bank\nlogin \"bank\" {{\n    password (sealed)\"{s}\" {{\n        generate length=32\n    }}\n}}\n\nnote \"n\" {{\n    a (ref)\"personal/bank#password\"\n    b (ref)\"personal/bank\"\n    c (ref)\"work/bank\"\n}}\n"
+        );
+        let p = parse(&text).unwrap();
+        let mut e = p.edit().unwrap();
+        assert!(matches!(e.rename_item("bank", "n"), Err(EditError::Exists)));
+        assert!(matches!(e.rename_item("nope", "x"), Err(EditError::NoItem)));
+        e.rename_item("bank", "my-bank").unwrap();
+        assert_eq!(e.retarget_refs("personal", "bank", "my-bank"), ["n"]);
+        assert!(e.retarget_refs("personal", "bank", "x").is_empty());
+        let out = e.finish().unwrap();
+        let t = out.canonical();
+        assert!(t.contains("// my bank\nlogin \"my-bank\" {"), "{t}");
+        assert!(t.contains("generate length=32"), "{t}");
+        assert!(t.contains(&s), "sealed text kept for the caller to replace");
+        assert!(t.contains("a (ref)\"personal/my-bank#password\""), "{t}");
+        assert!(t.contains("b (ref)\"personal/my-bank\""), "{t}");
+        assert!(t.contains("c (ref)\"work/bank\""), "{t}");
+        assert!(vault(&out).item("bank").is_none());
+        // A name the format refuses.
+        let mut e = out.edit().unwrap();
+        e.rename_item("my-bank", "a/b").unwrap();
+        assert!(matches!(e.finish(), Err(EditError::Invalid(_))));
     }
 
     #[test]

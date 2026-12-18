@@ -123,6 +123,19 @@ fn item_name_range(text: &str, o: &Outline) -> (usize, usize) {
     }
 }
 
+/// The item whose name string is under the cursor, in a vault file, and
+/// that string's range (quotes included).
+pub fn item_name_at(a: &Analysis, text: &str, at: usize) -> Option<(String, usize, usize)> {
+    if a.kind != Some(FileKind::Vault) {
+        return None;
+    }
+    a.outline.iter().skip(1).find_map(|o| {
+        let (start, end) = item_name_range(text, o);
+        (o.detail.is_some() && start <= at && at <= end && end > o.name_end)
+            .then(|| (o.name.clone(), start, end))
+    })
+}
+
 /// The item (or field) under the cursor: a `(ref)` there, or the item or
 /// field node it sits in, in a vault file.
 pub fn target_at(a: &Analysis, at: usize) -> Option<Target> {

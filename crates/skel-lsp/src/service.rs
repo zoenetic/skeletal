@@ -1,9 +1,10 @@
 //! Talking to skeletald, off the protocol thread (SPEC-005 LSP-1).
 //!
 //! The server asks for a vault file's metadata, a new sealed value, to
-//! record a save, or to accept an outside edit; a worker thread makes the
-//! blocking calls, one at a time, and sends the answers back. skeletald classes this process as `lsp` (or
-//! as an agent, under one) and serves metadata and `doc.*` only (V3).
+//! record a save, to accept an outside edit, or to rename an item; a
+//! worker thread makes the blocking calls, one at a time, and sends the
+//! answers back. skeletald classes this process as `lsp` (or as an agent,
+//! under one) and serves metadata and `doc.*` only (V3).
 //!
 //! A value never passes through here: for "Set value…" skeletald draws its
 //! own prompt and hands back only the sealed text.
@@ -12,8 +13,8 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
 use skel_proto::methods::{
-    DocAccept, DocAcceptParams, DocMeta, DocMetaGet, DocMetaParams, DocSaved, DocSavedParams,
-    DocSavedResult, DocSeal, DocSealParams,
+    DocAccept, DocAcceptParams, DocMeta, DocMetaGet, DocMetaParams, DocRename, DocRenameParams,
+    DocSaved, DocSavedParams, DocSavedResult, DocSeal, DocSealParams,
 };
 use skel_proto::{Client, Code};
 
@@ -58,6 +59,11 @@ pub trait Service: Send {
     fn accept(&mut self, _: &DocAcceptParams) -> Result<bool, NotSealed> {
         Err(NotSealed::Why(Why::Unreachable))
     }
+
+    /// Renames an item; the ids of the vaults whose files changed.
+    fn rename(&mut self, _: &DocRenameParams) -> Result<Vec<String>, NotSealed> {
+        Err(NotSealed::Why(Why::Unreachable))
+    }
 }
 
 /// A question for the worker.
@@ -68,6 +74,7 @@ pub enum Job {
     Seal(u64, DocSealParams),
     Saved(String),
     Accept(u64, DocAcceptParams),
+    Rename(u64, DocRenameParams),
 }
 
 /// An answer for the protocol thread.
@@ -87,6 +94,10 @@ pub enum Answer {
     Accept {
         token: u64,
         accepted: Result<bool, NotSealed>,
+    },
+    Rename {
+        token: u64,
+        moved: Result<Vec<String>, NotSealed>,
     },
 }
 
@@ -112,6 +123,10 @@ pub fn spawn(mut svc: Box<dyn Service>) -> (Sender<Job>, Receiver<Answer>) {
                 Job::Accept(token, p) => Answer::Accept {
                     token,
                     accepted: svc.accept(&p),
+                },
+                Job::Rename(token, p) => Answer::Rename {
+                    token,
+                    moved: svc.rename(&p),
                 },
             };
             if ans_tx.send(a).is_err() {
@@ -214,6 +229,14 @@ impl Service for Skeletald {
     fn accept(&mut self, p: &DocAcceptParams) -> Result<bool, NotSealed> {
         match self.call::<DocAccept>(p) {
             Ok(r) => Ok(r.accepted),
+            Err(Fail::Why(w)) => Err(NotSealed::Why(w)),
+            Err(Fail::Refused(m) | Fail::Said(m)) => Err(NotSealed::Failed(m)),
+        }
+    }
+
+    fn rename(&mut self, p: &DocRenameParams) -> Result<Vec<String>, NotSealed> {
+        match self.call::<DocRename>(p) {
+            Ok(r) => Ok(r.vaults),
             Err(Fail::Why(w)) => Err(NotSealed::Why(w)),
             Err(Fail::Refused(m) | Fail::Said(m)) => Err(NotSealed::Failed(m)),
         }

@@ -8,7 +8,8 @@ use lsp_server::{Connection, Message, Notification, Request, RequestId, Response
 use serde_json::{Value, json};
 
 use skel_proto::methods::{
-    DocAcceptParams, DocField, DocMeta, DocRef, DocSavedResult, DocSealParams, SealHow,
+    DocAcceptParams, DocField, DocMeta, DocRef, DocRenameParams, DocSavedResult, DocSealParams,
+    SealHow,
 };
 
 use crate::server;
@@ -973,5 +974,108 @@ fn url_links_only_in_your_own_vaults() {
     assert_eq!(l[0]["target"], "https://github.com/login");
     assert_eq!(l[0]["range"]["start"], json!({ "line": 3, "character": 8 }));
     assert_eq!(l[0]["range"]["end"], json!({ "line": 3, "character": 34 }));
+    c.shutdown();
+}
+
+/// A skeletald that renames by rewriting the file, as the real one does.
+#[derive(Clone, Default)]
+struct Renamer {
+    file: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<DocRenameParams>>>,
+}
+
+impl Service for Renamer {
+    fn meta(&mut self, _: &str) -> Result<DocMeta, Why> {
+        Ok(fake_meta(0))
+    }
+
+    fn rename(&mut self, p: &DocRenameParams) -> Result<Vec<String>, NotSealed> {
+        self.asked.lock().expect("lock").push(p.clone());
+        if p.to == "gitlab" {
+            return Err(NotSealed::Failed(
+                "personal already has an item `gitlab`".into(),
+            ));
+        }
+        let path = self.file.lock().expect("lock").clone().expect("file");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let new = text.replace(&format!("\"{}\"", p.item), &format!("\"{}\"", p.to));
+        std::fs::write(&path, new).expect("write");
+        Ok(vec![p.vault.clone()])
+    }
+}
+
+#[test]
+fn renames_go_through_skeletald() {
+    let dir = Dir::new("rename");
+    let path = dir.0.join("personal.skel.kdl");
+    let text = vault();
+    std::fs::write(&path, &text).expect("write");
+    let svc = Renamer::default();
+    *svc.file.lock().expect("lock") = Some(path.clone());
+    let mut c = Client::start_in(json!({}), Box::new(svc.clone()), None, Value::Null);
+    let uri = dir.uri("personal.skel.kdl");
+    c.open(&uri, &text);
+    let prepare = |c: &mut Client, line: u32, character: u32| {
+        c.request(
+            "textDocument/prepareRename",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }),
+        )
+    };
+    // Once skeletald knows the vault, the item's name can be renamed.
+    let mut p = prepare(&mut c, 2, 9);
+    for _ in 0..100 {
+        if p["placeholder"].is_string() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        p = prepare(&mut c, 2, 9);
+    }
+    assert_eq!(p["placeholder"], "github", "{p}");
+    assert_eq!(p["range"]["start"], json!({ "line": 2, "character": 6 }));
+    assert_eq!(p["range"]["end"], json!({ "line": 2, "character": 14 }));
+    // Not a field, nor the type word.
+    assert!(prepare(&mut c, 3, 6)["error"].is_string());
+    assert!(prepare(&mut c, 2, 2)["error"].is_string());
+
+    let rename = |c: &mut Client, to: &str| {
+        c.request(
+            "textDocument/rename",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 9 },
+                    "newName": to }),
+        )
+    };
+    // Unsaved edits: save first.
+    let edited = text.replace("\"oz\"", "\"zo\"");
+    let change = |c: &mut Client, v: i32, t: &str| {
+        c.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": uri, "version": v }, "contentChanges": [{ "text": t }] }),
+        );
+        c.diagnostics();
+    };
+    change(&mut c, 2, &edited);
+    assert_eq!(
+        rename(&mut c, "gh")["error"],
+        "Save your open vault files first."
+    );
+    change(&mut c, 3, &text);
+    // skeletald says no: its reason.
+    assert_eq!(
+        rename(&mut c, "gitlab")["error"],
+        "personal already has an item `gitlab`"
+    );
+    // Renamed on disk; the editor gets the new file.
+    let e = rename(&mut c, "gh");
+    let edit = &e["changes"][uri.as_str()][0];
+    assert_eq!(edit["newText"], text.replace("\"github\"", "\"gh\""), "{e}");
+    assert_eq!(edit["range"]["start"], json!({ "line": 0, "character": 0 }));
+    let asked = svc.asked.lock().expect("lock");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].vault, "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c");
+    assert_eq!(
+        (asked[1].item.as_str(), asked[1].to.as_str()),
+        ("github", "gh")
+    );
+    drop(asked);
     c.shutdown();
 }

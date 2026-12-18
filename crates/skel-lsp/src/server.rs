@@ -51,7 +51,10 @@ use crate::complete;
 use crate::lines::{Encoding, LineIndex};
 use crate::nav;
 use crate::service::{self, Answer, Job, NotSealed, Service, Why};
+use lsp_types::request::{PrepareRenameRequest, Rename};
+use lsp_types::{PrepareRenameResponse, RenameOptions, RenameParams, TextDocumentPositionParams};
 use skel_core::format::FileKind;
+use skel_proto::methods::DocRenameParams;
 
 /// The semantic token type for sealed values: editors dim it; the Skeletal
 /// extensions hide it behind the pill.
@@ -174,6 +177,8 @@ pub struct Server {
     flags: HashMap<String, Vec<String>>,
     /// `doc.accept` calls waiting on skeletald: the request and its file.
     accepting: HashMap<u64, (RequestId, Uri)>,
+    /// `doc.rename` calls waiting on skeletald.
+    renaming: HashMap<u64, RequestId>,
     next_token: u64,
     /// The client can be told to ask for inlay hints again.
     refresh_hints: bool,
@@ -249,6 +254,7 @@ pub fn run_in(
         sealing: HashMap::new(),
         flags: HashMap::new(),
         accepting: HashMap::new(),
+        renaming: HashMap::new(),
         next_token: 1,
         refresh_hints,
         apply_edit,
@@ -296,6 +302,10 @@ pub fn capabilities(enc: Encoding) -> ServerCapabilities {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
         document_link_provider: Some(DocumentLinkOptions {
             resolve_provider: Some(false),
             work_done_progress_options: Default::default(),
@@ -350,6 +360,10 @@ impl Server {
                                 self.execute(req)?;
                                 continue;
                             }
+                            if req.method == Rename::METHOD {
+                                self.rename(req)?;
+                                continue;
+                            }
                             let id = req.id.clone();
                             let resp = match self.request(req) {
                                 Ok(v) => Response::new_ok(id, v),
@@ -392,6 +406,7 @@ impl Server {
             Answer::Meta { vault, meta } => (vault, meta),
             Answer::Seal { token, sealed } => return self.sealed(token, sealed),
             Answer::Accept { token, accepted } => return self.accepted(token, accepted),
+            Answer::Rename { token, moved } => return self.renamed(token, moved),
             Answer::Saved { saved, .. } => {
                 if let Ok(r) = saved
                     && !r.waiting.is_empty()
@@ -739,6 +754,23 @@ impl Server {
                     out
                 }))
             }
+            PrepareRenameRequest::METHOD => {
+                let p: TextDocumentPositionParams = params(req)?;
+                let Some((name, start, end)) = self.renamable(&p.text_document.uri, p.position)
+                else {
+                    return Err((
+                        ErrorCode::RequestFailed,
+                        "Only an item's name in one of your vault files can be renamed.".into(),
+                    ));
+                };
+                let Some(d) = self.doc(&p.text_document.uri) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                to_json(PrepareRenameResponse::RangeWithPlaceholder {
+                    range: d.lines.range(&d.text, start, end, self.enc),
+                    placeholder: name,
+                })
+            }
             GotoDefinition::METHOD => {
                 let p: GotoDefinitionParams = params(req)?;
                 let pos = p.text_document_position_params;
@@ -849,6 +881,124 @@ impl Server {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// The item name under `pos`, if it can be renamed: your own vault,
+    /// and skeletald knows it.
+    fn renamable(&self, uri: &Uri, pos: lsp_types::Position) -> Option<(String, usize, usize)> {
+        let d = self.doc(uri)?;
+        if !sealable(d) || !matches!(self.meta_of(d), Some(Meta::Ready(m)) if m.known) {
+            return None;
+        }
+        let at = d.lines.offset(&d.text, pos, self.enc);
+        nav::item_name_at(&d.analysis, &d.text, at)
+    }
+
+    /// Renames through skeletald (E4): it seals the item's values again
+    /// under the new name and updates refs in your vaults, on disk. So
+    /// every open vault file must be saved first; the answer then puts the
+    /// new files in the editor.
+    fn rename(&mut self, req: Request) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let id = req.id.clone();
+        let started = params::<RenameParams>(req).and_then(|p| self.start_rename(id.clone(), p));
+        if let Err((code, msg)) = started {
+            self.conn
+                .sender
+                .send(Response::new_err(id, code as i32, msg).into())?;
+        }
+        Ok(())
+    }
+
+    fn start_rename(&mut self, id: RequestId, p: RenameParams) -> Result<(), (ErrorCode, String)> {
+        let failed = |m: &str| (ErrorCode::RequestFailed, m.to_owned());
+        let pos = p.text_document_position;
+        let (item, _, _) = self
+            .renamable(&pos.text_document.uri, pos.position)
+            .ok_or_else(|| {
+                failed("Only an item's name in one of your vault files can be renamed.")
+            })?;
+        let vault = self
+            .doc(&pos.text_document.uri)
+            .and_then(|d| d.vault.clone())
+            .ok_or_else(|| failed("This file has no vault id."))?;
+        let unsaved = self.docs.iter().any(|(uri, d)| {
+            d.vault.is_some()
+                && nav::uri_path(uri)
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_none_or(|disk| disk != d.text)
+        });
+        if unsaved {
+            return Err(failed("Save your open vault files first."));
+        }
+        let token = self.next_token;
+        self.next_token += 1;
+        self.asks
+            .send(Job::Rename(
+                token,
+                DocRenameParams {
+                    vault,
+                    item,
+                    to: p.new_name,
+                },
+            ))
+            .map_err(|_| failed("Skeletal isn't running."))?;
+        self.renaming.insert(token, id);
+        Ok(())
+    }
+
+    /// skeletald renamed: each open file of a changed vault becomes what's
+    /// on disk now.
+    #[allow(clippy::mutable_key_type)] // as in `Server::sealed`
+    fn renamed(
+        &mut self,
+        token: u64,
+        moved: Result<Vec<String>, NotSealed>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(req) = self.renaming.remove(&token) else {
+            return Ok(());
+        };
+        let vaults = match moved {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = match e {
+                    NotSealed::Cancelled => "Not renamed.".into(),
+                    e => not_done(e),
+                };
+                let r = Response::new_err(req, ErrorCode::RequestFailed as i32, msg);
+                self.conn.sender.send(r.into())?;
+                return Ok(());
+            }
+        };
+        let mut changes = HashMap::new();
+        let mut refresh = Vec::new();
+        for (uri, d) in &self.docs {
+            if !d.vault.as_ref().is_some_and(|v| vaults.contains(v)) {
+                continue;
+            }
+            let (Some(path), Ok(u)) = (nav::uri_path(uri), uri.parse::<Uri>()) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            refresh.push(u.clone());
+            changes.insert(
+                u,
+                vec![TextEdit {
+                    range: d.lines.range(&d.text, 0, d.text.len(), self.enc),
+                    new_text: text,
+                }],
+            );
+        }
+        let edit = WorkspaceEdit {
+            changes: Some(changes),
+            ..Default::default()
+        };
+        self.conn.sender.send(Response::new_ok(req, edit).into())?;
+        for u in refresh {
+            self.want_meta(&u, true);
         }
         Ok(())
     }

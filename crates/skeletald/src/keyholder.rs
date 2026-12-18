@@ -12,7 +12,7 @@ use skel_core::recovery::Recovery;
 use skel_core::vault::history::Version;
 use skel_proto::methods::{
     FieldInfo, HistoryEntry, ItemGenerateParams, ItemInfo, ItemListParams, ItemPutParams,
-    PurgeResult, RecipeParams, VaultInfo, WantInfo,
+    MoveResult, PurgeResult, RecipeParams, VaultInfo, WantInfo,
 };
 use skel_proto::{Code, RpcError};
 use skel_store::Backups;
@@ -883,6 +883,125 @@ impl Keyholder {
                 &sealed,
             )
         })
+    }
+
+    /// Renames an item in vault `id` (E4), then points refs to it in your
+    /// other vaults at the new name. Every vault is checked before any is
+    /// written, so a refusal changes nothing.
+    pub fn rename(&mut self, id: &str, from: &str, to: &str) -> Result<MoveResult, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let Unlocked { me, vaults, .. } = u;
+        for v in vaults.values_mut() {
+            v.refresh(&home)?;
+        }
+        let name = vaults
+            .get(id)
+            .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))?
+            .name
+            .clone();
+        for v in vaults.values().filter(|v| v.id != id) {
+            v.check_retarget(&name, from)?;
+        }
+        let t = now();
+        let mut changed = vec![id.to_owned()];
+        vault_by_id_in(vaults, id)?.rename_item(&home, me, t, from, to)?;
+        for v in vaults.values_mut().filter(|v| v.id != id) {
+            if v.retarget(&home, me, t, &name, from, to)? {
+                changed.push(v.id.clone());
+            }
+        }
+        Ok(MoveResult { vaults: changed })
+    }
+
+    /// What a rename from the editor would do, checked as the rename
+    /// itself checks: the vault's name, and the items (as `vault/item`)
+    /// whose refs would follow. Writes nothing.
+    pub fn rename_check(
+        &mut self,
+        id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<(String, Vec<String>), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        for v in u.vaults.values_mut() {
+            v.refresh(&home)?;
+        }
+        let v = u
+            .vaults
+            .get(id)
+            .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))?;
+        let name = v.name.clone();
+        if v.item(from).is_none() {
+            return Err(rpc(Code::NotFound, format!("no item `{from}` in {name}")));
+        }
+        if v.item(to).is_some() {
+            return Err(rpc(
+                Code::Exists,
+                format!("{name} already has an item `{to}`"),
+            ));
+        }
+        if !skel_core::format::is_item_name(to) {
+            return Err(rpc(
+                Code::Invalid,
+                "an item name is printable ASCII without spaces, `/` or `#`",
+            ));
+        }
+        if v.read_only() {
+            return Err(rpc(
+                Code::ReadOnly,
+                "this vault was written by a newer Skeletal",
+            ));
+        }
+        if v.flagged.contains(from) {
+            return Err(rpc(
+                Code::Conflict,
+                format!("`{name}/{from}` was changed outside Skeletal"),
+            )
+            .fix("accept or undo that change first"));
+        }
+        let mut refs = Vec::new();
+        for v in u.vaults.values() {
+            v.check_retarget(&name, from)?;
+            refs.extend(
+                v.refs_to(&name, from)
+                    .into_iter()
+                    .filter(|h| !(v.id == id && h == from))
+                    .map(|h| format!("{}/{h}", v.name)),
+            );
+        }
+        if refs.len() > skel_proto::prompt::MAX_NAMES
+            || refs.iter().any(|r| r.len() > skel_proto::prompt::MAX_NAME)
+        {
+            return Err(rpc(
+                Code::Invalid,
+                "too many refs to show at once; rename it with `skel mv`",
+            ));
+        }
+        Ok((name, refs))
+    }
+
+    /// `item.mv`: by path (`vault/item`).
+    pub fn move_item(&mut self, path: &str, to: &str) -> Result<MoveResult, RpcError> {
+        let (vname, item, field) = split_path(path)?;
+        if field.is_some() {
+            return Err(rpc(
+                Code::Invalid,
+                "give the item (vault/item), not a field",
+            ));
+        }
+        let id = self
+            .me()?
+            .vaults
+            .values()
+            .find(|v| v.name == vname)
+            .map(|v| v.id.clone())
+            .ok_or_else(|| {
+                rpc(Code::NotFound, format!("no vault named `{vname}`"))
+                    .fix("`skel ls` lists your vaults")
+            })?;
+        self.rename(&id, &item, to)
     }
 
     /// Deletes an item. Its values stay in history (and backups).
@@ -1934,6 +2053,15 @@ fn plain_text(values: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn vault_by_id_in<'a>(
+    vaults: &'a mut BTreeMap<String, Vault>,
+    id: &str,
+) -> Result<&'a mut Vault, RpcError> {
+    vaults
+        .get_mut(id)
+        .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))
 }
 
 fn vault_by_id<'a>(u: &'a mut Unlocked, id: &str) -> Result<&'a mut Vault, RpcError> {

@@ -106,7 +106,13 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         // V3: the language server gets metadata only.
         Class::Lsp => matches!(
             method,
-            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved" | "doc.accept"
+            "hello"
+                | "status"
+                | "doc.meta"
+                | "doc.seal"
+                | "doc.saved"
+                | "doc.accept"
+                | "doc.rename"
         ),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
@@ -328,6 +334,9 @@ impl Server {
         if req.method == DocAccept::NAME {
             return self.doc_accept(peer, req);
         }
+        if req.method == DocRename::NAME {
+            return self.doc_rename(peer, req);
+        }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::apply_pending(&mut *kh, &self.drop_pending);
         match req.method.as_str() {
@@ -399,6 +408,10 @@ impl Server {
             VaultList::NAME => {
                 let _: Empty = req.params()?;
                 ok(id, &kh.vaults()?)
+            }
+            ItemMove::NAME => {
+                let p: ItemMoveParams = req.params()?;
+                ok(id, &kh.move_item(&p.path, &p.to)?)
             }
             DocSaved::NAME => {
                 let p: DocSavedParams = req.params()?;
@@ -778,6 +791,32 @@ fn quiet(method: &str) -> bool {
 }
 
 impl Server {
+    /// Rename from the editor: check, ask with no lock held, then rename.
+    /// Cancelled: no vaults changed.
+    fn doc_rename(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {
+        let id = req.id;
+        {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            crate::session::apply_pending(&mut *kh, &self.drop_pending);
+        }
+        let p: DocRenameParams = req.params()?;
+        let (vault, refs) = {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            kh.rename_check(&p.vault, &p.item, &p.to)?
+        };
+        let show = crate::gesture::rename_show(
+            peer,
+            &format!("{vault}/{}", p.item),
+            &format!("{vault}/{}", p.to),
+            refs,
+        );
+        if !crate::gesture::ask_yes(&*self.prompter, show, "rename")? {
+            return ok(id, &MoveResult { vaults: Vec::new() });
+        }
+        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        ok(id, &kh.rename(&p.vault, &p.item, &p.to)?)
+    }
+
     /// "Accept these changes": check, ask with no lock held, then accept
     /// only if the file is still what was shown.
     fn doc_accept(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {

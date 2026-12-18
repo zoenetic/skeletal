@@ -168,6 +168,13 @@ enum Command {
         /// Only entries about this item, vault or folder.
         target: Option<String>,
     },
+    /// Rename an item. Refs to it in your vaults follow.
+    Mv {
+        /// `vault/item`.
+        path: String,
+        /// The new name, in the same vault.
+        to: String,
+    },
     /// Delete an item (its values stay in history).
     Rm {
         path: String,
@@ -353,6 +360,7 @@ fn main() -> ExitCode {
         } => commands::restore(path.as_deref(), version, backup.as_deref()),
         Command::Backups { vault } => commands::backups(vault.as_deref()),
         Command::Log { since, target } => log::log(since.as_deref(), target.as_deref(), json),
+        Command::Mv { path, to } => commands::mv(&path, &to),
         Command::Rm { path, yes } => commands::rm(&path, yes),
         Command::Purge { path, yes } => commands::purge(&path, yes),
     };

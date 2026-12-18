@@ -719,6 +719,186 @@ impl Vault {
         self.record_saved(home, me, now, &sealed, &[item.to_owned()], old)
     }
 
+    /// The items here holding a `(ref)` to `vault/item`.
+    pub fn refs_to(&self, vault: &str, item: &str) -> Vec<String> {
+        self.items()
+            .iter()
+            .filter(|i| {
+                i.fields.iter().any(|f| {
+                    f.values
+                        .iter()
+                        .any(|v| matches!(v, Value::Ref(r) if r.vault == vault && r.item == item))
+                })
+            })
+            .map(|i| i.name.clone())
+            .collect()
+    }
+
+    /// Can a rename of `vault/item` update the refs here? Not if the file
+    /// is read-only, nor if an item holding one waits for "Accept these
+    /// changes": a fresh MAC would trust the outside edit too.
+    pub fn check_retarget(&self, vault: &str, item: &str) -> Result<(), RpcError> {
+        let holders = self.refs_to(vault, item);
+        if holders.is_empty() {
+            return Ok(());
+        }
+        if self.read_only() {
+            return Err(rpc(
+                Code::ReadOnly,
+                format!(
+                    "{} refers to {vault}/{item}, but was written by a newer Skeletal",
+                    self.name
+                ),
+            ));
+        }
+        if let Some(h) = holders.iter().find(|h| self.flagged.contains(*h)) {
+            return Err(rpc(
+                Code::Conflict,
+                format!(
+                    "`{}/{h}` refers to {vault}/{item} and was changed outside Skeletal",
+                    self.name
+                ),
+            )
+            .fix("accept or undo that change first"));
+        }
+        Ok(())
+    }
+
+    /// Renames `from` to `to` (E4). Its sealed values are opened and
+    /// sealed again under the new name (the name is bound into each), and
+    /// refs to it in this vault follow. The old name's values go to
+    /// history, as on delete.
+    pub fn rename_item(
+        &mut self,
+        home: &Home,
+        me: &Me,
+        now: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<(), RpcError> {
+        if self.read_only() {
+            return Err(
+                rpc(Code::ReadOnly, "this vault was written by a newer Skeletal")
+                    .fix("update Skeletal to edit it"),
+            );
+        }
+        let it = self
+            .item(from)
+            .cloned()
+            .ok_or_else(|| rpc(Code::NotFound, format!("no item `{from}` in {}", self.name)))?;
+        if self.item(to).is_some() {
+            return Err(rpc(
+                Code::Exists,
+                format!("{} already has an item `{to}`", self.name),
+            ));
+        }
+        if self.flagged.contains(from) {
+            return Err(rpc(
+                Code::Conflict,
+                format!("`{}/{from}` was changed outside Skeletal", self.name),
+            )
+            .fix("accept or undo that change first"));
+        }
+        let name = self.name.clone();
+        self.check_retarget(&name, from)?;
+
+        let mut ed = self.file.edit().map_err(edit_err)?;
+        ed.rename_item(from, to).map_err(edit_err)?;
+        let mut sealed = Vec::new();
+        let mut history = self.history.clone();
+        for f in &it.fields {
+            if !f.values.iter().any(|v| matches!(v, Value::Sealed(_))) {
+                continue;
+            }
+            let [Value::Sealed(old)] = f.values.as_slice() else {
+                return Err(rpc(
+                    Code::Invalid,
+                    format!("`{from}#{}` holds a sealed value and another", f.name),
+                ));
+            };
+            let plain = self.open_field(from, &f.name)?;
+            let (text, version) = self.seal_value(it.kind, to, &f.name, &plain)?;
+            ed.set_field(to, &f.name, &[format::NewValue::Sealed(text.clone())])
+                .map_err(edit_err)?;
+            history.record(
+                from,
+                &f.name,
+                Version {
+                    version: self.version_of(from, &f.name),
+                    time: now,
+                    device: me.device_id.clone(),
+                    sealed: old.clone(),
+                },
+            );
+            sealed.push((f.name.clone(), text, version));
+        }
+        let holders = ed.retarget_refs(&name, from, to);
+        let file = ed.finish().map_err(edit_err)?;
+        history.prune(now);
+
+        let vf = vault_file(&file).ok_or_else(|| rpc(Code::Internal, "not a vault"))?;
+        let mut bodies: Vec<Body> = sealed
+            .iter()
+            .map(|(field, text, version)| Body::Write {
+                path: format!("{to}#{field}"),
+                version: *version,
+                sealed_hash: *blake3::hash(text.as_bytes()).as_bytes(),
+            })
+            .collect();
+        bodies.push(Body::Delete {
+            item: from.to_owned(),
+        });
+        let mut trusted: Vec<String> = vec![to.to_owned()];
+        trusted.extend(
+            holders
+                .into_iter()
+                .map(|h| if h == from { to.to_owned() } else { h }),
+        );
+        trusted.sort();
+        trusted.dedup();
+        for name in &trusted {
+            if let Some(i) = vf.item(name) {
+                bodies.push(Body::Meta {
+                    item: name.clone(),
+                    mac: mac::item_mac(self.mac_key(), &self.id, i),
+                });
+            }
+        }
+        self.commit(home, me, now, bodies, file, history)
+    }
+
+    /// Points refs here at a renamed item. Returns whether any changed.
+    pub fn retarget(
+        &mut self,
+        home: &Home,
+        me: &Me,
+        now: i64,
+        vault: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, RpcError> {
+        self.check_retarget(vault, from)?;
+        if self.refs_to(vault, from).is_empty() {
+            return Ok(false);
+        }
+        let mut ed = self.file.edit().map_err(edit_err)?;
+        let holders = ed.retarget_refs(vault, from, to);
+        let file = ed.finish().map_err(edit_err)?;
+        let vf = vault_file(&file).ok_or_else(|| rpc(Code::Internal, "not a vault"))?;
+        let bodies = holders
+            .iter()
+            .filter_map(|h| {
+                vf.item(h).map(|i| Body::Meta {
+                    item: h.clone(),
+                    mac: mac::item_mac(self.mac_key(), &self.id, i),
+                })
+            })
+            .collect();
+        let history = self.history.clone();
+        self.commit(home, me, now, bodies, file, history)?;
+        Ok(true)
+    }
+
     /// When and by which device `path` got `version` (from the log).
     pub fn write_info(&self, path: &str, version: u32) -> (i64, String) {
         for e in self.log.entries.iter().rev() {
@@ -866,6 +1046,7 @@ fn edit_err(e: EditError) -> RpcError {
     match e {
         EditError::ReadOnly => rpc(Code::ReadOnly, e.to_string()),
         EditError::NoItem => rpc(Code::NotFound, e.to_string()),
+        EditError::Exists => rpc(Code::Exists, e.to_string()),
         EditError::NotVault | EditError::Invalid(_) => rpc(Code::Invalid, e.to_string()),
     }
 }

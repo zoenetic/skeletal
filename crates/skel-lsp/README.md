@@ -82,3 +82,9 @@ Emacs (eglot):
   Nothing deeper is read.
 - A `url` field is a clickable link only in your own vaults (a file
   from elsewhere could point anywhere).
+- **Rename** on an item's name in one of your vault files renames it
+  through Skeletal: its own prompt asks first, the item's values are
+  sealed again under the new name (the name is part of each sealed
+  value), and refs to it in your vaults follow. Save your open vault
+  files first; the editor then gets the new files. `skel mv` does the
+  same from the terminal.
