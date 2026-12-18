@@ -52,14 +52,13 @@
             install -Dm644 helpers/skel-applet/data/dev.skeletal.Applet.desktop \
               $out/share/applications/dev.skeletal.Applet.desktop
             # systemd user units: the socket from login, skeletald on first
-            # use. lib/ for NixOS (systemd.packages), share/ for profiles.
+            # use. nixpkgs' fixup moves them to share/systemd/user and
+            # links lib/systemd/user there, so both paths work.
             for u in skeletald.socket skeletald.service; do
               mkdir -p $out/lib/systemd/user
               substitute packaging/systemd/$u $out/lib/systemd/user/$u \
                 --subst-var-by bindir $out/bin
             done
-            mkdir -p $out/share/systemd
-            ln -s ../../lib/systemd/user $out/share/systemd/user
           '';
           meta = {
             description = "Secrets and password management for Linux";

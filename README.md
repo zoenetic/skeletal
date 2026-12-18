@@ -14,7 +14,7 @@ first use.
   `services.skeletal.enable = true;`.
 - `nix profile install`:
   ```sh
-  systemctl --user link ~/.nix-profile/lib/systemd/user/skeletald.{socket,service}
+  systemctl --user link ~/.nix-profile/share/systemd/user/skeletald.{socket,service}
   systemctl --user enable --now skeletald.socket
   ```
 - Other packages install the units to `/usr/lib/systemd/user`; then
