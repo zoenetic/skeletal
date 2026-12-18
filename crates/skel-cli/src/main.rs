@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 mod clipboard;
 mod commands;
 mod files;
+mod hook;
 mod log;
 mod run;
 mod service;
@@ -205,6 +206,14 @@ enum Command {
     },
     /// Stop the shell hook loading this repo's values.
     Deny,
+    /// Print the shell hook for your rc file: bash, zsh or fish.
+    /// e.g. `eval "$(skel hook bash)"` in ~/.bashrc.
+    Hook { shell: String },
+    #[command(name = "__hook-env", hide = true)]
+    HookEnv {
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        have: String,
+    },
     /// Vaults: which need extra care.
     Vaults {
         #[command(subcommand)]
@@ -273,6 +282,8 @@ fn main() -> ExitCode {
             return ExitCode::from(files::check(&files::defaults(files), cli.quiet));
         }
         Command::ClearClipboard => return ExitCode::from(clipboard::clear_later()),
+        Command::HookEnv { have } => return ExitCode::from(hook::env(&have)),
+        Command::Hook { shell } => hook::snippet(&shell),
         Command::Run { env, command } => {
             return match run::run(&env, &command) {
                 Ok(code) => ExitCode::from(code),

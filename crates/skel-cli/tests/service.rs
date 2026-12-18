@@ -290,6 +290,73 @@ fn end_to_end() {
     assert!(text(&o).contains("No agent runs"), "{}", text(&o));
     let o = e.run(&["want", "revoke", "github.com/nobody/x", "A"], b"");
     assert!(text(&o).contains("no repo"), "{}", text(&o));
+    // The shell hook, end to end in bash: nothing until `skel allow`,
+    // then the value, gone again outside the repo, never run as code.
+    let repo = e.root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("skeletal.kdl"),
+        "skeletal format=1\n\nwant \"HOOK_KEY\"\n",
+    )
+    .unwrap();
+    let o = e.run(
+        &["set", "personal/hook", "--env", "HOOK_KEY", "--stdin"],
+        b"v'$(touch PWNED)`touch PWNED`\n",
+    );
+    assert!(o.status.success(), "{}", text(&o));
+    let in_repo = |args: &[&str]| {
+        e.cmd(args)
+            .current_dir(&repo)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let o = in_repo(&["allow", "HOOK_KEY"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let shell = |script: &str| {
+        Command::new("bash")
+            .args(["--norc", "--noprofile", "-i", "-c"])
+            .arg(format!("eval \"$(skel hook bash)\"\n{script}"))
+            .current_dir(&repo)
+            .env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", e.root.join("bin").display()),
+            )
+            .env("HOME", e.root.join("home"))
+            .env("XDG_RUNTIME_DIR", e.root.join("run"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let o = shell("__skel_hook; printf '%s' \"${HOOK_KEY-unset}\"");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "unset", "{}", text(&o));
+    assert!(
+        text(&o).contains("HOOK_KEY not loaded yet: `skel allow` to load"),
+        "{}",
+        text(&o)
+    );
+    let o = in_repo(&["allow"]);
+    assert!(
+        text(&o).contains("Your shell loads HOOK_KEY here"),
+        "{}",
+        text(&o)
+    );
+    let o = shell(
+        "__skel_hook; printf '%s|' \"$HOOK_KEY\"; __skel_hook; printf '%s|' \"$HOOK_KEY\"; cd /; __skel_hook; printf '%s' \"${HOOK_KEY-gone}\"",
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "v'$(touch PWNED)`touch PWNED`|v'$(touch PWNED)`touch PWNED`|gone",
+        "{}",
+        text(&o)
+    );
+    assert!(!repo.join("PWNED").exists() && !Path::new("/PWNED").exists());
+    let o = in_repo(&["deny"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = shell("__skel_hook; printf '%s' \"${HOOK_KEY-unset}\"");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "unset", "{}", text(&o));
+
     let _ = daemon.kill();
     let _ = daemon.wait();
 }
