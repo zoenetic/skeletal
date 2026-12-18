@@ -190,6 +190,10 @@ pub struct Server {
     /// The client takes versioned edits (`documentChanges`), so it can
     /// refuse one made for text it no longer has.
     versioned_edits: bool,
+    /// The client's command for a click on a pill (the Skeletal editor
+    /// extensions send one in `initializationOptions.pillCommand`); it gets
+    /// the field's `vault/item#field`.
+    pill_command: Option<String>,
     told_unreachable: bool,
     next_id: i32,
     /// Skeletal's home folder, for your home vault files.
@@ -243,6 +247,18 @@ pub fn run_in(
         .and_then(|w| w.workspace_edit.as_ref())
         .and_then(|e| e.document_changes)
         .unwrap_or(false);
+    let pill_command = params
+        .initialization_options
+        .as_ref()
+        .and_then(|o| o.get("pillCommand"))
+        .and_then(|c| c.as_str())
+        .filter(|c| {
+            !c.is_empty()
+                && c.len() <= 64
+                && c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || "._-".contains(ch))
+        })
+        .map(str::to_owned);
     #[allow(deprecated)] // `root_uri`: older clients send only that.
     let roots: Vec<PathBuf> = match &params.workspace_folders {
         Some(f) => f
@@ -271,6 +287,7 @@ pub fn run_in(
         refresh_hints,
         apply_edit,
         versioned_edits,
+        pill_command,
         told_unreachable: false,
         next_id: 1,
         home,
@@ -735,9 +752,21 @@ impl Server {
             }
             InlayHintRequest::METHOD => {
                 let p: InlayHintParams = params(req)?;
+                to_json(self.doc(&p.text_document.uri).map(|d| {
+                    pills(
+                        d,
+                        self.meta_of(d),
+                        self.enc,
+                        service::now(),
+                        self.pill_command.as_deref(),
+                    )
+                }))
+            }
+            SEALED_RANGES => {
+                let p: SealedRangesParams = params(req)?;
                 to_json(
                     self.doc(&p.text_document.uri)
-                        .map(|d| pills(d, self.meta_of(d), self.enc, service::now())),
+                        .map(|d| sealed_ranges(d, self.enc)),
                 )
             }
             Completion::METHOD => {
@@ -1572,7 +1601,34 @@ fn recipe_bits(d: &Doc, item: &str, field: &str) -> Option<f64> {
     Some(entropy_bits(r))
 }
 
-fn pills(d: &Doc, meta: Option<&Meta>, enc: Encoding, now: i64) -> Vec<InlayHint> {
+/// `skeletal/sealedRanges`: where each sealed string is (quotes
+/// included), so an editor extension can hide it behind its pill.
+const SEALED_RANGES: &str = "skeletal/sealedRanges";
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SealedRangesParams {
+    text_document: lsp_types::TextDocumentIdentifier,
+}
+
+fn sealed_ranges(d: &Doc, enc: Encoding) -> Vec<lsp_types::Range> {
+    if d.analysis.mode == Mode::TooBig {
+        return Vec::new();
+    }
+    d.analysis
+        .sealed
+        .iter()
+        .map(|s| d.lines.range(&d.text, s.text_start, s.end, enc))
+        .collect()
+}
+
+fn pills(
+    d: &Doc,
+    meta: Option<&Meta>,
+    enc: Encoding,
+    now: i64,
+    command: Option<&str>,
+) -> Vec<InlayHint> {
     if d.analysis.mode == Mode::TooBig {
         return Vec::new();
     }
@@ -1581,13 +1637,12 @@ fn pills(d: &Doc, meta: Option<&Meta>, enc: Encoding, now: i64) -> Vec<InlayHint
         .iter()
         .map(|s| InlayHint {
             position: d.lines.position(&d.text, s.start, enc),
-            label: InlayHintLabel::String(pill_text(
-                d,
-                meta,
-                s.item.as_deref(),
-                s.field.as_deref(),
-                now,
-            )),
+            label: pill_label(
+                pill_text(d, meta, s.item.as_deref(), s.field.as_deref(), now),
+                command,
+                d.analysis.vault_name.as_deref(),
+                s,
+            ),
             kind: None,
             text_edits: None,
             tooltip: None,
@@ -1596,6 +1651,34 @@ fn pills(d: &Doc, meta: Option<&Meta>, enc: Encoding, now: i64) -> Vec<InlayHint
             data: None,
         })
         .collect()
+}
+
+/// The pill, clickable when the client gave a command and the field has a
+/// full path: the click opens it in Skeletal (the popup), by name only.
+fn pill_label(
+    text: String,
+    command: Option<&str>,
+    vault: Option<&str>,
+    s: &crate::analysis::SealedSpan,
+) -> InlayHintLabel {
+    let (Some(cmd), Some(vault), Some(item), Some(field)) =
+        (command, vault, s.item.as_deref(), s.field.as_deref())
+    else {
+        return InlayHintLabel::String(text);
+    };
+    let path = format!("{vault}/{item}#{field}");
+    InlayHintLabel::LabelParts(vec![lsp_types::InlayHintLabelPart {
+        value: text,
+        tooltip: Some(lsp_types::InlayHintLabelPartTooltip::String(format!(
+            "Open {path} in Skeletal"
+        ))),
+        location: None,
+        command: Some(Command {
+            title: "Open in Skeletal".into(),
+            command: cmd.to_owned(),
+            arguments: Some(vec![serde_json::Value::String(path)]),
+        }),
+    }])
 }
 
 /// `(ref)` completion: every `vault/item#field` in your vaults, names only.

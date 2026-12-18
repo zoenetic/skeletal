@@ -1,0 +1,113 @@
+{
+  "name": "skeletal",
+  "displayName": "Skeletal",
+  "description": "Edit Skeletal vault files: sealed values stay hidden behind pills, and Skeletal's own windows handle every secret.",
+  "version": "0.0.1",
+  "publisher": "skeletal",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/zoenetic/skeletal"
+  },
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Formatters"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "skeletal",
+        "aliases": [
+          "Skeletal",
+          "skeletal"
+        ],
+        "extensions": [
+          ".skel.kdl"
+        ],
+        "filenames": [
+          "skeletal.kdl",
+          "skeletal.lock.kdl"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icons/skeletal.svg",
+          "dark": "./icons/skeletal.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "skeletal",
+        "scopeName": "source.kdl.skeletal",
+        "path": "./syntaxes/kdl.tmLanguage.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "skeletal.openField",
+        "title": "Open in Skeletal",
+        "category": "Skeletal"
+      },
+      {
+        "command": "skeletal.restartServer",
+        "title": "Restart the language server",
+        "category": "Skeletal"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "skeletal.openField",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Skeletal",
+      "properties": {
+        "skeletal.server.path": {
+          "type": "string",
+          "default": "skel-lsp",
+          "scope": "machine",
+          "markdownDescription": "The `skel-lsp` program. Set only in your user settings: a folder's settings can't change it."
+        },
+        "skeletal.popup.path": {
+          "type": "string",
+          "default": "skel-popup",
+          "scope": "machine",
+          "markdownDescription": "The program a click on a pill opens, with `--item vault/item#field`. Set only in your user settings."
+        },
+        "skeletal.hideSealed": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hide sealed text behind its pill, except on the lines you're editing."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "check": "tsc --noEmit",
+    "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --outfile=dist/extension.js",
+    "test": "node --test test/*.test.ts"
+  },
+  "dependencies": {
+    "vscode-languageclient": "12.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.43",
+    "@types/vscode": "1.91.0",
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}
