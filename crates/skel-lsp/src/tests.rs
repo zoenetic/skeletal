@@ -1252,7 +1252,7 @@ fn extensions_get_clickable_pills_and_sealed_ranges() {
         part["command"]["arguments"],
         json!(["personal/github#password"])
     );
-    assert!(part["value"].as_str().unwrap().starts_with("••••••"), "{h}");
+    assert!(part["value"].as_str().expect("pill").starts_with("••••••"), "{h}");
     // Where the ciphertext is, quotes included, to hide it.
     let r = c.request(
         "skeletal/sealedRanges",
@@ -1260,7 +1260,7 @@ fn extensions_get_clickable_pills_and_sealed_ranges() {
     );
     assert_eq!(r[0]["start"], json!({ "line": 3, "character": 21 }), "{r}");
     assert_eq!(r[0]["end"]["line"], 3);
-    let line = vault().lines().nth(3).unwrap().to_owned();
+    let line = vault().lines().nth(3).expect("line").to_owned();
     assert_eq!(r[0]["end"]["character"], line.len());
     c.shutdown();
 
