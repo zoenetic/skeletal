@@ -247,6 +247,12 @@ fn note(r: &EnvResolveResult, skipped: &[String]) -> String {
             r.sensitive.join(", ")
         ));
     }
+    if !r.unreadable.is_empty() {
+        parts.push(format!(
+            "{} couldn't be read: check `skel ls`, or `skel deny`",
+            r.unreadable.join(", ")
+        ));
+    }
     if !skipped.is_empty() {
         parts.push(format!(
             "{} can't be set by the shell hook: use `skel run`",
@@ -304,11 +310,12 @@ mod tests {
         let r = EnvResolveResult {
             waiting: vec!["A".into(), "B".into()],
             sensitive: vec!["C".into()],
+            unreadable: vec!["D".into()],
             ..EnvResolveResult::default()
         };
         assert_eq!(
             note(&r, &["path".into()]),
-            "A, B not loaded yet: `skel allow` to load; C from a sensitive vault: use `skel run`; path can't be set by the shell hook: use `skel run`"
+            "A, B not loaded yet: `skel allow` to load; C from a sensitive vault: use `skel run`; D couldn't be read: check `skel ls`, or `skel deny`; path can't be set by the shell hook: use `skel run`"
         );
     }
 }
