@@ -284,16 +284,14 @@ mod tests {
 
     #[test]
     fn only_a_plain_sibling_path_is_used() {
-        let dir = std::env::temp_dir().join(format!("skel-applet-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("dir");
-        let applet = dir.join("skel-applet");
+        let dir = tempfile::tempdir().expect("dir");
+        let applet = dir.path().join("skel-applet");
         assert_eq!(command(&applet), None, "no popup there yet");
-        std::fs::write(dir.join(PROGRAM), b"").expect("popup");
-        let want = dir.join(PROGRAM);
-        assert_eq!(command(&applet).as_deref(), want.to_str());
+        let popup = dir.path().join(PROGRAM);
+        std::fs::write(&popup, b"").expect("popup");
+        assert_eq!(command(&applet).as_deref(), popup.to_str());
         assert_eq!(command(Path::new("skel-applet")), None, "not absolute");
         assert_eq!(command(Path::new("/a b/skel-applet")), None, "would split");
-        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     /// Settings in memory, as RON text like COSMIC keeps them.
