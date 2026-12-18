@@ -862,7 +862,8 @@ fn at(c: &mut Client, method: &str, uri: &str, line: u32, character: u32) -> Val
 
 #[test]
 fn refs_go_to_their_item_and_back() {
-    let home = Dir::new("home");
+    // A `+` in the path: clients may leave it as is, or encode it.
+    let home = Dir::new("home+");
     let repo = Dir::new("repo");
     std::fs::write(
         home.0.join("work.skel.kdl"),
@@ -880,6 +881,16 @@ fn refs_go_to_their_item_and_back() {
     .expect("write");
     // Not a Skeletal file name: never read.
     std::fs::write(repo.0.join("other.kdl"), "x (ref)\"work/aws\"\n").expect("write");
+    // A symlink, which a clone could point anywhere: never read.
+    let outside = Dir::new("outside");
+    std::fs::write(
+        outside.0.join("t.skel.kdl"),
+        "vault \"evil\" id=\"vlt_5d5d5d5d5d5d5d5d5d5d5d5d5d\" format=1\n\n\
+         note \"x\" {\n    a (ref)\"work/aws#password\"\n}\n",
+    )
+    .expect("write");
+    std::os::unix::fs::symlink(outside.0.join("t.skel.kdl"), repo.0.join("evil.skel.kdl"))
+        .expect("symlink");
     let mut c = Client::start_in(
         json!({}),
         Box::new(Offline),
@@ -892,7 +903,9 @@ fn refs_go_to_their_item_and_back() {
         "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
          login \"github\" {\n    token (ref)\"work/aws#password\"\n    all (ref)\"work/aws\"\n}\n",
     );
-    let work = home.uri("work.skel.kdl");
+    // As the server writes it, and as this client does.
+    let work = home.uri("work.skel.kdl").replace('+', "%2B");
+    let work_raw = home.uri("work.skel.kdl");
 
     // On a field ref: the field's name in the home vault file.
     let d = at(&mut c, "textDocument/definition", open, 3, 20);
@@ -931,20 +944,24 @@ fn refs_go_to_their_item_and_back() {
     ];
     want.sort();
     assert_eq!(found, want);
-    // On the item in its own (open) vault file: every ref to the item.
+    // On the item in its own (open) vault file: every ref to the item,
+    // that file read once (from the editor) however its URI is written.
     c.open(
-        &work,
+        &work_raw,
         &std::fs::read_to_string(home.0.join("work.skel.kdl")).expect("read"),
     );
-    let r = at(&mut c, "textDocument/references", &work, 2, 8);
+    let r = at(&mut c, "textDocument/references", &work_raw, 2, 8);
     assert_eq!(r.as_array().map(Vec::len), Some(4), "{r}");
+    assert!(!r.to_string().contains("%2B"), "{r}");
     c.shutdown();
 }
 
 #[test]
 fn url_links_only_in_your_own_vaults() {
     let text = "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
-                login \"github\" {\n    url \"https://github.com/login\"\n    username \"oz\"\n}\n";
+                login \"github\" {\n    url \"https://github.com/login\"\n    username \"oz\"\n}\n\n\
+                login \"a\" {\n    url \"javascript:alert(1)\"\n}\n\n\
+                login \"b\" {\n    url \"file:///etc/passwd\"\n}\n";
     let links = |c: &mut Client| {
         c.request(
             "textDocument/documentLink",
@@ -962,13 +979,14 @@ fn url_links_only_in_your_own_vaults() {
     c.open(URI, text);
     // skeletald's answer comes in its own time.
     let mut l = links(&mut c);
-    for _ in 0..100 {
+    for _ in 0..500 {
         if l != json!([]) {
             break;
         }
         thread::sleep(Duration::from_millis(10));
         l = links(&mut c);
     }
+    // Only http(s): never `javascript:` or `file:`.
     assert_eq!(l.as_array().map(Vec::len), Some(1), "{l}");
     assert_eq!(l[0]["target"], "https://github.com/login");
     assert_eq!(l[0]["range"]["start"], json!({ "line": 3, "character": 8 }));

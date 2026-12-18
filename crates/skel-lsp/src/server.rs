@@ -193,7 +193,7 @@ pub fn run(
     conn: Connection,
     svc: Box<dyn Service>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    run_in(conn, svc, skel_proto::paths::home())
+    run_in(conn, svc, nav::home())
 }
 
 /// As [`run`], with home vault files read from `home`.
@@ -872,7 +872,8 @@ impl Server {
             })
             .collect();
         out.sort_by(|a, b| a.uri.cmp(&b.uri));
-        let open: HashSet<String> = self.docs.keys().cloned().collect();
+        // By path: clients encode URIs in their own ways.
+        let open: HashSet<PathBuf> = self.docs.keys().filter_map(|u| nav::uri_path(u)).collect();
         out.extend(nav::disk_sources(self.home.as_deref(), &self.roots, &open));
         out
     }
