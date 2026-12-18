@@ -907,7 +907,16 @@ impl Keyholder {
         let mut changed = vec![id.to_owned()];
         vault_by_id_in(vaults, id)?.rename_item(&home, me, t, from, to)?;
         for v in vaults.values_mut().filter(|v| v.id != id) {
-            if v.retarget(&home, me, t, &name, from, to)? {
+            let moved = v.retarget(&home, me, t, &name, from, to).map_err(|e| {
+                rpc(
+                    Code::Internal,
+                    format!(
+                        "renamed, but refs in {} still name `{from}`: {}",
+                        v.name, e.data.message
+                    ),
+                )
+            })?;
+            if moved {
                 changed.push(v.id.clone());
             }
         }
