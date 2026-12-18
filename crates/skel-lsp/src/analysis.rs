@@ -130,7 +130,12 @@ impl Analysis {
             .as_ref()
             .and_then(|t| t.nodes().first())
             .map(|n| n.name().value().to_owned());
-        a.kind = root.as_deref().and_then(FileKind::from_root);
+        // Half-typed text often isn't valid KDL yet; the first word still
+        // says what kind of file it is, which completion needs.
+        a.kind = root
+            .as_deref()
+            .or_else(|| root_word(text))
+            .and_then(FileKind::from_root);
 
         if claim == Claim::SkelKdl
             && tree.is_some()
@@ -193,7 +198,11 @@ impl Analysis {
 
         if let Some(tree) = &tree {
             if a.mode != Mode::TooBig {
-                a.outline = tree.nodes().iter().map(|n| outline(text, n)).collect();
+                a.outline = tree
+                    .nodes()
+                    .iter()
+                    .map(|n| outline(text, n, true))
+                    .collect();
                 collect_sealed(text, tree, &mut a.sealed);
             }
             if let Some(p) = &a.parsed {
@@ -229,6 +238,25 @@ impl Analysis {
     pub fn writable(&self) -> bool {
         self.mode == Mode::Full && self.parsed.as_ref().is_some_and(|p| !p.read_only())
     }
+}
+
+/// The first word of the text, past blank lines and comments.
+fn root_word(text: &str) -> Option<&str> {
+    let mut rest = text;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("//") {
+            rest = r.split_once('\n').map_or("", |(_, r)| r);
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map_or("", |(_, r)| r);
+        } else {
+            break;
+        }
+    }
+    let end = rest
+        .find(|c: char| c.is_whitespace() || "{}();=\"".contains(c))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
 }
 
 fn capitalise(s: &str) -> String {
@@ -293,7 +321,10 @@ fn skip_blank(text: &str, mut at: usize) -> usize {
     at
 }
 
-fn outline(text: &str, n: &KdlNode) -> Outline {
+/// `top`: an item (or root) node, named by its first argument. Deeper
+/// nodes are fields and show only their name: a field's first argument
+/// may be a value someone typed in plain text.
+fn outline(text: &str, n: &KdlNode, top: bool) -> Outline {
     let span = n.span();
     let start = skip_blank(text, span.offset());
     let end = (span.offset() + span.len()).min(text.len());
@@ -311,7 +342,9 @@ fn outline(text: &str, n: &KdlNode) -> Outline {
         .find(|e| e.name().is_none())
         .and_then(|e| match e.value() {
             // Never show a value: only names and plain words.
-            KdlValue::String(s) if e.ty().is_none() && n.children().is_some() => Some(s.clone()),
+            KdlValue::String(s) if top && e.ty().is_none() && n.children().is_some() => {
+                Some(s.clone())
+            }
             _ => None,
         });
     let (name, detail) = match first_arg {
@@ -327,7 +360,7 @@ fn outline(text: &str, n: &KdlNode) -> Outline {
         name_end,
         children: n
             .children()
-            .map(|c| c.nodes().iter().map(|n| outline(text, n)).collect())
+            .map(|c| c.nodes().iter().map(|n| outline(text, n, false)).collect())
             .unwrap_or_default(),
     }
 }
@@ -491,6 +524,26 @@ mod tests {
         let a = Analysis::new(Claim::Lock, t, true);
         assert_eq!(a.problems[0].code, "SKEL-L103");
         assert!(!a.writable());
+    }
+
+    #[test]
+    fn kind_from_half_typed_text() {
+        let a = Analysis::new(Claim::SkelKdl, "// mine\nvault \"v\" {\n  login \"x", false);
+        assert_eq!(a.kind, Some(FileKind::Vault));
+        assert_eq!(root_word("/* a */ agents format=1"), Some("agents"));
+        assert_eq!(root_word("  "), None);
+    }
+
+    #[test]
+    fn fields_are_named_by_node_only() {
+        let t = VAULT.replace("username \"oz\"", "pin \"1234\" {\n    }");
+        let a = Analysis::new(Claim::SkelKdl, &t, false);
+        let names: Vec<_> = a.outline[1]
+            .children
+            .iter()
+            .map(|o| o.name.as_str())
+            .collect();
+        assert_eq!(names, ["password", "pin"]);
     }
 
     #[test]
