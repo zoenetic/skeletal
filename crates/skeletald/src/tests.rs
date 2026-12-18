@@ -2401,3 +2401,81 @@ fn the_popup_copies_and_edits_fields() {
         Code::Refused
     );
 }
+
+/// A change made from a listing that's out of date is refused, not saved
+/// over what changed meanwhile.
+#[test]
+fn a_put_from_a_stale_listing_is_refused() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "one")],
+    )
+    .unwrap();
+    let plain = |k: &str, v: &str| ItemPutParams {
+        path: "personal/github".into(),
+        plain: [(k.to_owned(), v.to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&plain("username", "oz"), &[]).unwrap();
+    let listed = |t: &mut Client| {
+        let (items, _) = t.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
+        items.into_iter().find(|i| i.name == "github").unwrap()
+    };
+    let seen = listed(&mut t);
+    let version = |i: &ItemInfo, f: &str| i.fields.iter().find(|x| x.name == f).unwrap().version;
+    let based = |k: &str, v: &str, base: &[(&str, Base)]| ItemPutParams {
+        base: base
+            .iter()
+            .map(|(n, b)| ((*n).to_owned(), b.clone()))
+            .collect(),
+        ..plain(k, v)
+    };
+
+    // What was listed is still there: saved.
+    let ok = based("username", "oz2", &[("username", Base::Plain("oz".into()))]);
+    t.call::<ItemPut>(&ok, &[]).unwrap();
+    // Changed meanwhile (to oz2): refused, and nothing changes.
+    let stale = based("username", "zo", &[("username", Base::Plain("oz".into()))]);
+    let e = t.call::<ItemPut>(&stale, &[]).unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Conflict));
+    let now = listed(&mut t);
+    let user = now.fields.iter().find(|f| f.name == "username").unwrap();
+    assert_eq!(user.plain.as_deref(), Some("oz2"));
+
+    // A sealed field goes by version: a new password since the listing
+    // makes the old version stale.
+    let pw = Base::Sealed(version(&seen, "password"));
+    assert!(version(&seen, "password").is_some());
+    put(
+        &mut t,
+        "personal/github",
+        None,
+        None,
+        &[("password", "two")],
+    )
+    .unwrap();
+    let stale = based("username", "zo", &[("password", pw)]);
+    let e = t.call::<ItemPut>(&stale, &[]).unwrap_err();
+    assert_eq!(e.kind(), Some(Code::Conflict));
+    let fresh = Base::Sealed(version(&listed(&mut t), "password"));
+    t.call::<ItemPut>(&based("username", "zo", &[("password", fresh)]), &[])
+        .unwrap();
+    // A field that's gone, or of the other kind, is a change too.
+    for b in [
+        ("note", Base::Plain(String::new())),
+        ("password", Base::Plain("two".into())),
+        ("username", Base::Sealed(None)),
+    ] {
+        let e = t
+            .call::<ItemPut>(&based("username", "x", &[b]), &[])
+            .unwrap_err();
+        assert_eq!(e.kind(), Some(Code::Conflict));
+    }
+}
