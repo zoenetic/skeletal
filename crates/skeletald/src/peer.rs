@@ -75,6 +75,15 @@ fn read_proc(pid: i32) -> Proc {
             v.len() > 1 && AGENT_ENV.iter().any(|a| a.as_bytes() == k)
         })
     });
+    let loader_env = env.as_ref().is_some_and(|env| {
+        env.split(|c| *c == 0).any(|kv| {
+            let (k, v) = kv.split_at(kv.iter().position(|c| *c == b'=').unwrap_or(kv.len()));
+            v.len() > 1 && policy::LOADER_ENV.iter().any(|a| a.as_bytes() == k)
+        })
+    });
+    let root_installed = exe
+        .as_deref()
+        .is_some_and(|path| root_installed(&format!("/proc/{pid}/exe"), path));
     // Ancestors owned by root (sshd, login) are normally unreadable, so
     // this only stops the *caller* from being a terminal.
     let unreadable = exe.is_none() || args.is_none() || env.is_none();
@@ -83,7 +92,36 @@ fn read_proc(pid: i32) -> Proc {
         args: args.unwrap_or_default(),
         agent_env,
         unreadable,
+        loader_env,
+        root_installed,
     }
+}
+
+/// Whether the program a process runs is root's: the running file
+/// (`running`, `/proc/<pid>/exe`) and every folder above `path` belong to
+/// root, and none lets another user swap entries. A sticky folder only
+/// its group may write to (like `/nix/store`) passes; one anybody may
+/// write to (like `/tmp`) doesn't, since a hard link to a root program
+/// can be put there under any name.
+fn root_installed(running: &str, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let root_only = |m: &std::fs::Metadata, dir: bool| {
+        let mode = m.mode();
+        m.uid() == 0 && (mode & 0o022 == 0 || (dir && mode & 0o1000 != 0 && mode & 0o002 == 0))
+    };
+    let Ok(file) = std::fs::metadata(running) else {
+        return false;
+    };
+    // Gone or replaced since it started: not what was installed.
+    let same =
+        std::fs::metadata(path).is_ok_and(|m| m.ino() == file.ino() && m.dev() == file.dev());
+    if !same || !root_only(&file, false) {
+        return false;
+    }
+    std::path::Path::new(path)
+        .ancestors()
+        .skip(1)
+        .all(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && root_only(&m, true)))
 }
 
 /// A parent that adopts orphans: init, or a user service manager.
@@ -519,6 +557,8 @@ mod tests {
             exe: String::new(),
             args: args.iter().map(|a| (*a).into()).collect(),
             agent_env: false,
+            loader_env: false,
+            root_installed: false,
             unreadable: true,
         };
         let manager = p(&["/run/current-system/systemd/lib/systemd/systemd", "--user"]);
@@ -735,6 +775,8 @@ mod tests {
             exe: exe.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             agent_env: env,
+            loader_env: false,
+            root_installed: false,
             unreadable: false,
         };
         let skel = proc_("/usr/bin/skel", &["skel", "run", "--", "srv"], true);
@@ -779,5 +821,22 @@ mod tests {
             agent_facts(&plain, me, &[term], &[Some((2, 0))]),
             (None, false)
         );
+    }
+
+    #[test]
+    fn root_installed_programs() {
+        // A system program is root's all the way up.
+        assert!(super::root_installed("/usr/bin/env", "/usr/bin/env"));
+        // Anything in a folder everybody can write to isn't, whoever owns
+        // the file: that's where a renamed copy or hard link would go.
+        let dir = std::env::temp_dir().join(format!("skel-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cosmic-comp");
+        std::fs::copy("/usr/bin/env", &f).unwrap();
+        let f = f.to_string_lossy().into_owned();
+        assert!(!super::root_installed(&f, &f));
+        // A path that isn't the running file doesn't count.
+        assert!(!super::root_installed("/usr/bin/env", "/usr/bin/true"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

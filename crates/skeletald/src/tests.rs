@@ -2176,6 +2176,48 @@ fn want_and_agents_lists() {
 /// The search popup (M3): copies with no extra prompt (Oz, Q1), asks for
 /// Show and for sensitive vaults, and edits only fields an item has (D38).
 #[test]
+fn the_popup_leaves_flagged_items_alone() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/bank",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let url = ItemPutParams {
+        path: "personal/bank".into(),
+        plain: [("url".to_owned(), "https://bank.example".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&url, &[]).unwrap();
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("bank.example", "bank-example.evil")).unwrap();
+
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    let get = ItemGetParams {
+        path: "personal/bank#password".into(),
+        to: GetTo::Clipboard,
+    };
+    assert_eq!(
+        code(p.call::<ItemGet>(&get, &[]).unwrap_err()),
+        Code::Tampered
+    );
+    // Confirming is the editor's job, not the popup's.
+    assert_eq!(
+        code(p.call::<ItemPut>(&url, &[]).unwrap_err()),
+        Code::Refused
+    );
+    assert!(seen.shown.lock().unwrap().is_empty());
+}
+
+#[test]
 fn the_popup_copies_and_edits_fields() {
     let home = TempHome::new();
     let kh = keyholder(&home);
@@ -2198,6 +2240,7 @@ fn the_popup_copies_and_edits_fields() {
 
     let seen = Arc::new(Scripted::default());
     let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    assert_eq!(p.hello.as_ref().unwrap().caller_class, CallerClass::Popup);
     let (items, _) = p.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
     assert_eq!(items.len(), 1);
     p.call::<VaultList>(&Empty {}, &[]).unwrap();
@@ -2321,6 +2364,12 @@ fn the_popup_copies_and_edits_fields() {
         titles(&seen),
         ["Show this value?", "Copy this value?", "Save this change?"]
     );
+    // A change the popup may not make is refused before anyone is asked.
+    assert_eq!(
+        refused(save(&mut p, plain("note", "x"), &[])),
+        Code::Refused
+    );
+    assert_eq!(titles(&seen).len(), 3);
     // Saying no to either: nothing happens.
     let no = Arc::new(Scripted {
         answer: Some("cancel"),
