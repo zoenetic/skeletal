@@ -892,6 +892,12 @@ fn refs_go_to_their_item_and_back() {
     .expect("write");
     std::os::unix::fs::symlink(outside.0.join("t.skel.kdl"), repo.0.join("evil.skel.kdl"))
         .expect("symlink");
+    // A FIFO: skipped without blocking the server.
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(repo.0.join("pipe.skel.kdl"))
+        .status()
+        .expect("mkfifo");
+    assert!(fifo.success());
     let mut c = Client::start_in(
         json!({}),
         Box::new(Offline),
@@ -1096,4 +1102,25 @@ fn renames_go_through_skeletald() {
     );
     drop(asked);
     c.shutdown();
+}
+
+#[test]
+fn home_matches_skeletald() {
+    use std::ffi::OsString;
+    let cases: [&[(&str, &str)]; 5] = [
+        &[("SKELETAL_HOME", "/a"), ("HOME", "/h")],
+        &[("SKELETAL_HOME", ""), ("HOME", "/h")],
+        &[("HOME", "/h")],
+        &[("HOME", "")],
+        &[],
+    ];
+    for vars in cases {
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| OsString::from(v))
+        };
+        let daemon = skeletald::home::Home::from_vars(get).map(|h| h.root().to_path_buf());
+        assert_eq!(crate::nav::home_from(get), daemon, "{vars:?}");
+    }
 }

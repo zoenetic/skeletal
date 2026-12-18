@@ -32,10 +32,16 @@ pub struct Target {
 /// Skeletal's home folder: `$SKELETAL_HOME`, else `~/.skeletal` (as
 /// skeletald finds it). Home vault files are `<name>.skel.kdl` in it.
 pub fn home() -> Option<PathBuf> {
-    if let Some(h) = std::env::var_os("SKELETAL_HOME").filter(|v| !v.is_empty()) {
+    home_from(|k| std::env::var_os(k))
+}
+
+/// [`home`] with the variables read through `var`, so a test can check it
+/// against skeletald's rule.
+pub fn home_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(h) = var("SKELETAL_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(h));
     }
-    std::env::var_os("HOME")
+    var("HOME")
         .filter(|v| !v.is_empty())
         .map(|h| PathBuf::from(h).join(".skeletal"))
 }
@@ -116,17 +122,36 @@ pub fn disk_sources(
             if open.contains(&p) || !seen.insert(uri.clone()) {
                 continue;
             }
-            let small = std::fs::symlink_metadata(&p)
-                .is_ok_and(|m| m.file_type().is_file() && m.len() <= BIG_FILE as u64);
-            if !small {
-                continue;
-            }
-            if let Ok(text) = std::fs::read_to_string(&p) {
+            if let Some(text) = read_regular(&p) {
                 out.push(Source { uri, text });
             }
         }
     }
     out
+}
+
+/// A small regular file's text. Opened without following a symlink and
+/// without blocking (a FIFO), then checked on the open handle, so a file
+/// swapped for a link between listing and reading is never read.
+fn read_regular(p: &Path) -> Option<String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let fd = rustix::fs::open(
+        p,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > BIG_FILE as u64 {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(BIG_FILE as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= BIG_FILE).then_some(text)
 }
 
 /// The item's name string, after its type word.
