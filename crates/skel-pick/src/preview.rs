@@ -63,6 +63,8 @@ pub struct Preview {
     pub special: Option<Special>,
     /// Fields not shown.
     pub more: usize,
+    /// What Enter does. None for a flagged item, or when the type's main
+    /// field is missing.
     pub primary: Option<Action>,
     /// Edited outside Skeletal: shown, but not copied until confirmed (F3).
     pub flagged: bool,
@@ -159,15 +161,20 @@ pub fn preview(it: &ItemInfo) -> Preview {
         .count();
 
     let primary = match (&special, ty) {
+        // Changed outside Skeletal: nothing to copy until confirmed (F3).
+        _ if it.flagged => None,
         (Some(Special::Code { field }), "totp") => Some(Action::CopyCode {
             field: field.clone(),
         }),
-        _ => main_field(ty)
-            .and_then(field)
-            .or_else(|| it.fields.iter().find(|f| !hidden(f)))
-            .map(|f| Action::Copy {
-                field: f.name.clone(),
-            }),
+        // A type with a main field copies that or nothing: an ssh key
+        // missing `public` must not fall through to `private`.
+        _ => match main_field(ty) {
+            Some(name) => field(name),
+            None => it.fields.iter().find(|f| !hidden(f)),
+        }
+        .map(|f| Action::Copy {
+            field: f.name.clone(),
+        }),
     };
 
     Preview {
@@ -314,7 +321,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_type_and_missing_main_field_fall_back() {
+    fn an_unknown_type_copies_its_first_field() {
         let p = preview(&item("widget", vec![plain("colour", "")]));
         assert_eq!(rows(&p), ["colour"]);
         assert_eq!(p.rows[0].shown, Shown::Empty);
@@ -326,6 +333,27 @@ mod tests {
         );
         let p = preview(&item("login", vec![]));
         assert!(p.rows.is_empty() && p.primary.is_none() && p.special.is_none());
+    }
+
+    #[test]
+    fn a_missing_main_field_copies_nothing_else() {
+        // An ssh key with only its private half, or a card with only its
+        // cvc: Enter must not copy those instead.
+        let p = preview(&item("ssh-key", vec![sealed("private")]));
+        assert_eq!(rows(&p), ["private"]);
+        assert_eq!(p.primary, None);
+        let p = preview(&item("card", vec![plain("holder", "A"), sealed("cvc")]));
+        assert_eq!(p.primary, None);
+    }
+
+    #[test]
+    fn a_flagged_item_has_nothing_to_copy() {
+        let mut it = item("login", vec![sealed("password")]);
+        it.flagged = true;
+        let p = preview(&it);
+        assert!(p.flagged);
+        assert_eq!(p.primary, None);
+        assert_eq!(rows(&p), ["password"]);
     }
 
     #[test]
