@@ -2173,8 +2173,8 @@ fn want_and_agents_lists() {
     );
 }
 
-/// The search popup (M3): copies with no extra prompt (Oz, Q1), asks for
-/// Show and for sensitive vaults, and edits only fields an item has (D38).
+/// The search popup won't copy an item whose seal is broken, or save
+/// over it.
 #[test]
 fn the_popup_leaves_flagged_items_alone() {
     let home = TempHome::new();
@@ -2217,6 +2217,8 @@ fn the_popup_leaves_flagged_items_alone() {
     assert!(seen.shown.lock().unwrap().is_empty());
 }
 
+/// The search popup (M3): copies with no extra prompt (Oz, Q1), asks for
+/// Show and for sensitive vaults, and edits only fields an item has (D38).
 #[test]
 fn the_popup_copies_and_edits_fields() {
     let home = TempHome::new();
