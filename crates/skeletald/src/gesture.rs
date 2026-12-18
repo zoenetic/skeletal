@@ -420,6 +420,34 @@ pub fn need(
                 rules: None,
             })
         }
+        HookAllow::NAME => {
+            let _: Empty = req.params()?;
+            if locked() {
+                return Err(locked_err());
+            }
+            // Refused now, not after you've said yes.
+            kh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .rules_writable()?;
+            let dir = cwd()?;
+            let found = kh
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .hook_allow_plan(&dir)?;
+            if found.len() > skel_proto::prompt::MAX_NAMES {
+                return Err(rpc(
+                    Code::Invalid,
+                    format!("{} values are more than one prompt can show", found.len()),
+                ));
+            }
+            Ok(Need::Ask {
+                show: Box::new(hook_show(peer, &dir, &found)),
+                remember: None,
+                grants: Some(found.into_iter().map(|(g, _)| g).collect()),
+                agent: None,
+                rules: None,
+            })
+        }
         RulesMode::NAME => {
             let p: RulesModeParams = req.params()?;
             if locked() {
@@ -586,6 +614,24 @@ fn allow_show(peer: &Peer, dir: &Path, found: &[(HomeGrant, String)]) -> Show {
     }
 }
 
+/// `hook.allow`'s prompt: each name with the item it would come from.
+fn hook_show(peer: &Peer, dir: &Path, found: &[(HomeGrant, String)]) -> Show {
+    Show {
+        kind: Kind::Approve,
+        detail: Some(format!("In {}", folder_text(dir))),
+        ..confirm(
+            peer,
+            "Load these in your shell here?",
+            None,
+            found
+                .iter()
+                .map(|(g, from)| format!("{} from {from}", g.env))
+                .collect(),
+            vec![choice("deny", "Deny"), primary("allow", "Allow")],
+        )
+    }
+}
+
 /// `rules.accept`'s prompt: each change, one per line.
 fn accept_show(peer: &Peer, changes: Vec<String>) -> Show {
     let detail = if changes.is_empty() {
@@ -686,6 +732,16 @@ pub(crate) fn rules_changes(
         for g in &a.allow_home {
             if !b.allow_home.contains(g) {
                 line(format!("- {} from {}", g.env, from(g)));
+            }
+        }
+        for g in &b.shell {
+            if !a.shell.contains(g) {
+                line(format!("+ shell {} from {}", g.env, from(g)));
+            }
+        }
+        for g in &a.shell {
+            if !b.shell.contains(g) {
+                line(format!("- shell {} from {}", g.env, from(g)));
             }
         }
         for p in &b.allow {
@@ -1128,6 +1184,7 @@ mod command_tests {
                 })
                 .collect(),
             mcp: vec![],
+            shell: vec![],
         };
         let file = |default, repos| AgentsFile {
             format: FORMAT,
