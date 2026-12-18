@@ -408,6 +408,7 @@ pub fn set(
         plain,
         values: pairs.as_ref().map(|_| 0),
         create: false,
+        base: Default::default(),
     };
     let secrets: Vec<&[u8]> = pairs.iter().map(|p| &p[..]).collect();
     let (r, _) = call::<ItemPut>(&mut c, &params, &secrets)?;
