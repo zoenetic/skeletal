@@ -1173,7 +1173,7 @@ fn who_may_call_what() {
         assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
         let popup = matches!(
             m,
-            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.put"
+            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
         );
         assert_eq!(allowed(Class::Popup, false, m), popup, "popup {m}");
         // V7: root only ever unlocks, whatever it looks like.
@@ -2175,6 +2175,79 @@ fn want_and_agents_lists() {
 
 /// The search popup (M3): copies with no extra prompt (Oz, Q1), asks for
 /// Show and for sensitive vaults, and edits only fields an item has (D38).
+#[test]
+fn codes_come_from_the_sealed_secret() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    // "12345678901234567890" in base32: RFC 6238's key.
+    put(
+        &mut t,
+        "personal/bank",
+        Some("totp"),
+        None,
+        &[("secret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")],
+    )
+    .unwrap();
+    let digits = ItemPutParams {
+        path: "personal/bank".into(),
+        plain: [("digits".to_owned(), "8".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&digits, &[]).unwrap();
+
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    let ask = |p: &mut Client, path: &str| {
+        p.call::<ItemCode>(
+            &ItemGetParams {
+                path: path.into(),
+                to: GetTo::Clipboard,
+            },
+            &[],
+        )
+        .map(|(r, fds)| {
+            let v = secret::from_fd(&fds[0]).unwrap();
+            (String::from_utf8(v.to_vec()).unwrap(), r.expires_in)
+        })
+    };
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (got, left) = ask(&mut p, "personal/bank#secret").unwrap();
+    let after = before + 1;
+    let params = skel_core::totp::Params {
+        digits: 8,
+        ..Default::default()
+    };
+    let key = b"12345678901234567890";
+    let want: Vec<String> = [before, after]
+        .iter()
+        .map(|t| skel_core::totp::code(key, &params, *t).0.to_string())
+        .collect();
+    assert!(want.contains(&got), "{got} not in {want:?}");
+    assert!((1..=30).contains(&left));
+    // No prompt outside a sensitive vault, like a copy.
+    assert!(seen.shown.lock().unwrap().is_empty());
+    // The secret's field must be named, and must hold a secret.
+    assert_eq!(
+        code(ask(&mut p, "personal/bank").unwrap_err()),
+        Code::Invalid
+    );
+    // Agents get no codes.
+    let mut a = connect(&kh, Class::Agent);
+    let r = a.call::<ItemCode>(
+        &ItemGetParams {
+            path: "personal/bank#secret".into(),
+            to: GetTo::Pipe,
+        },
+        &[],
+    );
+    assert_eq!(code(r.unwrap_err()), Code::Refused);
+}
+
 #[test]
 fn the_popup_leaves_flagged_items_alone() {
     let home = TempHome::new();

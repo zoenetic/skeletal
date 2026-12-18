@@ -388,6 +388,36 @@ impl Keyholder {
         self.with_field(path, |v, _, _, item, field| v.open_field(item, field))
     }
 
+    /// The current 2FA code from the TOTP secret at `vault/item#field`,
+    /// and its seconds left. A `totp` item's own `digits`, `period` and
+    /// `algorithm` fields set how it's made.
+    pub fn code(&mut self, path: &str) -> Result<(Zeroizing<String>, u64), RpcError> {
+        let (vault, item, field) = split_path(path)?;
+        if field.is_none() {
+            return Err(rpc(
+                Code::Invalid,
+                "name the secret's field: vault/item#field",
+            ));
+        }
+        let stored = self.get(path)?;
+        let bad = |e: String| rpc(Code::Invalid, e);
+        let (key, mut params) = skel_core::totp::parse(&stored).map_err(bad)?;
+        if let Some(info) = self.item_info(&vault, &item)?
+            && info.item_type == "totp"
+        {
+            for f in info.fields.iter().filter(|f| !f.sealed) {
+                if let Some(v) = &f.plain {
+                    params.set(&f.name, v).map_err(bad)?;
+                }
+            }
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| rpc(Code::Internal, "the clock is before 1970"))?
+            .as_secs();
+        Ok(skel_core::totp::code(&key, &params, now))
+    }
+
     pub fn put(
         &mut self,
         p: &ItemPutParams,
