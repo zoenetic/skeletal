@@ -11,8 +11,8 @@
     {
       packages = forAll (pkgs: rec {
         # The desktop helpers (Skeletal's own prompt window, the COSMIC
-        # panel applet and the search popup). Their own workspace, so libcosmic never enters the
-        # core crates' builds.
+        # panel applet and the search popup). Their own workspace, so
+        # libcosmic never enters the core crates' builds.
         helpers = pkgs.rustPlatform.buildRustPackage {
           pname = "skeletal-helpers";
           version = "0.0.1";
