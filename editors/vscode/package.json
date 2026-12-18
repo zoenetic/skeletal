@@ -20,7 +20,8 @@
   "activationEvents": [],
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "In a folder you haven't trusted, pills don't open the popup."
     },
     "virtualWorkspaces": false
   },
@@ -99,7 +100,8 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --target=node20 --external:vscode --outfile=dist/extension.js",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "licenses": "node scripts/licenses.mjs"
   },
   "dependencies": {
     "vscode-languageclient": "12.0.0"

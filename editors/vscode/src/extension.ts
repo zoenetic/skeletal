@@ -10,9 +10,10 @@ import {
   type LanguageClientOptions,
   type Range as LspRange,
   type ServerOptions,
+  State,
 } from "vscode-languageclient/node";
 
-import { fieldPath } from "./path";
+import { openField } from "./open.ts";
 
 const LANGUAGE = "skeletal";
 const SEALED_RANGES = "skeletal/sealedRanges";
@@ -27,14 +28,47 @@ const hidden = vscode.window.createTextEditorDecorationType({
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   context.subscriptions.push(
     hidden,
-    vscode.commands.registerCommand("skeletal.openField", openField),
-    vscode.commands.registerCommand("skeletal.restartServer", async () => {
-      await client?.restart();
+    vscode.commands.registerCommand("skeletal.openField", (arg: unknown) =>
+      openField(arg, {
+        // An untrusted folder's files chose the path: no popup from them.
+        trusted: vscode.workspace.isTrusted,
+        popup:
+          vscode.workspace.getConfiguration("skeletal").get<string>("popup.path") || "skel-popup",
+        spawn,
+        warn: (m) => void vscode.window.showWarningMessage(m),
+      }),
+    ),
+    vscode.commands.registerCommand("skeletal.restartServer", restart),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("skeletal.server.path")) {
+        void restart();
+      }
     }),
   );
-  client = startClient();
-  await client.start();
   watchEditors(context);
+  await restart();
+}
+
+// (Re)starts the server. A missing or crashing `skel-lsp` gets a warning,
+// not a half-started extension.
+async function restart(): Promise<void> {
+  const old = client;
+  client = undefined;
+  await old?.stop().catch(() => undefined);
+  const c = startClient();
+  c.onDidChangeState((e) => {
+    if (e.newState === State.Running) {
+      vscode.window.visibleTextEditors.forEach((ed) => void fetchRanges(ed.document));
+    }
+  });
+  client = c;
+  try {
+    await c.start();
+  } catch {
+    void vscode.window.showWarningMessage(
+      "Couldn't start skel-lsp. Is it installed? (Setting: skeletal.server.path)",
+    );
+  }
 }
 
 export async function deactivate(): Promise<void> {
@@ -52,28 +86,6 @@ function startClient(): LanguageClient {
     initializationOptions: { pillCommand: "skeletal.openField" },
   };
   return new LanguageClient("skeletal", "Skeletal", server, options);
-}
-
-// A click on a pill: open that field in Skeletal's popup. The popup asks
-// skeletald for everything itself; only the path goes along.
-function openField(arg: unknown): void {
-  const path = fieldPath(arg);
-  if (path === undefined) {
-    return;
-  }
-  const popup =
-    vscode.workspace.getConfiguration("skeletal").get<string>("popup.path") || "skel-popup";
-  const child = spawn(popup, ["--item", path], {
-    detached: true,
-    stdio: "ignore",
-    shell: false,
-  });
-  child.on("error", () => {
-    void vscode.window.showWarningMessage(
-      "Couldn't open Skeletal's popup. Is skel-popup installed?",
-    );
-  });
-  child.unref();
 }
 
 // Where each editor's sealed text is, as the server last said.
