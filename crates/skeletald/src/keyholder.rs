@@ -51,7 +51,7 @@ struct Unlocked {
     sensitive_ok: std::collections::BTreeSet<((i32, u64), String)>,
     /// Keys the shell hook's digests, so one says whether values changed
     /// without letting anyone test a guess at them. New at each unlock.
-    hook_key: [u8; 32],
+    hook_key: Zeroizing<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -247,8 +247,8 @@ impl Keyholder {
             vaults.insert(id, v);
         }
         let rules = rules::Guard::new(secret.local_key(crate::rules::KEY_CONTEXT));
-        let mut hook_key = [0u8; 32];
-        skel_core::crypto::fill_random(&mut hook_key)
+        let mut hook_key = Zeroizing::new([0u8; 32]);
+        skel_core::crypto::fill_random(&mut hook_key[..])
             .map_err(|e| rpc(Code::Internal, e.to_string()))?;
         self.unlocked = Some(Unlocked {
             me,
@@ -1056,14 +1056,29 @@ impl Keyholder {
         let home = self.cfg.home.clone();
         let u = self.me()?;
         let mut pairs: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
+        // One value that can't be read (item gone or no longer exported,
+        // vault gone, a NUL byte) leaves the rest loading.
+        let mut unreadable = Vec::new();
         for g in &plan.load {
-            pairs.push((g.env.clone(), want_value(u, &home, &g.env, &g.vault_id)?));
+            match want_value(u, &home, &g.env, &g.vault_id) {
+                Ok(v) if !v.contains(&0) => pairs.push((g.env.clone(), v)),
+                _ => unreadable.push(g.env.clone()),
+            }
         }
         let waiting: Vec<String> = plan.waiting.iter().map(|g| g.env.clone()).collect();
-        let digest = if pairs.is_empty() && waiting.is_empty() && plan.sensitive.is_empty() {
+        let digest = if pairs.is_empty()
+            && waiting.is_empty()
+            && plan.sensitive.is_empty()
+            && unreadable.is_empty()
+        {
             String::new()
         } else {
-            hook_digest(&u.hook_key, &repo, &pairs, &waiting, &plan.sensitive)
+            hook_digest(
+                &u.hook_key,
+                &repo,
+                &pairs,
+                &[&waiting, &plan.sensitive, &unreadable],
+            )
         };
         let changed = digest != have;
         let values = if changed && !pairs.is_empty() {
@@ -1087,6 +1102,7 @@ impl Keyholder {
                 values: values.as_ref().map(|_| 0),
                 waiting,
                 sensitive: plan.sensitive,
+                unreadable,
                 locked: false,
             },
             values,
@@ -1153,8 +1169,9 @@ impl Keyholder {
         let repo = Self::need_repo(cwd)?;
         let home = self.cfg.home.clone();
         let u = self.me()?;
+        // Taking trust back always works, even with edits waiting for
+        // `skel agents accept`: those stay waiting, unapplied.
         let mut r = u.rules.load(&home)?;
-        unchanged(&r)?;
         if rules::rule_for(&r.file, &repo).is_none_or(|x| x.shell.is_empty()) {
             return Err(rpc(
                 Code::NotFound,
@@ -1162,7 +1179,11 @@ impl Keyholder {
             ));
         }
         rules::rule_mut(&mut r.file, &repo).shell.clear();
-        u.rules.save(&home, &r.file)
+        if r.changed {
+            u.rules.save_in_force(&home, &r.file)
+        } else {
+            u.rules.save(&home, &r.file)
+        }
     }
 
     /// The repo at each folder and its agent mode, for `skel agents`: the
@@ -1769,10 +1790,10 @@ fn hook_digest(
     key: &[u8; 32],
     repo: &rules::Repo,
     pairs: &[(String, Zeroizing<Vec<u8>>)],
-    waiting: &[String],
-    sensitive: &[String],
+    left_out: &[&[String]],
 ) -> String {
-    let k = blake3::derive_key(HOOK_CONTEXT, key);
+    use zeroize::Zeroize;
+    let k = Zeroizing::new(blake3::derive_key(HOOK_CONTEXT, key));
     let mut h = blake3::Hasher::new_keyed(&k);
     let mut part = |b: &[u8]| {
         h.update(&(b.len() as u64).to_le_bytes());
@@ -1785,13 +1806,16 @@ fn hook_digest(
         part(n.as_bytes());
         part(v);
     }
-    for list in [waiting, sensitive] {
+    for list in left_out {
         part(&(list.len() as u64).to_le_bytes());
-        for n in list {
+        for n in *list {
             part(n.as_bytes());
         }
     }
-    h.finalize().to_hex().to_string()
+    let out = h.finalize().to_hex().to_string();
+    // The hasher has taken in every value.
+    h.zeroize();
+    out
 }
 
 /// The value an approved `want` gets: the main field of the item in

@@ -198,6 +198,18 @@ impl Guard {
         Ok(())
     }
 
+    /// Like [`Self::save`], for a change made while `agents.skel.kdl` has
+    /// edits waiting: the rules in force change, and the file keeps its
+    /// edits, still waiting for `skel agents accept` or discard.
+    pub fn save_in_force(&mut self, home: &Home, file: &AgentsFile) -> Result<(), RpcError> {
+        let edited = home.read(&path(home)).map_err(io)?;
+        self.save(home, file)?;
+        match edited {
+            Some(bytes) => home.write(&path(home), &bytes).map_err(io),
+            None => std::fs::remove_file(path(home)).map_err(io),
+        }
+    }
+
     /// `agents.skel.kdl` as edited, when it differs from what's in force:
     /// (in force, edited). A deleted file reads as empty rules.
     pub fn pending(&mut self, home: &Home) -> Result<Option<(AgentsFile, AgentsFile)>, RpcError> {

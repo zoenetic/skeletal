@@ -2339,6 +2339,18 @@ fn the_shell_hook_loads_only_what_you_allowed() {
     kh.set_sensitive("personal", false).unwrap();
     assert_eq!(names(&kh.env_resolve(&repo, "").unwrap().1).len(), 3);
 
+    // One value that can't be read leaves the rest loading. A NUL byte
+    // can be stored, but not put in a variable.
+    set(&mut kh, "stripe", "STRIPE_KEY", "a\0b");
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.unreadable, ["STRIPE_KEY"]);
+    assert_eq!(names(&v).len(), 2);
+    kh.delete("personal/stripe").unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.unreadable, ["STRIPE_KEY"]);
+    let loaded: Vec<String> = names(&v).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(loaded, ["OPENAI_API_KEY", "GITHUB_TOKEN"]);
+
     // Locked: nothing loads; the answer says so.
     kh.lock();
     let (r, v) = kh.env_resolve(&repo, "").unwrap();
@@ -2346,8 +2358,14 @@ fn the_shell_hook_loads_only_what_you_allowed() {
     assert!(r.digest.starts_with("locked:"));
     unlock_kh(&mut kh);
 
-    // `skel deny`: nothing loads; a second deny says so.
+    // `skel deny` works even with rule edits waiting, and leaves them
+    // waiting.
+    let file = home.0.join("agents.skel.kdl");
+    let edited = std::fs::read_to_string(&file).unwrap() + "// an edit\n";
+    std::fs::write(&file, &edited).unwrap();
     kh.hook_deny(&repo).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    kh.rules_discard().unwrap();
     let (r, v) = kh.env_resolve(&repo, "").unwrap();
     assert!(v.is_none());
     assert_eq!(r.waiting.len(), 3);

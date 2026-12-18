@@ -570,6 +570,10 @@ pub struct EnvResolveResult {
     pub waiting: Vec<String>,
     /// Left out: from a sensitive vault, which never loads on cd.
     pub sensitive: Vec<String>,
+    /// Allowed, but couldn't be read: the item or vault is gone, it's no
+    /// longer exported under this name, or it isn't usable as a variable.
+    #[serde(default)]
+    pub unreadable: Vec<String>,
     /// Skeletal is locked, so nothing loads.
     pub locked: bool,
 }
