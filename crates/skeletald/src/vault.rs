@@ -618,23 +618,27 @@ impl Vault {
         }
         for f in &it.fields {
             let was = before.and_then(|b| b.field(&f.name));
-            if was.is_some_and(|w| w.values == f.values && w.generate == f.generate) {
-                continue;
-            }
-            let sealed = f.values.iter().any(|v| matches!(v, Value::Sealed(_)));
-            if sealed {
-                self.reseal_plain(it, &f.name)?;
-            }
-            let what = match (was.is_some(), sealed, f.values.first()) {
-                (_, true, _) => "sealed value",
-                (_, false, Some(Value::Ref(r))) => {
-                    lines.push(format!("{item}#{}: refers to {r}", f.name));
-                    continue;
+            // A new field's recipe comes with it; an old field's recipe
+            // can change on its own.
+            let recipe_changed = was.is_some_and(|w| w.generate != f.generate);
+            if was.is_none_or(|w| w.values != f.values) {
+                let sealed = f.values.iter().any(|v| matches!(v, Value::Sealed(_)));
+                if sealed {
+                    self.reseal_plain(it, &f.name)?;
                 }
-                (false, _, _) => "added",
-                (true, _, _) => "changed",
-            };
-            lines.push(format!("{item}#{}: {what}", f.name));
+                let line = match (was.is_some(), sealed, f.values.first()) {
+                    (_, true, _) => format!("{item}#{}: sealed value", f.name),
+                    (_, false, Some(Value::Ref(r))) => {
+                        format!("{item}#{}: refers to {r}", f.name)
+                    }
+                    (false, _, _) => format!("{item}#{}: added", f.name),
+                    (true, _, _) => format!("{item}#{}: changed", f.name),
+                };
+                lines.push(line);
+            }
+            if recipe_changed {
+                lines.push(format!("{item}#{}: recipe changed", f.name));
+            }
         }
         if let Some(b) = before {
             for f in &b.fields {
