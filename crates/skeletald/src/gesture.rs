@@ -345,11 +345,15 @@ pub fn need(
                 return Err(locked_err());
             }
             let (vname, _, _) = crate::vault::split_path(&p.path)?;
-            let sensitive = kh
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .is_sensitive(&vname)
-                .unwrap_or(true);
+            let sensitive = {
+                let mut kh = kh.lock().unwrap_or_else(|e| e.into_inner());
+                // A change the popup may not make is refused before
+                // anyone is asked. The sealed values' names are in the
+                // fd: the server checks them, and all of this again,
+                // when it saves.
+                crate::server::popup_put_ok(&mut kh, &p, &[])?;
+                kh.is_sensitive(&vname).unwrap_or(true)
+            };
             if sensitive {
                 ask(confirm(
                     peer,

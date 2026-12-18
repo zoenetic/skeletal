@@ -91,15 +91,16 @@ enum Seen {
 
 #[derive(Debug, Clone)]
 enum Message {
-    Seen(Seen),
+    /// What skeletald said, for the opening it was asked in.
+    Seen(u64, Seen),
     Query(String),
     /// Up or Down.
     Move(isize),
     Select(usize),
     /// Enter: copy the selected item's main field.
     Copy,
-    /// What skeletald gave for the copy.
-    Got(Result<Offer, Failed>),
+    /// What skeletald gave for copy number N.
+    Got(u64, Result<Offer, Failed>),
     /// Hide, if this is still the same opening.
     HideAfter(u64),
     /// Give up on getting the keyboard back, if still waiting.
@@ -206,15 +207,43 @@ impl AsMimeTypes for Offer {
     }
 }
 
+/// What to do with skeletald's answer to a copy.
+#[derive(Debug)]
+enum Settled {
+    /// Not the copy waited for (closed and asked again since): ignored,
+    /// and a value in it dropped, which wipes it.
+    Stale,
+    /// The copy waited for, with nothing to do (not approved in the
+    /// prompt).
+    Nothing,
+    Locked,
+    Note(Failed),
+    /// The popup is open with the keyboard: copy now.
+    Paste(Offer),
+    /// The popup closed for the prompt: open again to copy.
+    Return(Offer),
+}
+
+fn settle(was: &Copying, n: u64, r: Result<Offer, Failed>) -> Settled {
+    match (was, r) {
+        (Copying::Here(m), Ok(o)) if *m == n => Settled::Paste(o),
+        (Copying::Here(m), Err(Failed::Locked)) if *m == n => Settled::Locked,
+        (Copying::Here(m), Err(f)) if *m == n => Settled::Note(f),
+        (Copying::Away(m), Ok(o)) if *m == n => Settled::Return(o),
+        (Copying::Away(m), Err(_)) if *m == n => Settled::Nothing,
+        _ => Settled::Stale,
+    }
+}
+
 /// Where a copy has got to.
 #[derive(Debug, Clone, Default)]
 enum Copying {
     #[default]
     Idle,
-    /// Asked, with the popup open.
-    Here,
-    /// Asked, with the popup closed for Skeletal's prompt.
-    Away,
+    /// Copy number N asked, with the popup open.
+    Here(u64),
+    /// Copy number N asked, with the popup closed for Skeletal's prompt.
+    Away(u64),
     /// Got it while closed: the popup opens again, since only the window
     /// with the keyboard may set the clipboard.
     Back(Offer),
@@ -250,8 +279,12 @@ struct Popup {
     copying: Copying,
     /// What was last copied, to wipe if another copy replaces it.
     offer: Option<Offer>,
-    /// Counts openings, so a timer from an earlier one does nothing.
+    /// Counts openings, so an answer or timer from an earlier one does
+    /// nothing.
     opening: u64,
+    /// Counts copies asked for, so a late answer isn't taken for a
+    /// later one.
+    asked: u64,
     /// What the last copy or save did, until the selection or query
     /// changes.
     note: Option<&'static str>,
@@ -277,7 +310,7 @@ fn connect() -> Result<Client, Seen> {
     let hello = c
         .hello("skel-popup", env!("CARGO_PKG_VERSION"))
         .map_err(|_| Seen::Unreachable)?;
-    if hello.caller_class != CallerClass::Helper {
+    if hello.caller_class != CallerClass::Popup {
         return Err(Seen::NotShortcut);
     }
     Ok(c)
@@ -325,31 +358,27 @@ fn load(shared: &Shared) -> Seen {
     Seen::Unreachable
 }
 
-/// Asks skeletald for `path`'s value for the clipboard. Never asked
-/// twice: a sensitive vault's prompt would show again.
-fn get(shared: &Shared, path: String) -> Result<Offer, Failed> {
+/// Takes the kept connection out, or makes one. It's taken, not
+/// locked, for the call: a sensitive vault's prompt can take a while,
+/// and the list can still load on a connection of its own meanwhile.
+fn take(shared: &Shared) -> Result<Client, Failed> {
+    let taken = shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match taken {
+        Some(c) => Ok(c),
+        None => connect().map_err(|_| Failed::Unreachable),
+    }
+}
+
+/// Puts a connection back, unless the list made its own meanwhile.
+fn keep(shared: &Shared, c: Client) {
     let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let mut c = match slot.take() {
-        Some(c) => c,
-        None => connect().map_err(|_| Failed::Unreachable)?,
-    };
-    let params = ItemGetParams {
-        path,
-        to: GetTo::Clipboard,
-    };
-    match c.call::<ItemGet>(&params, &[]) {
-        Ok((_, fds)) => {
-            *slot = Some(c);
-            let fd = fds.into_iter().next().ok_or(Failed::Unreachable)?;
-            let v = skel_proto::secret::from_fd(&fd).map_err(|_| Failed::Unreachable)?;
-            Ok(Offer::new(v))
-        }
-        Err(e) => Err(failed(&mut slot, c, &e)),
+    if slot.is_none() {
+        *slot = Some(c);
     }
 }
 
 /// What an error means here. Keeps the connection unless it was lost.
-fn failed(slot: &mut Option<Client>, c: Client, e: &skel_proto::RpcError) -> Failed {
+fn failed(shared: &Shared, c: Client, e: &skel_proto::RpcError) -> Failed {
     let f = match e.kind() {
         Some(Code::Locked) => Failed::Locked,
         Some(Code::NotFound) => Failed::Gone,
@@ -359,8 +388,27 @@ fn failed(slot: &mut Option<Client>, c: Client, e: &skel_proto::RpcError) -> Fai
         Some(Code::Internal) | None => return Failed::Unreachable,
         Some(_) => Failed::No,
     };
-    *slot = Some(c);
+    keep(shared, c);
     f
+}
+
+/// Asks skeletald for `path`'s value for the clipboard. Never asked
+/// twice: a sensitive vault's prompt would show again.
+fn get(shared: &Shared, path: String) -> Result<Offer, Failed> {
+    let mut c = take(shared)?;
+    let params = ItemGetParams {
+        path,
+        to: GetTo::Clipboard,
+    };
+    match c.call::<ItemGet>(&params, &[]) {
+        Ok((_, fds)) => {
+            keep(shared, c);
+            let fd = fds.into_iter().next().ok_or(Failed::Unreachable)?;
+            let v = skel_proto::secret::from_fd(&fd).map_err(|_| Failed::Unreachable)?;
+            Ok(Offer::new(v))
+        }
+        Err(e) => Err(failed(shared, c, &e)),
+    }
 }
 
 /// Saves changed fields of `vault/item`: plain ones as text, sealed ones
@@ -380,11 +428,7 @@ fn put(
         .ok_or(Failed::No)?;
         Some(skel_proto::secret::to_fd(&pairs).map_err(|_| Failed::Unreachable)?)
     };
-    let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
-    let mut c = match slot.take() {
-        Some(c) => c,
-        None => connect().map_err(|_| Failed::Unreachable)?,
-    };
+    let mut c = take(shared)?;
     let params = ItemPutParams {
         path,
         plain,
@@ -394,10 +438,10 @@ fn put(
     let fds: Vec<_> = fd.iter().map(std::os::fd::AsFd::as_fd).collect();
     match c.call::<ItemPut>(&params, &fds) {
         Ok(_) => {
-            *slot = Some(c);
+            keep(shared, c);
             Ok(())
         }
-        Err(e) => Err(failed(&mut slot, c, &e)),
+        Err(e) => Err(failed(shared, c, &e)),
     }
 }
 
@@ -425,13 +469,14 @@ fn after(d: Duration, m: Message) -> Task<Message> {
 impl Popup {
     fn fetch(&self) -> Task<Message> {
         let shared = self.conn.clone();
+        let opening = self.opening;
         Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || load(&shared))
                     .await
                     .unwrap_or(Seen::Unreachable)
             },
-            |s| cosmic::Action::App(Message::Seen(s)),
+            move |s| cosmic::Action::App(Message::Seen(opening, s)),
         )
     }
 
@@ -482,7 +527,7 @@ impl Popup {
         // Typed values go with it.
         self.editing = None;
         // Closed before skeletald answered: don't copy after all.
-        if matches!(self.copying, Copying::Here | Copying::Done) {
+        if matches!(self.copying, Copying::Here(_) | Copying::Done) {
             self.copying = Copying::Idle;
         }
         if !self.open {
@@ -494,6 +539,8 @@ impl Popup {
         if matches!(self.seen, Seen::NotShortcut) {
             std::process::exit(0);
         }
+        // The list goes too, not only what was found in it.
+        self.seen = Seen::Loading;
         destroy_layer_surface(self.window)
     }
 
@@ -529,22 +576,24 @@ impl Popup {
         let path = format!("{}/{}#{}", it.vault, it.name, field);
         let sensitive = self.sensitive.contains(&it.vault);
         let shared = self.conn.clone();
+        self.asked += 1;
+        let n = self.asked;
         let ask = Task::perform(
             async move {
                 tokio::task::spawn_blocking(move || get(&shared, path))
                     .await
                     .unwrap_or(Err(Failed::Unreachable))
             },
-            |r| cosmic::Action::App(Message::Got(r)),
+            move |r| cosmic::Action::App(Message::Got(n, r)),
         );
         if sensitive {
             // Skeletal's prompt asks first; the popup would cover it and
             // keep the keyboard.
             let hide = self.hide();
-            self.copying = Copying::Away;
+            self.copying = Copying::Away(n);
             Task::batch([hide, ask])
         } else {
-            self.copying = Copying::Here;
+            self.copying = Copying::Here(n);
             ask
         }
     }
@@ -572,28 +621,32 @@ impl Popup {
         ])
     }
 
-    fn got(&mut self, r: Result<Offer, Failed>) -> Task<Message> {
-        let was = std::mem::take(&mut self.copying);
-        let offer = match (r, &was) {
-            (Ok(offer), Copying::Here | Copying::Away) => offer,
-            (Err(f), Copying::Here) => {
-                if f == Failed::Locked {
-                    self.seen = Seen::Locked;
-                    self.index = None;
-                    self.hits.clear();
-                } else {
-                    self.note = Some(says(f));
-                }
+    fn got(&mut self, n: u64, r: Result<Offer, Failed>) -> Task<Message> {
+        let offer = match settle(&self.copying, n, r) {
+            Settled::Stale => return Task::none(),
+            Settled::Nothing => {
+                self.copying = Copying::Idle;
                 return Task::none();
             }
-            // Closed meanwhile, or not approved in the prompt: nothing
-            // to do. A value got is dropped, which wipes it.
-            _ => return Task::none(),
+            Settled::Locked => {
+                self.copying = Copying::Idle;
+                self.seen = Seen::Locked;
+                self.index = None;
+                self.hits.clear();
+                return Task::none();
+            }
+            Settled::Note(f) => {
+                self.copying = Copying::Idle;
+                self.note = Some(says(f));
+                return Task::none();
+            }
+            Settled::Paste(offer) if self.open => {
+                self.copying = Copying::Idle;
+                let hide = self.hide();
+                return self.paste_ready(offer, hide);
+            }
+            Settled::Paste(offer) | Settled::Return(offer) => offer,
         };
-        if self.open && matches!(was, Copying::Here) {
-            let hide = self.hide();
-            return self.paste_ready(offer, hide);
-        }
         // Open again to get the keyboard back; copy when it comes.
         let mut tasks = Vec::new();
         if self.open {
@@ -720,6 +773,7 @@ impl cosmic::Application for Popup {
             copying: Copying::Idle,
             offer: None,
             opening: 0,
+            asked: 0,
             note: None,
             editing: None,
         };
@@ -730,7 +784,9 @@ impl cosmic::Application for Popup {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Seen(s) => {
+            // Closed meanwhile, or from an earlier opening: dropped.
+            Message::Seen(n, _) if !self.open || n != self.opening => {}
+            Message::Seen(_, s) => {
                 if let Seen::Items(l) = &s {
                     // Keep the same item selected when the list comes
                     // again, as after a save.
@@ -812,7 +868,7 @@ impl cosmic::Application for Popup {
                 }
             }
             Message::Copy => return self.copy(),
-            Message::Got(r) => return self.got(r),
+            Message::Got(n, r) => return self.got(n, r),
             Message::HideAfter(n) if n == self.opening => return self.hide(),
             Message::GiveUp(n) if n == self.opening => {
                 if matches!(self.copying, Copying::Back(_)) {
@@ -1076,5 +1132,77 @@ impl Popup {
             pane = pane.push(text::caption(foot));
         }
         pane.width(Length::Fill).height(Length::Fill).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(v: &str) -> Offer {
+        Offer::new(Zeroizing::new(v.as_bytes().to_vec()))
+    }
+
+    fn text(o: &Offer) -> Option<Vec<u8>> {
+        o.as_bytes("text/plain;charset=utf-8")
+            .map(|b| b.into_owned())
+    }
+
+    #[test]
+    fn an_offer_gives_text_until_wiped() {
+        let o = offer("hunter2");
+        assert_eq!(text(&o).as_deref(), Some(&b"hunter2"[..]));
+        for t in TEXT {
+            assert!(o.available().iter().any(|a| a == t));
+        }
+        // Clipboard managers are told to skip it.
+        assert!(o.available().iter().any(|a| a == HINT));
+        assert_eq!(o.as_bytes(HINT).as_deref(), Some(&b"secret"[..]));
+        assert_eq!(o.as_bytes("image/png"), None);
+        // Its Debug never shows the value.
+        assert!(!format!("{o:?}").contains("hunter2"));
+        // A clone (the clipboard's) is wiped with it.
+        let held = o.clone();
+        o.wipe();
+        assert_eq!(text(&held), None);
+        assert_eq!(held.as_bytes(HINT).as_deref(), Some(&b"secret"[..]));
+    }
+
+    #[test]
+    fn only_the_copy_waited_for_counts() {
+        let ok = || Ok(offer("x"));
+        assert!(matches!(
+            settle(&Copying::Here(2), 2, ok()),
+            Settled::Paste(_)
+        ));
+        assert!(matches!(
+            settle(&Copying::Away(2), 2, ok()),
+            Settled::Return(_)
+        ));
+        // Closed, opened, asked again: the first answer is stale.
+        assert!(matches!(settle(&Copying::Here(2), 1, ok()), Settled::Stale));
+        assert!(matches!(settle(&Copying::Away(2), 1, ok()), Settled::Stale));
+        // Closed with nothing waiting.
+        for was in [Copying::Idle, Copying::Done, Copying::Back(offer("y"))] {
+            assert!(matches!(settle(&was, 1, ok()), Settled::Stale));
+        }
+        // Failures say why when the popup is open; a "no" in the prompt
+        // is nothing to report.
+        assert!(matches!(
+            settle(&Copying::Here(3), 3, Err(Failed::Locked)),
+            Settled::Locked
+        ));
+        assert!(matches!(
+            settle(&Copying::Here(3), 3, Err(Failed::Gone)),
+            Settled::Note(Failed::Gone)
+        ));
+        assert!(matches!(
+            settle(&Copying::Away(3), 3, Err(Failed::No)),
+            Settled::Nothing
+        ));
+        assert!(matches!(
+            settle(&Copying::Here(3), 2, Err(Failed::No)),
+            Settled::Stale
+        ));
     }
 }

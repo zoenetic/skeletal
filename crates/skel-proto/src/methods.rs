@@ -42,6 +42,8 @@ pub enum CallerClass {
     Hook,
     Lsp,
     Helper,
+    /// The search popup (M3).
+    Popup,
     Agent,
     Pam,
     Sync,
@@ -55,6 +57,7 @@ impl CallerClass {
             CallerClass::Hook => "hook",
             CallerClass::Lsp => "lsp",
             CallerClass::Helper => "helper",
+            CallerClass::Popup => "popup",
             CallerClass::Agent => "agent",
             CallerClass::Pam => "pam",
             CallerClass::Sync => "sync",
