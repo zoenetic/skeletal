@@ -40,8 +40,28 @@ pub struct Proc {
     pub root_installed: bool,
 }
 
-/// Loader variables that put other code into a program.
-pub const LOADER_ENV: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"];
+/// Variables that load other code into a program: the dynamic loader's,
+/// and the graphics and toolkit ones a GUI program reads. Best effort: the
+/// real guard is that a root-installed compositor started the popup, and
+/// it sets none of these (NixOS's cosmic-comp wrapper only adds
+/// `XDG_DATA_DIRS` and `PATH`).
+pub const LOADER_ENV: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_DEBUG_OUTPUT",
+    "GCONV_PATH",
+    "GTK_MODULES",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "VK_ADD_DRIVER_FILES",
+    "VK_LAYER_PATH",
+    "VK_ADD_LAYER_PATH",
+    "VK_INSTANCE_LAYERS",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    "LIBGL_DRIVERS_PATH",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
