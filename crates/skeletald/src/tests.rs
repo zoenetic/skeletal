@@ -3085,7 +3085,7 @@ fn renames_reach_other_vaults_and_recheck_refs() {
 
     // Asked again, both refs are shown and follow.
     let (r, _) = rename(&mut lsp, "gh", "hub").unwrap();
-    assert_eq!(r.vaults, [vid, wid]);
+    assert_eq!(r.vaults, [vid.clone(), wid.clone()]);
     assert_eq!(
         yes.shown.lock().unwrap()[1].names,
         ["work/deploy", "work/deploy2"]
@@ -3096,4 +3096,29 @@ fn renames_reach_other_vaults_and_recheck_refs() {
         2,
         "{now}"
     );
+
+    // The work vault can't be written (its store is a file now): the item
+    // stays renamed, the error says which vault changed, and the work
+    // file still names the old item.
+    let store = home.0.join("store").join(&wid);
+    let aside = home.0.join("store-aside");
+    std::fs::rename(&store, &aside).unwrap();
+    std::fs::write(&store, b"not a folder").unwrap();
+    let e = rename(&mut lsp, "hub", "hub2").unwrap_err();
+    assert_eq!(code(e.clone()), Code::Internal);
+    assert!(
+        e.message.contains("refs in work still name `hub`")
+            && e.message.ends_with("(changed: personal)"),
+        "{}",
+        e.message
+    );
+    assert_eq!(get(&mut t, "personal/hub2#password").unwrap(), "pw-7Qe");
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert_eq!(
+        now.matches("(ref)\"personal/hub#password\"").count(),
+        2,
+        "{now}"
+    );
+    std::fs::remove_file(&store).unwrap();
+    std::fs::rename(&aside, &store).unwrap();
 }

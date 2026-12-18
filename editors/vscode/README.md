@@ -21,6 +21,8 @@ The extension holds no secrets and no logic of its own: everything above is the 
 | `skeletal.popup.path` | `skel-popup` | What a pill click runs, with `--item vault/item#field`. |
 | `skeletal.hideSealed` | `true` | Hide sealed text behind its pill. |
 
+In a folder you haven't trusted, pills don't open the popup, since that folder's files chose what they point at. A pill opens only a field skeletald knows in one of your vaults, and the popup asks with Skeletal's prompt before any copy or show.
+
 The two paths can only be set in your user settings. A folder's `.vscode/settings.json` can't change them, so a cloned repo can't make the editor run another program.
 
 ## Build

@@ -62,15 +62,34 @@ if marks[1] then
 end
 check(vim.wo.conceallevel == 2 and vim.wo.concealcursor == "", "window conceal options")
 
--- The pill carries the open command; the keymap runs the popup with it.
+-- Without skeletald the pill is plain: nothing on this line opens.
 local hints = {}
 vim.wait(5000, function()
   hints = vim.lsp.inlay_hint.get({ bufnr = 0 })
   return #hints > 0
 end)
 check(#hints == 1, "one pill")
+check(type(hints[1] and hints[1].inlay_hint.label) == "string", "plain pill offline")
+local notes = {}
+local notify = vim.notify
+vim.notify = function(m)
+  table.insert(notes, m)
+end
 vim.api.nvim_win_set_cursor(0, { 4, 4 })
 require("skeletal").open_at_cursor()
+vim.wait(300)
+check(vim.fn.filereadable(log) == 0, "no popup from a plain pill")
+check(notes[1] and notes[1]:match("No sealed value"), "says there's nothing to open")
+
+-- The command a server's pill carries: a field's path opens the popup;
+-- anything else never runs it.
+local run = vim.lsp.commands["skeletal.openField"]
+for _, bad in ipairs({ { 1 }, { "p/a#b; rm -rf ~" }, {}, { "-p/a#b" } }) do
+  run({ arguments = bad })
+end
+vim.wait(300)
+check(vim.fn.filereadable(log) == 0, "bad arguments never reach the popup")
+run({ arguments = { "personal/github#password" } })
 local got
 vim.wait(5000, function()
   got = vim.fn.filereadable(log) == 1 and vim.fn.readfile(log) or nil
@@ -78,6 +97,33 @@ vim.wait(5000, function()
 end)
 check(got and got[1] == "--item" and got[2] == "personal/github#password",
   "popup args: " .. vim.inspect(got))
+
+-- A missing popup warns.
+notes = {}
+require("skeletal").config.popup = dir .. "/no-such-popup"
+run({ arguments = { "personal/github#password" } })
+vim.wait(2000, function()
+  return #notes > 0
+end)
+check(notes[1] and notes[1]:match("Couldn't open"), "missing popup warns")
+vim.notify = notify
+
+-- A failed answer clears the marks instead of leaving stale ones.
+local skel = require("skeletal")
+skel._on_ranges(0, vim.b.changedtick, { code = -32603, message = "x" }, nil)
+check(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}) == 0, "error clears marks")
+vim.cmd("edit!")
+vim.wait(5000, function()
+  return #vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}) == 1
+end)
+check(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}) == 1, "marks back after :edit!")
+
+-- Another buffer in the same window keeps its own conceal settings.
+local skel_buf = vim.api.nvim_get_current_buf()
+vim.cmd("enew")
+check(vim.wo.conceallevel == 0, "plain buffer: conceallevel " .. vim.wo.conceallevel)
+vim.api.nvim_set_current_buf(skel_buf)
+check(vim.wo.conceallevel == 2, "back in the vault file: conceal again")
 
 -- An edit moves the concealed range with it.
 vim.api.nvim_buf_set_lines(0, 3, 3, false, { '    url "https://x.example"' })
