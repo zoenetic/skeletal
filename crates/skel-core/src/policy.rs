@@ -31,7 +31,17 @@ pub struct Proc {
     /// `exe`, `cmdline` or `environ` couldn't be read (say, the process
     /// made itself non-dumpable). Such a caller is never `Terminal`.
     pub unreadable: bool,
+    /// The environment sets the dynamic loader's injection variables
+    /// (see [`LOADER_ENV`]): someone else's code may be running in it.
+    pub loader_env: bool,
+    /// `exe` is installed by root: the file and every folder above it
+    /// are root's, and no other user can replace it. Copying a program
+    /// to `/tmp` under a trusted name doesn't pass.
+    pub root_installed: bool,
 }
+
+/// Loader variables that put other code into a program.
+pub const LOADER_ENV: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
@@ -55,11 +65,12 @@ pub struct Helpers {
 }
 
 /// Programs that start the popup when you press its shortcut, by
-/// executable name. COSMIC runs shortcut commands itself, through
-/// `/bin/sh -c`, which execs the command, so the popup's parent is the
-/// compositor. Started any other way (a terminal, a script), the popup
-/// is nobody special and gets no values.
-pub const POPUP_LAUNCHERS: &[&str] = &["cosmic-comp"];
+/// executable's file name, exactly. COSMIC runs shortcut commands itself,
+/// through `/bin/sh -c`, which execs the command, so the popup's parent
+/// is the compositor. Started any other way (a terminal, a script), the
+/// popup is nobody special and gets no values. Nix wraps programs, so
+/// the real binary is `.NAME-wrapped`.
+pub const POPUP_LAUNCHERS: &[&str] = &["cosmic-comp", ".cosmic-comp-wrapped"];
 
 /// Agent programs by executable or script name.
 pub const AGENT_NAMES: &[&str] = &[
@@ -148,14 +159,18 @@ pub fn classify(
     let is = |paths: &[String]| {
         !caller.unreadable && !orphaned && paths.iter().any(|h| !h.is_empty() && *h == caller.exe)
     };
-    let launched = ancestors
-        .first()
-        .is_some_and(|p| !p.unreadable && POPUP_LAUNCHERS.contains(&base(&p.exe)));
+    // The compositor, installed by root: a copy of a shell named
+    // `cosmic-comp` in a user's folder doesn't count.
+    let launched = ancestors.first().is_some_and(|p| {
+        !p.unreadable
+            && p.root_installed
+            && POPUP_LAUNCHERS.contains(&p.exe.rsplit('/').next().unwrap_or(""))
+    });
     if is_agent(caller) || ancestors.iter().any(is_agent) {
         Class::Agent
     } else if !skel_exe.is_empty() && caller.exe == skel_exe && !caller.unreadable && !orphaned {
         Class::Terminal
-    } else if is(&helpers.popup) && launched {
+    } else if is(&helpers.popup) && launched && !caller.loader_env {
         Class::Popup
     } else if is(&helpers.applet) {
         Class::Helper
@@ -173,6 +188,9 @@ mod tests {
             exe: exe.into(),
             args: args.iter().map(|s| (*s).into()).collect(),
             agent_env: false,
+            loader_env: false,
+            // Fixtures under /tmp or /home stand for files a user made.
+            root_installed: !exe.starts_with("/tmp/") && !exe.starts_with("/home/"),
             unreadable: false,
         }
     }
@@ -210,6 +228,22 @@ mod tests {
         let mut hidden = comp.clone();
         hidden.unreadable = true;
         assert_eq!(c(&popup, &[hidden], false), Class::Other);
+        // A shell copied to a user's folder and named like the
+        // compositor isn't it, nor is a lookalike name.
+        let copy = p("/tmp/cosmic-comp", &["cosmic-comp"]);
+        assert_eq!(c(&popup, std::slice::from_ref(&copy), false), Class::Other);
+        let near = p("/usr/bin/cosmic-comp.x", &["cosmic-comp.x"]);
+        assert_eq!(c(&popup, std::slice::from_ref(&near), false), Class::Other);
+        // Nix's wrapped compositor is.
+        let nix = p(
+            "/nix/store/abc-cosmic-comp/bin/.cosmic-comp-wrapped",
+            &["cosmic-comp"],
+        );
+        assert_eq!(c(&popup, std::slice::from_ref(&nix), false), Class::Popup);
+        // A popup with someone's library preloaded runs their code.
+        let mut loaded = popup.clone();
+        loaded.loader_env = true;
+        assert_eq!(c(&loaded, std::slice::from_ref(&comp), false), Class::Other);
         // An agent above it still wins.
         let agent = p("/usr/bin/claude", &["claude"]);
         assert_eq!(c(&popup, &[comp, agent], false), Class::Agent);

@@ -85,7 +85,8 @@ fn class_of(c: Class) -> CallerClass {
     match c {
         Class::Terminal => CallerClass::Terminal,
         Class::Agent => CallerClass::Agent,
-        Class::Helper | Class::Popup => CallerClass::Helper,
+        Class::Helper => CallerClass::Helper,
+        Class::Popup => CallerClass::Popup,
         Class::Other => CallerClass::Other,
     }
 }
@@ -94,7 +95,7 @@ fn class_of(c: Class) -> CallerClass {
 /// (D38): no new items or fields, no type or env change, and a sealed
 /// field stays sealed (a plain one stays plain). Renames, moves and new
 /// fields belong in the editor.
-fn popup_put_ok(
+pub(crate) fn popup_put_ok(
     kh: &mut crate::keyholder::Keyholder,
     p: &ItemPutParams,
     values: &[(String, Zeroizing<Vec<u8>>)],
@@ -448,6 +449,8 @@ impl Server {
                     Some(i) => secret::decode_pairs(&fd_arg(i)?)
                         .ok_or_else(|| rpc(Code::Invalid, "values aren't `field=value` pairs"))?,
                 };
+                // `kh` stays locked from this check to the write, so
+                // nothing changes the item in between.
                 if peer.class == Class::Popup {
                     popup_put_ok(&mut kh, &p, &values)?;
                 }
