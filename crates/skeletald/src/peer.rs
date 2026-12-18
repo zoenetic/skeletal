@@ -105,10 +105,7 @@ fn read_proc(pid: i32) -> Proc {
 /// can be put there under any name.
 fn root_installed(running: &str, path: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let root_only = |m: &std::fs::Metadata, dir: bool| {
-        let mode = m.mode();
-        m.uid() == 0 && (mode & 0o022 == 0 || (dir && mode & 0o1000 != 0 && mode & 0o002 == 0))
-    };
+    let root_only = |m: &std::fs::Metadata, dir: bool| root_only(m.uid(), m.mode(), dir);
     let Ok(file) = std::fs::metadata(running) else {
         return false;
     };
@@ -122,6 +119,13 @@ fn root_installed(running: &str, path: &str) -> bool {
         .ancestors()
         .skip(1)
         .all(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && root_only(&m, true)))
+}
+
+/// Owned by root, and no one else can change it. A folder only a group
+/// can write to passes if it's sticky (`/nix/store` is `1775 root:nixbld`):
+/// group members can add files there but not replace root's.
+fn root_only(uid: u32, mode: u32, dir: bool) -> bool {
+    uid == 0 && (mode & 0o022 == 0 || (dir && mode & 0o1000 != 0 && mode & 0o002 == 0))
 }
 
 /// A parent that adopts orphans: init, or a user service manager.
@@ -825,18 +829,43 @@ mod tests {
 
     #[test]
     fn root_installed_programs() {
-        // A system program is root's all the way up.
-        assert!(super::root_installed("/usr/bin/env", "/usr/bin/env"));
-        // Anything in a folder everybody can write to isn't, whoever owns
-        // the file: that's where a renamed copy or hard link would go.
+        use std::os::unix::fs::MetadataExt;
+        // Who may change a file or folder, by owner and mode.
+        assert!(super::root_only(0, 0o100755, false));
+        assert!(super::root_only(0, 0o40755, true));
+        assert!(!super::root_only(1000, 0o100755, false), "not root's");
+        assert!(!super::root_only(0, 0o100775, false), "group can write");
+        assert!(!super::root_only(0, 0o100757, false), "anyone can write");
+        // Sticky and group-writable (/nix/store) passes for a folder;
+        // sticky and world-writable (/tmp) doesn't.
+        assert!(super::root_only(0, 0o41775, true));
+        assert!(!super::root_only(0, 0o41777, true));
+        assert!(
+            !super::root_only(0, 0o101775, false),
+            "sticky means nothing on a file"
+        );
+
+        // A copy in a temp folder isn't root-installed, whoever owns it.
+        let me = std::env::current_exe().unwrap();
         let dir = std::env::temp_dir().join(format!("skel-root-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("cosmic-comp");
-        std::fs::copy("/usr/bin/env", &f).unwrap();
+        std::fs::copy(&me, &f).unwrap();
         let f = f.to_string_lossy().into_owned();
         assert!(!super::root_installed(&f, &f));
         // A path that isn't the running file doesn't count.
-        assert!(!super::root_installed("/usr/bin/env", "/usr/bin/true"));
+        let me = me.to_string_lossy().into_owned();
+        assert!(!super::root_installed(&me, &f));
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // A system program, where this host has one that's root's all the
+        // way up (not in a build sandbox, where the store isn't root's).
+        let env = "/usr/bin/env";
+        let roots = std::path::Path::new(env)
+            .ancestors()
+            .all(|d| std::fs::metadata(d).is_ok_and(|m| m.uid() == 0));
+        if roots {
+            assert!(super::root_installed(env, env));
+        }
     }
 }

@@ -372,6 +372,12 @@ fn after(d: Duration, m: Message) -> Task<Message> {
     )
 }
 
+/// Whether an answer fetched for opening `n` still counts: an answer that
+/// arrives after the popup closed, or for an earlier opening, is dropped.
+fn current(open: bool, opening: u64, n: u64) -> bool {
+    open && n == opening
+}
+
 impl Popup {
     fn fetch(&self) -> Task<Message> {
         let shared = self.conn.clone();
@@ -605,8 +611,7 @@ impl cosmic::Application for Popup {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            // Closed meanwhile, or from an earlier opening: dropped.
-            Message::Seen(n, _) if !self.open || n != self.opening => {}
+            Message::Seen(n, _) if !current(self.open, self.opening, n) => {}
             Message::Seen(_, s) => {
                 if let Seen::Items(l) = &s {
                     self.index = Some(Index::new(l.items.as_ref().clone()));
@@ -939,5 +944,13 @@ mod tests {
             settle(&Copying::Here(3), 2, Err(Failed::No)),
             Settled::Stale
         ));
+    }
+
+    #[test]
+    fn only_answers_for_this_opening_count() {
+        assert!(current(true, 3, 3));
+        assert!(!current(true, 3, 2), "from an earlier opening");
+        assert!(!current(false, 3, 3), "closed meanwhile");
+        assert!(!current(false, 3, 2));
     }
 }
