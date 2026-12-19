@@ -331,6 +331,10 @@ fn newer_format_is_read_only_and_untouched() {
         }
     );
     assert_eq!(p.canonical(), text);
+
+    // Found by the parse fuzzer: the KDL tree printed back moved a `}`.
+    let text = "vault \"x\" format=2\nlogin \"y\" {\n    password {\n        generate length=32\n  } \n \n}\n";
+    assert_eq!(parse(text).unwrap().canonical(), text);
 }
 
 #[test]

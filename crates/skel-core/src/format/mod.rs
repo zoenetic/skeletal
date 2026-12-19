@@ -51,6 +51,9 @@ pub struct Parsed {
     /// Warnings only; errors make [`parse`] fail.
     pub warnings: Vec<Diagnostic>,
     doc: KdlDocument,
+    /// A newer-format file's text, kept as read: printing the KDL tree
+    /// back isn't byte-stable.
+    newer: Option<String>,
 }
 
 impl Parsed {
@@ -63,7 +66,7 @@ impl Parsed {
     /// returned unchanged, since this build can't know its layout.
     pub fn canonical(&self) -> String {
         match self.file {
-            SkelFile::Newer { .. } => self.doc.to_string(),
+            SkelFile::Newer { .. } => self.newer.clone().unwrap_or_default(),
             _ => emit::canonical(&self.doc, self.kind),
         }
     }
@@ -182,6 +185,7 @@ pub fn parse(text: &str) -> Result<Parsed, Vec<Diagnostic>> {
             kind,
             warnings: Vec::new(),
             doc,
+            newer: Some(text.to_owned()),
         });
     }
     check_comments(&doc, &mut c.sink);
@@ -206,6 +210,7 @@ pub fn parse(text: &str) -> Result<Parsed, Vec<Diagnostic>> {
             kind,
             warnings: c.sink.items,
             doc,
+            newer: None,
         }),
         _ => {
             let mut items = c.sink.items;
