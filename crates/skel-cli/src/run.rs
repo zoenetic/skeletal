@@ -225,6 +225,28 @@ pub fn allow(names: &[String], vault: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Bare `skel allow`: the shell hook may load this repo's approved
+/// values (Skeletal's window asks first).
+pub fn hook_allow(json: bool) -> Result<()> {
+    let mut c = connect()?;
+    eprintln!("Check the Skeletal window.");
+    let (r, _) = call::<HookAllow>(&mut c, &Empty {}, &[])?;
+    if json {
+        println!("{}", serde_json::to_string(&r).unwrap_or_default());
+    } else {
+        eprintln!("Your shell loads {} here.", r.names.join(", "));
+    }
+    Ok(())
+}
+
+/// `skel deny`: the shell hook stops loading this repo's values.
+pub fn hook_deny() -> Result<()> {
+    let mut c = connect()?;
+    call::<HookDeny>(&mut c, &Empty {}, &[])?;
+    eprintln!("Your shell no longer loads values here.");
+    Ok(())
+}
+
 pub fn agent_mode(mode: &str, default: bool) -> Result<()> {
     let mut c = connect()?;
     call::<RulesMode>(

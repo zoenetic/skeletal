@@ -150,6 +150,7 @@ default mode="ask"
 repo "github.com/oz/skeletal" mode="auto" {{
     allow "dev/*"
     allow-home "OPENAI_API_KEY" vault="{ID}" // saved when you approve a want
+    shell "OPENAI_API_KEY" vault="{ID}" // saved by `skel allow`
 }}
 "#
     );
@@ -161,6 +162,30 @@ repo "github.com/oz/skeletal" mode="auto" {{
     assert_eq!(a.default_mode, Mode::Ask);
     assert_eq!(a.repos[0].mode, Some(Mode::Auto));
     assert_eq!(a.repos[0].allow_home[0].env, "OPENAI_API_KEY");
+    assert_eq!(a.repos[0].shell[0].env, "OPENAI_API_KEY");
+}
+
+#[test]
+fn agents_shell_errors() {
+    let codes = |body: &str| {
+        let text = format!("agents format=1\n\nrepo \"github.com/oz/x\" {{\n{body}}}\n");
+        match parse(&text) {
+            Ok(_) => vec![],
+            Err(d) => d.into_iter().map(|d| d.code).collect::<Vec<_>>(),
+        }
+    };
+    assert_eq!(codes(&format!("    shell \"A\" vault=\"{ID}\"\n")), vec![]);
+    assert_eq!(codes("    shell \"A\"\n"), vec![Code::VaultId]);
+    assert_eq!(
+        codes(&format!("    shell \"A B\" vault=\"{ID}\"\n")),
+        vec![Code::Name]
+    );
+    assert_eq!(
+        codes(&format!(
+            "    shell \"A\" vault=\"{ID}\"\n    shell \"A\" vault=\"{ID}\"\n"
+        )),
+        vec![Code::Duplicate]
+    );
 }
 
 #[test]
