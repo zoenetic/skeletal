@@ -257,6 +257,9 @@ pub struct RepoRule {
     /// MCP server commands you OK'd here (R2: a new or changed one asks
     /// once).
     pub mcp: Vec<McpServer>,
+    /// Values the shell hook may load here, each from the vault it came
+    /// from when you allowed it (C1, N4). Anything else asks again.
+    pub shell: Vec<HomeGrant>,
 }
 
 /// An MCP server command you OK'd: its exact argv, and the `want`s the
