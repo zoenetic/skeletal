@@ -4,6 +4,24 @@ Secrets and password management for Linux.
 
 Status: early development, not ready for real secrets.
 
+## Starting at login
+
+`skeletald` is started by systemd: `skeletald.socket` listens from login,
+so no other program can take the socket first, and `skeletald` starts on
+first use.
+
+- NixOS: add this flake's `nixosModules.default` and set
+  `services.skeletal.enable = true;`.
+- `nix profile install`:
+  ```sh
+  systemctl --user link ~/.nix-profile/share/systemd/user/skeletald.{socket,service}
+  systemctl --user enable --now skeletald.socket
+  ```
+- Other packages install the units to `/usr/lib/systemd/user`; then
+  `systemctl --user enable --now skeletald.socket`.
+
+Without the socket unit, `skel` starts `skeletald` itself.
+
 ## Licences
 
 - Libraries (`skel-core`, `skel-store`, `skel-chip`, `skel-proto`): MIT or Apache-2.0, at your choice. See `LICENSE-MIT` and `LICENSE-APACHE`.

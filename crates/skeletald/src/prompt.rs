@@ -80,6 +80,9 @@ pub struct ProcessPrompter {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Takes the display variables from the user's service manager at
+    /// each prompt, over our own (see [`crate::activation::display_env`]).
+    pub display_from_manager: bool,
     pub timeout: Duration,
     one_at_a_time: Mutex<()>,
     /// Prompts on screen or waiting for it.
@@ -92,6 +95,7 @@ impl ProcessPrompter {
             program,
             args: vec![],
             env: vec![],
+            display_from_manager: false,
             timeout: TIMEOUT,
             one_at_a_time: Mutex::new(()),
             queued: Default::default(),
@@ -100,6 +104,9 @@ impl ProcessPrompter {
 
     fn spawn(&self, theirs: UnixStream) -> Result<Child, NoAnswer> {
         let mut cmd = Command::new(&self.program);
+        if self.display_from_manager {
+            cmd.envs(crate::activation::display_env());
+        }
         cmd.args(&self.args)
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::from(OwnedFd::from(theirs)))
