@@ -41,7 +41,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use cosmic::app::{Core, CosmicFlags, Settings, Task};
@@ -104,6 +104,8 @@ enum Seen {
     /// other way than the shortcut, or not the installed one.
     NotShortcut,
     Unreachable,
+    /// Couldn't go non-dumpable, or something already traces it.
+    Unsafe(String),
 }
 
 #[derive(Debug, Clone)]
@@ -500,23 +502,75 @@ enum Sealing {
     Unsafe(std::io::Error),
 }
 
-type Shared = Arc<Mutex<Conns>>;
+/// The connections, and a signal for a call waiting on a busy one.
+struct Pool {
+    conns: Mutex<Conns>,
+    /// One was put back or lost.
+    freed: Condvar,
+}
+
+/// How long a call waits for a busy connection: about as long as
+/// Skeletal's prompt waits for an answer.
+const BUSY_FOR: Duration = Duration::from_secs(120);
+
+impl Pool {
+    fn new(socket: Option<PathBuf>) -> Shared {
+        Arc::new(Pool {
+            conns: Mutex::new(Conns::new(socket)),
+            freed: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Conns> {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Takes a connection. Once sealed, both can be in use (a value
+    /// waiting on Skeletal's prompt, and the list): then this waits for
+    /// one, rather than call skeletald gone.
+    fn take<'a>(
+        &'a self,
+        mut g: MutexGuard<'a, Conns>,
+    ) -> (MutexGuard<'a, Conns>, Result<Client, Seen>) {
+        let until = std::time::Instant::now() + BUSY_FOR;
+        loop {
+            let busy = g.sealed && g.idle.is_empty() && g.live > 0;
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if !busy || left.is_zero() {
+                let r = g.take();
+                return (g, r);
+            }
+            g = self
+                .freed
+                .wait_timeout(g, left)
+                .map(|(g, _)| g)
+                .unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
+    /// Puts a connection back, and wakes a call waiting for one.
+    fn keep(&self, g: &mut Conns, c: Client) {
+        g.keep(c);
+        self.freed.notify_all();
+    }
+
+    /// One taken and lost; a call waiting may now give up.
+    fn lose(&self, g: &mut Conns) {
+        g.lose();
+        self.freed.notify_all();
+    }
+}
+
+type Shared = Arc<Pool>;
 
 /// Goes non-dumpable, then checks nothing was already tracing it: a
 /// tracer that attached before stays attached.
-#[cfg(not(test))]
 fn seal() -> std::io::Result<()> {
     rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)?;
     let status = std::fs::read_to_string("/proc/self/status")?;
     if traced(&status) {
         return Err(std::io::Error::other("another program is tracing this one"));
     }
-    Ok(())
-}
-
-/// Tests don't make themselves non-dumpable.
-#[cfg(test)]
-fn seal() -> std::io::Result<()> {
     Ok(())
 }
 
@@ -606,14 +660,21 @@ fn connect(socket: Option<&Path>) -> Result<Client, Seen> {
 /// another tried once. The first time skeletald answers as the popup's,
 /// the popup goes non-dumpable.
 fn load(shared: &Shared) -> Seen {
-    let mut conns = shared.lock().unwrap_or_else(|e| e.into_inner());
+    load_sealing(shared, seal)
+}
+
+/// [`load`], going non-dumpable with `seal`.
+fn load_sealing(shared: &Shared, seal: fn() -> std::io::Result<()>) -> Seen {
+    let mut conns = shared.lock();
     for _ in 0..2 {
-        let mut c = match conns.take() {
+        let (g, taken) = shared.take(conns);
+        conns = g;
+        let mut c = match taken {
             Ok(c) => c,
             Err(seen) => return seen,
         };
         let Ok((status, _)) = c.call::<Status>(&Empty {}, &[]) else {
-            conns.lose();
+            shared.lose(&mut conns);
             continue;
         };
         let seen = if !status.initialised {
@@ -635,18 +696,20 @@ fn load(shared: &Shared) -> Seen {
                     ),
                 }),
                 _ => {
-                    conns.lose();
+                    shared.lose(&mut conns);
                     continue;
                 }
             }
         };
-        conns.keep(c);
+        shared.keep(&mut conns, c);
         return match conns.seal(seal) {
             Ok(()) => seen,
             Err(Sealing::Lost) => Seen::Unreachable,
+            // The connections go with it; the popup won't run.
             Err(Sealing::Unsafe(e)) => {
-                eprintln!("skel-popup: won't run where other programs can read it ({e})");
-                std::process::exit(1);
+                conns.idle.clear();
+                conns.live = 0;
+                Seen::Unsafe(e.to_string())
             }
         };
     }
@@ -657,23 +720,21 @@ fn load(shared: &Shared) -> Seen {
 /// call: a sensitive vault's prompt can take a while, and the list can
 /// still load on the other connection meanwhile.
 fn take(shared: &Shared) -> Result<Client, Failed> {
-    shared
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .map_err(|_| Failed::Unreachable)
+    let (g, taken) = shared.take(shared.lock());
+    drop(g);
+    taken.map_err(|_| Failed::Unreachable)
 }
 
 /// Puts a connection back.
 fn keep(shared: &Shared, c: Client) {
-    shared.lock().unwrap_or_else(|e| e.into_inner()).keep(c);
+    shared.keep(&mut shared.lock(), c);
 }
 
 /// No connection left and none can be made: the popup goes once
 /// nothing it copied is left. A list loading now isn't waited for: it
 /// has a connection.
 fn spent(shared: &Shared) -> bool {
-    match shared.try_lock() {
+    match shared.conns.try_lock() {
         Ok(c) => c.spent(),
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().spent(),
         Err(std::sync::TryLockError::WouldBlock) => false,
@@ -690,7 +751,7 @@ fn failed(shared: &Shared, c: Client, e: &skel_proto::RpcError) -> Failed {
         // Lost, or out of step with skeletald: drop it.
         Some(Code::Internal | Code::Parse) | None => {
             drop(c);
-            shared.lock().unwrap_or_else(|e| e.into_inner()).lose();
+            shared.lose(&mut shared.lock());
             return Failed::Unreachable;
         }
         Some(_) => Failed::No,
@@ -1261,7 +1322,7 @@ impl cosmic::Application for Popup {
             core,
             window: SurfaceId::unique(),
             open: false,
-            conn: Arc::new(Mutex::new(Conns::new(skel_proto::paths::socket()))),
+            conn: Pool::new(skel_proto::paths::socket()),
             seen: Seen::Loading,
             index: None,
             query: String::new(),
@@ -1289,6 +1350,11 @@ impl cosmic::Application for Popup {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            // Whatever opening asked: the popup won't run traced.
+            Message::Seen(_, Seen::Unsafe(e)) => {
+                eprintln!("skel-popup: won't run where other programs can read it ({e})");
+                std::process::exit(1);
+            }
             Message::Seen(n, _) if !current(self.open, self.opening, n) => {}
             Message::Seen(_, s) => {
                 if let Seen::Items(l) = &s {
@@ -1550,6 +1616,7 @@ impl Popup {
                 centred("Skeletal restarted: open this again")
             }
             Seen::Unreachable => centred("Skeletal isn't running"),
+            Seen::Unsafe(_) => centred(""),
         }
     }
 
@@ -2036,7 +2103,7 @@ mod tests {
         }
 
         fn conns(&self) -> Shared {
-            Arc::new(Mutex::new(Conns::new(Some(self.socket.clone()))))
+            Pool::new(Some(self.socket.clone()))
         }
     }
 
@@ -2113,11 +2180,17 @@ mod tests {
         }
     }
 
+    /// Tests don't make themselves non-dumpable (but see
+    /// `the_real_seal_makes_a_process_non_dumpable`).
+    fn no_seal() -> std::io::Result<()> {
+        Ok(())
+    }
+
     #[test]
     fn the_list_loads_then_no_new_connection_is_made() {
         let fake = Fake::start(CallerClass::Popup);
         let shared = fake.conns();
-        let Seen::Items(l) = load(&shared) else {
+        let Seen::Items(l) = load_sealing(&shared, no_seal) else {
             panic!("no list");
         };
         assert_eq!(l.items.len(), 1);
@@ -2125,19 +2198,19 @@ mod tests {
         assert!(l.sensitive.contains("work"));
         // Both connections made before going non-dumpable.
         {
-            let c = shared.lock().unwrap();
+            let c = shared.lock();
             assert!(c.sealed);
             assert_eq!((c.live, c.idle.len()), (2, 2));
         }
         assert_eq!(fake.accepted(), 2);
         // Loading again uses them.
-        assert!(matches!(load(&shared), Seen::Items(_)));
+        assert!(matches!(load_sealing(&shared, no_seal), Seen::Items(_)));
         assert_eq!(fake.accepted(), 2);
         assert!(!spent(&shared));
         // skeletald restarts: the popup doesn't dial a connection
         // skeletald couldn't place, and says it's spent.
         fake.drop_all();
-        assert!(matches!(load(&shared), Seen::Unreachable));
+        assert!(matches!(load_sealing(&shared, no_seal), Seen::Unreachable));
         assert!(matches!(take(&shared), Err(Failed::Unreachable)));
         assert_eq!(fake.accepted(), 2);
         assert!(spent(&shared));
@@ -2147,19 +2220,19 @@ mod tests {
     fn a_program_that_isnt_the_popup_stays_as_it_was() {
         let fake = Fake::start(CallerClass::Other);
         let shared = fake.conns();
-        assert!(matches!(load(&shared), Seen::NotShortcut));
-        let c = shared.lock().unwrap();
+        assert!(matches!(load_sealing(&shared, no_seal), Seen::NotShortcut));
+        let c = shared.lock();
         assert!(!c.sealed);
         assert_eq!(c.live, 0);
     }
 
     #[test]
     fn before_going_non_dumpable_a_lost_skeletald_is_tried_again() {
-        let shared: Shared = Arc::new(Mutex::new(Conns::new(Some("/nonexistent/sock".into()))));
-        assert!(matches!(load(&shared), Seen::Unreachable));
+        let shared = Pool::new(Some("/nonexistent/sock".into()));
+        assert!(matches!(load_sealing(&shared, no_seal), Seen::Unreachable));
         assert!(!spent(&shared));
-        let none: Shared = Arc::new(Mutex::new(Conns::new(None)));
-        assert!(matches!(load(&none), Seen::Unreachable));
+        let none = Pool::new(None);
+        assert!(matches!(load_sealing(&none, no_seal), Seen::Unreachable));
         assert!(!spent(&none));
     }
 
@@ -2169,5 +2242,75 @@ mod tests {
         assert!(traced("TracerPid:\t4242\n"));
         assert!(traced("Name:\tskel-popup\n"));
         assert!(traced(""));
+    }
+
+    #[test]
+    fn a_busy_connection_is_waited_for_not_called_gone() {
+        let fake = Fake::start(CallerClass::Popup);
+        let shared = fake.conns();
+        assert!(matches!(load_sealing(&shared, no_seal), Seen::Items(_)));
+        // A value waiting on the prompt, and a reload, hold both.
+        let a = take(&shared).unwrap();
+        let b = take(&shared).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = shared.clone();
+        std::thread::spawn(move || tx.send(take(&s).is_ok()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        assert!(!spent(&shared));
+        keep(&shared, a);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        // Both lost while one waits: it gives up at once.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let s = shared.clone();
+        std::thread::spawn(move || tx.send(take(&s).is_ok()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        drop(b);
+        shared.lose(&mut shared.lock());
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        shared.lose(&mut shared.lock());
+        assert!(!rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        assert!(spent(&shared));
+    }
+
+    #[test]
+    fn a_popup_that_cant_seal_refuses_to_run() {
+        let fake = Fake::start(CallerClass::Popup);
+        let shared = fake.conns();
+        fn traced() -> std::io::Result<()> {
+            Err(std::io::Error::other("another program is tracing this one"))
+        }
+        assert!(matches!(load_sealing(&shared, traced), Seen::Unsafe(_)));
+        let c = shared.lock();
+        assert!(!c.sealed);
+        assert_eq!((c.live, c.idle.len()), (0, 0));
+    }
+
+    /// Runs the real seal in a child test process, since it can't be
+    /// undone.
+    #[test]
+    fn the_real_seal_makes_a_process_non_dumpable() {
+        const CHILD: &str = "SKEL_POPUP_SEAL_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            seal().unwrap();
+            assert_eq!(
+                rustix::process::dumpable_behavior().unwrap(),
+                rustix::process::DumpableBehavior::NotDumpable
+            );
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::the_real_seal_makes_a_process_non_dumpable",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
     }
 }
