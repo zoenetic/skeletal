@@ -1,0 +1,25 @@
+# Started by skeletald.socket on first use. @bindir@ is filled in when the
+# package is built.
+[Unit]
+Description=Skeletal key holder
+Documentation=https://github.com/zoenetic/skeletal
+Requires=skeletald.socket
+After=skeletald.socket
+
+[Service]
+ExecStart=@bindir@/skeletald
+# No restart loop: the socket stays, so the next connection starts it again.
+Restart=no
+# Keys must never land in a core dump (skeletald also makes itself
+# non-dumpable), and nothing it writes is for anyone else.
+LimitCORE=0
+UMask=0077
+# Hardening that works in a user unit. skel-prompt, which skeletald
+# starts, inherits all of this, so nothing here may stop a desktop
+# program from drawing a window (no MemoryDenyWriteExecute: GPU drivers
+# compile shaders; no address-family or network limits yet).
+NoNewPrivileges=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
