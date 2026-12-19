@@ -9,14 +9,21 @@
 //! left and the selected one's fields on the right, at a fixed size.
 //!
 //! What it may do is skeletald's call, not this program's: skeletald
-//! knows it by its installed path, and only when COSMIC started it from
-//! the shortcut. Run any other way, it says so and does nothing. Search
+//! knows it by its installed path, and copies without asking only when
+//! COSMIC started it from the shortcut. Not the installed one, it says so
+//! and does nothing. Search
 //! and the preview's rules live in `skel-pick`, shared with other
 //! desktops. The list has no values: Enter asks skeletald for one.
 //!
 //! A copied value is served from here, never handed to a clipboard
 //! tool: the popup offers it to whoever pastes, marked for clipboard
 //! managers to skip, and wipes it after 30 seconds.
+//!
+//! `skel-popup --item vault/item#field` opens it on that item, with that
+//! field picked (#field is optional), as when an editor's sealed value is
+//! clicked. Opened that way, or started by anything but the shortcut,
+//! every copy asks with Skeletal's prompt: no shortcut press stands
+//! behind it. skeletald holds the second case to that itself.
 //!
 //! Ctrl+E changes the fields shown, in place (J10): plain ones start
 //! filled in, sealed ones start empty and stay as they are unless typed
@@ -25,6 +32,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,8 +53,8 @@ use cosmic::widget::{self, divider, scrollable, text, text_input};
 use cosmic::{Element, theme};
 use skel_pick::{Action, Hit, Index, Preview, Shown, Special};
 use skel_proto::methods::{
-    Base, CallerClass, Empty, GetTo, ItemCode, ItemGet, ItemGetParams, ItemInfo, ItemList,
-    ItemListParams, ItemPut, ItemPutParams, Status, VaultList,
+    Base, CallerClass, EVERY_VALUE_ASKS, Empty, GetTo, ItemCode, ItemGet, ItemGetParams, ItemInfo,
+    ItemList, ItemListParams, ItemPut, ItemPutParams, Status, VaultList,
 };
 use skel_proto::{Client, Code};
 use zeroize::Zeroizing;
@@ -117,6 +125,10 @@ enum Message {
     /// Enter while changing.
     Save,
     Saved(Result<(), Failed>),
+    /// Copy number N's value was wiped.
+    Cleared(u64),
+    /// Closed: go, if started by another program and nothing is left.
+    Leave,
     Layer(LayerEvent, SurfaceId),
 }
 
@@ -303,14 +315,84 @@ enum Copying {
     Done,
 }
 
-/// Single-instance arguments: none yet.
+/// The action a run with `--item` passes to the running popup.
+const OPEN_ITEM: &str = "item";
+
+/// Single-instance arguments: the item to open on, if any. A later run
+/// passes it to the running popup as the action [`OPEN_ITEM`].
 #[derive(Debug, Clone, Default)]
-struct Args;
+struct Args {
+    action: Option<String>,
+    item: Option<String>,
+}
 
 impl CosmicFlags for Args {
     type SubCommand = String;
     type Args = Vec<String>;
+
+    fn action(&self) -> Option<&String> {
+        self.action.as_ref()
+    }
+
+    fn args(&self) -> Vec<&str> {
+        self.item.iter().map(String::as_str).collect()
+    }
 }
+
+/// An item another program asked the popup to open on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    vault: String,
+    item: String,
+    field: Option<String>,
+}
+
+/// `vault/item` or `vault/item#field`, nothing odd in it.
+fn target(arg: &str) -> Option<Target> {
+    if arg.len() > 512 || arg.chars().any(char::is_control) {
+        return None;
+    }
+    let (path, field) = match arg.split_once('#') {
+        Some((p, f)) => (p, Some(f)),
+        None => (arg, None),
+    };
+    let (vault, item) = path.split_once('/')?;
+    let plain = |s: &str| !s.is_empty() && !s.contains(['/', '#']);
+    (plain(vault) && plain(item) && field.is_none_or(plain)).then(|| Target {
+        vault: vault.to_owned(),
+        item: item.to_owned(),
+        field: field.map(str::to_owned),
+    })
+}
+
+/// The command line: nothing, or `--item PATH`.
+fn args(argv: &[String]) -> Option<Args> {
+    match argv {
+        [] => Some(Args::default()),
+        [flag, path] if flag == "--item" && target(path).is_some() => Some(Args {
+            action: Some(OPEN_ITEM.to_owned()),
+            item: Some(path.clone()),
+        }),
+        _ => None,
+    }
+}
+
+/// What Enter copies: the field another program picked if there is one,
+/// else the item's main field. The field a 2FA code comes from gives the
+/// code, never the secret.
+fn what_to_copy(picked: Option<String>, primary: Option<Action>) -> Option<(String, bool)> {
+    match (picked, primary) {
+        (Some(f), Some(Action::CopyCode { field })) if f == field => Some((field, true)),
+        (Some(f), _) => Some((f, false)),
+        (None, Some(Action::Copy { field })) => Some((field, false)),
+        (None, Some(Action::CopyCode { field })) => Some((field, true)),
+        (None, None) => None,
+    }
+}
+
+/// skeletald said every value asks: started by another program, not the
+/// shortcut. Set when connecting.
+static EVERY_ASKS: AtomicBool = AtomicBool::new(false);
 
 /// One connection, kept while the popup runs; made again if skeletald
 /// restarts or drops it.
@@ -341,13 +423,29 @@ struct Popup {
     /// changes.
     note: Option<&'static str>,
     editing: Option<Editing>,
+    /// Opened on an item by another program: the item to pick once the
+    /// list comes.
+    target: Option<Target>,
+    /// The field picked with it; Enter copies it.
+    field: Option<String>,
+    /// This opening was another program's doing: every copy asks.
+    asks: bool,
+    /// Started by another program: goes when closed, once nothing it
+    /// copied is left to paste, so the shortcut's next press starts a
+    /// popup of its own.
+    leave: bool,
 }
 
 fn main() -> cosmic::iced::Result {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let Some(args) = args(&argv) else {
+        eprintln!("usage: skel-popup [--item vault/item[#field]]");
+        std::process::exit(2);
+    };
     let settings = Settings::default()
         .no_main_window(true)
         .exit_on_close(false);
-    cosmic::app::run_single_instance::<Popup>(settings, Args)
+    cosmic::app::run_single_instance::<Popup>(settings, args)
 }
 
 /// Connects as this user's popup. Refuses a socket another user owns.
@@ -365,6 +463,8 @@ fn connect() -> Result<Client, Seen> {
     if hello.caller_class != CallerClass::Popup {
         return Err(Seen::NotShortcut);
     }
+    let asks = hello.features.iter().any(|f| f == EVERY_VALUE_ASKS);
+    EVERY_ASKS.store(asks, Ordering::Relaxed);
     Ok(c)
 }
 
@@ -447,11 +547,12 @@ fn failed(shared: &Shared, c: Client, e: &skel_proto::RpcError) -> Failed {
 /// Asks skeletald for `path`'s value for the clipboard, or with `code`
 /// the current 2FA code from it. Never asked twice: a sensitive vault's
 /// prompt would show again.
-fn get(shared: &Shared, path: String, code: bool) -> Result<Offer, Failed> {
+fn get(shared: &Shared, path: String, code: bool, ask: bool) -> Result<Offer, Failed> {
     let mut c = take(shared)?;
     let params = ItemGetParams {
         path,
         to: GetTo::Clipboard,
+        ask,
     };
     let r = if code {
         c.call::<ItemCode>(&params, &[]).map(|(_, fds)| fds)
@@ -584,6 +685,8 @@ impl Popup {
         self.note = None;
         // Typed values go with it.
         self.editing = None;
+        self.target = None;
+        self.field = None;
         // Closed before skeletald answered: don't copy after all.
         if matches!(self.copying, Copying::Here(_) | Copying::Done) {
             self.copying = Copying::Idle;
@@ -599,7 +702,35 @@ impl Popup {
         }
         // The list goes too, not only what was found in it.
         self.seen = Seen::Loading;
-        destroy_layer_surface(self.window)
+        Task::batch([destroy_layer_surface(self.window), self.leave_later()])
+    }
+
+    /// Checks soon whether to go: after whatever this update starts (a
+    /// paste, a prompt) has begun.
+    fn leave_later(&self) -> Task<Message> {
+        if self.leave && !self.open {
+            after(Duration::from_millis(200), Message::Leave)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Picks the item another program asked for, as if searched for.
+    fn pick(&mut self, t: Target) {
+        self.query = t.item.clone();
+        self.search();
+        let Some(ix) = &self.index else {
+            return;
+        };
+        let items = ix.items();
+        if let Some(i) = self
+            .hits
+            .iter()
+            .position(|h| items[h.item].vault == t.vault && items[h.item].name == t.item)
+        {
+            self.sel = i;
+            self.field = t.field;
+        }
     }
 
     fn search(&mut self) {
@@ -628,19 +759,23 @@ impl Popup {
         if p.flagged {
             return Task::none();
         }
-        let (field, code) = match p.primary {
-            Some(Action::Copy { field }) => (field, false),
-            Some(Action::CopyCode { field }) => (field, true),
-            None => return Task::none(),
+        let picked = self
+            .field
+            .clone()
+            .filter(|f| it.fields.iter().any(|x| x.name == *f));
+        let Some((field, code)) = what_to_copy(picked, p.primary) else {
+            return Task::none();
         };
         let path = format!("{}/{}#{}", it.vault, it.name, field);
-        let sensitive = self.sensitive.contains(&it.vault);
+        // No shortcut press behind this opening: Skeletal's prompt asks.
+        let prompted = self.asks || EVERY_ASKS.load(Ordering::Relaxed);
+        let sensitive = self.sensitive.contains(&it.vault) || prompted;
         let shared = self.conn.clone();
         self.asked += 1;
         let n = self.asked;
         let ask = Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || get(&shared, path, code))
+                tokio::task::spawn_blocking(move || get(&shared, path, code, prompted))
                     .await
                     .unwrap_or(Err(Failed::Unreachable))
             },
@@ -665,6 +800,7 @@ impl Popup {
             old.wipe();
         }
         let wipe = offer.clone();
+        let n = self.asked;
         let clear = Task::perform(
             async move {
                 let _ = tokio::task::spawn_blocking(move || {
@@ -673,7 +809,7 @@ impl Popup {
                 })
                 .await;
             },
-            |()| cosmic::Action::None,
+            move |()| cosmic::Action::App(Message::Cleared(n)),
         );
         Task::batch([
             cosmic::iced::clipboard::write_data(offer).chain(next),
@@ -686,19 +822,19 @@ impl Popup {
             Settled::Stale => return Task::none(),
             Settled::Nothing => {
                 self.copying = Copying::Idle;
-                return Task::none();
+                return self.leave_later();
             }
             Settled::Locked => {
                 self.copying = Copying::Idle;
                 self.seen = Seen::Locked;
                 self.index = None;
                 self.hits.clear();
-                return Task::none();
+                return self.leave_later();
             }
             Settled::Note(f) => {
                 self.copying = Copying::Idle;
                 self.note = Some(says(f));
-                return Task::none();
+                return self.leave_later();
             }
             Settled::Paste(offer) if self.open => {
                 self.copying = Copying::Idle;
@@ -720,7 +856,11 @@ impl Popup {
     }
 
     fn edit(&mut self) -> Task<Message> {
-        if self.editing.is_some() || !matches!(self.copying, Copying::Idle) {
+        // Started by another program: changes belong in the editor.
+        if self.editing.is_some()
+            || !matches!(self.copying, Copying::Idle)
+            || EVERY_ASKS.load(Ordering::Relaxed)
+        {
             return Task::none();
         }
         let Some(it) = self.selected() else {
@@ -812,7 +952,8 @@ impl cosmic::Application for Popup {
         &mut self.core
     }
 
-    fn init(mut core: Core, _: Args) -> (Self, Task<Message>) {
+    fn init(mut core: Core, args: Args) -> (Self, Task<Message>) {
+        let target = args.item.as_deref().and_then(target);
         core.set_keyboard_nav(false);
         let mut app = Popup {
             core,
@@ -832,6 +973,10 @@ impl cosmic::Application for Popup {
             asked: 0,
             note: None,
             editing: None,
+            asks: target.is_some(),
+            leave: target.is_some(),
+            target,
+            field: None,
         };
         // The first run is a press of the shortcut too.
         let task = app.show();
@@ -859,6 +1004,9 @@ impl cosmic::Application for Popup {
                             self.sel = i;
                         }
                     }
+                    if let Some(t) = self.target.take().filter(|_| self.editing.is_none()) {
+                        self.pick(t);
+                    }
                 } else {
                     self.index = None;
                     self.hits.clear();
@@ -871,6 +1019,7 @@ impl cosmic::Application for Popup {
                 }
                 self.query = q;
                 self.note = None;
+                self.field = None;
                 self.search();
             }
             Message::Move(by) => {
@@ -878,12 +1027,14 @@ impl cosmic::Application for Popup {
                     let last = self.hits.len() - 1;
                     self.sel = self.sel.saturating_add_signed(by).min(last);
                     self.note = None;
+                    self.field = None;
                 }
             }
             Message::Select(i) => {
                 if self.editing.is_none() && i < self.hits.len() {
                     self.sel = i;
                     self.note = None;
+                    self.field = None;
                 }
             }
             Message::Escape => {
@@ -943,6 +1094,22 @@ impl cosmic::Application for Popup {
                 }
             }
             Message::HideAfter(_) | Message::GiveUp(_) => {}
+            Message::Cleared(n) => {
+                // Only the latest copy's wipe empties the clipboard.
+                if n == self.asked {
+                    self.offer = None;
+                    return self.leave_later();
+                }
+            }
+            Message::Leave => {
+                if self.leave
+                    && !self.open
+                    && self.offer.is_none()
+                    && matches!(self.copying, Copying::Idle)
+                {
+                    std::process::exit(0);
+                }
+            }
             Message::Layer(LayerEvent::Focused, id) if id == self.window => {
                 if let Copying::Back(offer) = std::mem::take(&mut self.copying) {
                     self.copying = Copying::Done;
@@ -965,8 +1132,23 @@ impl cosmic::Application for Popup {
                 if self.open || matches!(self.copying, Copying::Back(_)) {
                     self.hide()
                 } else {
+                    self.asks = false;
+                    self.target = None;
                     self.show()
                 }
+            }
+            // Another program, maybe an editor: open on that item. Anyone
+            // can send this, so every copy in this opening asks.
+            Details::ActivateAction { action, args } if action == OPEN_ITEM => {
+                let Some(t) = args.first().and_then(|a| target(a)) else {
+                    return Task::none();
+                };
+                if self.editing.is_some() || !matches!(self.copying, Copying::Idle) {
+                    return Task::none();
+                }
+                self.target = Some(t);
+                self.asks = true;
+                if self.open { self.fetch() } else { self.show() }
             }
             _ => Task::none(),
         }
@@ -1169,7 +1351,18 @@ impl Popup {
                     Shown::Masked => "••••••••".into(),
                     Shown::Empty => "—".into(),
                 };
-                col = col.push(field(r.field, v));
+                if self.field.as_deref() == Some(r.field.as_str()) {
+                    // The field another program asked for: Enter copies it.
+                    col = col.push(
+                        widget::column::with_children(vec![
+                            text::caption_heading(r.field).into(),
+                            text::heading(v).into(),
+                        ])
+                        .padding([space_xxs, 0, 0, 0]),
+                    );
+                } else {
+                    col = col.push(field(r.field, v));
+                }
             }
         }
         if let Some(Special::Code { .. }) = p.special {
@@ -1179,16 +1372,31 @@ impl Popup {
             col = col.push(text::caption(format!("+ {} more", p.more)));
         }
         // What Enter does, or what it just did.
+        let changes = if EVERY_ASKS.load(Ordering::Relaxed) {
+            ""
+        } else {
+            " · Ctrl+E changes"
+        };
+        let picked = self
+            .field
+            .as_ref()
+            .filter(|f| it.fields.iter().any(|x| x.name == **f));
         let foot = match (self.note, &p.primary) {
             (Some(n), _) => Some(n.to_owned()),
             (None, _) if p.flagged => None,
             (None, _) if self.editing.is_some() => Some("Enter saves · Esc cancels".to_owned()),
-            (None, Some(Action::Copy { field })) => {
-                Some(format!("Enter copies {field} · Ctrl+E changes"))
+            (None, Some(Action::CopyCode { field })) if picked == Some(field) => {
+                Some(format!("Enter copies the 2FA code{changes}"))
             }
+            (None, _) if picked.is_some() => Some(format!(
+                "Enter copies {}{changes}",
+                picked.map_or("", |f| f.as_str())
+            )),
+            (None, Some(Action::Copy { field })) => Some(format!("Enter copies {field}{changes}")),
             (None, Some(Action::CopyCode { .. })) => {
-                Some("Enter copies the 2FA code · Ctrl+E changes".to_owned())
+                Some(format!("Enter copies the 2FA code{changes}"))
             }
+            (None, _) if changes.is_empty() => None,
             (None, _) => Some("Ctrl+E changes".to_owned()),
         };
         let mut pane = widget::column::with_capacity(2).push(
@@ -1215,6 +1423,76 @@ mod tests {
     fn text(o: &Offer) -> Option<Vec<u8>> {
         o.as_bytes("text/plain;charset=utf-8")
             .map(|b| b.into_owned())
+    }
+
+    #[test]
+    fn only_plain_item_paths_open_the_popup() {
+        let t = |v: &str, i: &str, f: Option<&str>| Target {
+            vault: v.into(),
+            item: i.into(),
+            field: f.map(Into::into),
+        };
+        assert_eq!(target("work/github"), Some(t("work", "github", None)));
+        assert_eq!(
+            target("work/github#token"),
+            Some(t("work", "github", Some("token")))
+        );
+        for bad in [
+            "",
+            "work",
+            "/github",
+            "work/",
+            "work/a/b",
+            "work/github#",
+            "work/github#a#b",
+            "work/git\nhub",
+            &format!("work/{}", "x".repeat(600)),
+        ] {
+            assert_eq!(target(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_command_line_is_nothing_or_one_item() {
+        let a = |v: &[&str]| args(&v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let none = a(&[]).expect("bare");
+        assert_eq!((none.action, none.item), (None, None));
+        let one = a(&["--item", "work/github#token"]).expect("item");
+        assert_eq!(one.action.as_deref(), Some(OPEN_ITEM));
+        assert_eq!(one.args(), ["work/github#token"]);
+        assert!(a(&["--item"]).is_none());
+        assert!(a(&["--item", "nope"]).is_none());
+        assert!(a(&["--other", "work/github"]).is_none());
+        assert!(a(&["--item", "work/a", "--item", "work/b"]).is_none());
+    }
+
+    #[test]
+    fn enter_copies_the_picked_field_or_the_main_one() {
+        let copy = |f: &str| Some(Action::Copy { field: f.into() });
+        let code = |f: &str| Some(Action::CopyCode { field: f.into() });
+        let pick = |f: &str| Some(f.to_owned());
+        assert_eq!(
+            what_to_copy(None, copy("password")),
+            Some(("password".into(), false))
+        );
+        assert_eq!(
+            what_to_copy(pick("username"), copy("password")),
+            Some(("username".into(), false))
+        );
+        // A 2FA secret picked gives the code, not the secret.
+        assert_eq!(
+            what_to_copy(pick("secret"), code("secret")),
+            Some(("secret".into(), true))
+        );
+        assert_eq!(
+            what_to_copy(None, code("secret")),
+            Some(("secret".into(), true))
+        );
+        assert_eq!(
+            what_to_copy(pick("label"), code("secret")),
+            Some(("label".into(), false))
+        );
+        assert_eq!(what_to_copy(None, None), None);
     }
 
     #[test]

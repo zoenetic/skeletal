@@ -74,6 +74,11 @@ pub enum Class {
     /// desktop's own shortcut handler (see [`POPUP_LAUNCHERS`]). Lists
     /// items, copies on Enter, saves one item's existing fields (M3, Q1).
     Popup,
+    /// The same installed popup, started some other way: by an editor's
+    /// click on a sealed value, a terminal or a script. Whatever started
+    /// it may watch it, so it can list and show names, but every copy or
+    /// show asks with Skeletal's prompt, and it changes nothing.
+    OpenedPopup,
     Other,
 }
 
@@ -87,9 +92,9 @@ pub struct Helpers {
 /// Programs that start the popup when you press its shortcut, by
 /// executable's file name, exactly. COSMIC runs shortcut commands itself,
 /// through `/bin/sh -c`, which execs the command, so the popup's parent
-/// is the compositor. Started any other way (a terminal, a script), the
-/// popup is nobody special and gets no values. Nix wraps programs, so
-/// the real binary is `.NAME-wrapped`.
+/// is the compositor. Started any other way (an editor, a terminal, a
+/// script), the popup is [`Class::OpenedPopup`]: every value asks. Nix
+/// wraps programs, so the real binary is `.NAME-wrapped`.
 pub const POPUP_LAUNCHERS: &[&str] = &["cosmic-comp", ".cosmic-comp-wrapped"];
 
 /// Agent programs by executable or script name.
@@ -190,8 +195,12 @@ pub fn classify(
         Class::Agent
     } else if !skel_exe.is_empty() && caller.exe == skel_exe && !caller.unreadable && !orphaned {
         Class::Terminal
-    } else if is(&helpers.popup) && launched && !caller.loader_env {
-        Class::Popup
+    } else if is(&helpers.popup) && !caller.loader_env {
+        if launched {
+            Class::Popup
+        } else {
+            Class::OpenedPopup
+        }
     } else if is(&helpers.applet) {
         Class::Helper
     } else {
@@ -230,10 +239,10 @@ mod tests {
         // Pressed the shortcut: COSMIC's sh execs it, so the parent is the
         // compositor.
         assert_eq!(c(&popup, std::slice::from_ref(&comp), false), Class::Popup);
-        // Run from a terminal or a script: nobody special.
+        // Run from an editor, a terminal or a script: every value asks.
         assert_eq!(
             c(&popup, &[shell.clone(), comp.clone()], false),
-            Class::Other
+            Class::OpenedPopup
         );
         assert_eq!(c(&popup, &[], true), Class::Other);
         // The applet's path doesn't make a popup, or the reverse.
@@ -247,13 +256,19 @@ mod tests {
         // A compositor we can't read proves nothing.
         let mut hidden = comp.clone();
         hidden.unreadable = true;
-        assert_eq!(c(&popup, &[hidden], false), Class::Other);
+        assert_eq!(c(&popup, &[hidden], false), Class::OpenedPopup);
         // A shell copied to a user's folder and named like the
         // compositor isn't it, nor is a lookalike name.
         let copy = p("/tmp/cosmic-comp", &["cosmic-comp"]);
-        assert_eq!(c(&popup, std::slice::from_ref(&copy), false), Class::Other);
+        assert_eq!(
+            c(&popup, std::slice::from_ref(&copy), false),
+            Class::OpenedPopup
+        );
         let near = p("/usr/bin/cosmic-comp.x", &["cosmic-comp.x"]);
-        assert_eq!(c(&popup, std::slice::from_ref(&near), false), Class::Other);
+        assert_eq!(
+            c(&popup, std::slice::from_ref(&near), false),
+            Class::OpenedPopup
+        );
         // Nix's wrapped compositor is.
         let nix = p(
             "/nix/store/abc-cosmic-comp/bin/.cosmic-comp-wrapped",
@@ -264,6 +279,10 @@ mod tests {
         let mut loaded = popup.clone();
         loaded.loader_env = true;
         assert_eq!(c(&loaded, std::slice::from_ref(&comp), false), Class::Other);
+        assert_eq!(
+            c(&loaded, std::slice::from_ref(&shell), false),
+            Class::Other
+        );
         // An agent above it still wins.
         let agent = p("/usr/bin/claude", &["claude"]);
         assert_eq!(c(&popup, &[comp, agent], false), Class::Agent);
@@ -550,7 +569,7 @@ pub mod run {
                     scrub: true,
                 }
             }
-            Class::Helper | Class::Popup | Class::Other => {
+            Class::Helper | Class::Popup | Class::OpenedPopup | Class::Other => {
                 Decision::Refused("only the skel command can run things".into())
             }
         }

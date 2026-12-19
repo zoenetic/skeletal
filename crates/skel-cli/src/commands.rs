@@ -258,6 +258,7 @@ pub fn get(path: &str, reveal: bool, json: bool) -> Result<()> {
         &ItemGetParams {
             path: path.clone(),
             to,
+            ask: false,
         },
         &[],
     )?;
