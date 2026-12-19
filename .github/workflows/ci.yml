@@ -82,6 +82,29 @@ jobs:
       - run: npm test
       - run: npm run build
 
+  nvim:
+    # The Neovim plugin, headless against the real skel-lsp. Neovim from
+    # its release, pinned by hash.
+    runs-on: ubuntu-latest
+    env:
+      NVIM_VERSION: v0.11.5
+      NVIM_SHA256: b2f91117be5b5ea39edd7297156dc2a4a8df4add6c95a90809a8df19e7ab6f52
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup show
+      - run: cargo build -p skel-lsp --locked
+      - run: |
+          curl -fsSL -o "$RUNNER_TEMP/nvim.tar.gz" \
+            "https://github.com/neovim/neovim/releases/download/$NVIM_VERSION/nvim-linux-x86_64.tar.gz"
+          echo "$NVIM_SHA256  $RUNNER_TEMP/nvim.tar.gz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/nvim.tar.gz" -C "$RUNNER_TEMP"
+      - working-directory: editors/nvim
+        run: |
+          timeout 120 "$RUNNER_TEMP/nvim-linux-x86_64/bin/nvim" --headless -u NONE \
+            -l test/run.lua "$GITHUB_WORKSPACE/target/debug/skel-lsp" "$(mktemp -d)"
+
   nix:
     runs-on: ubuntu-latest
     steps:
