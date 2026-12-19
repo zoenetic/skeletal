@@ -1,0 +1,15 @@
+id = "skeletal"
+name = "Skeletal"
+description = "Edit Skeletal vault files with skel-lsp: pills for sealed values, actions through Skeletal's own windows."
+version = "0.0.1"
+schema_version = 1
+authors = ["Skeletal contributors"]
+repository = "https://github.com/zoenetic/skeletal"
+
+[language_servers.skel-lsp]
+name = "skel-lsp"
+languages = ["Skeletal"]
+
+[grammars.kdl]
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-kdl"
+rev = "e8ff98a113e175b84b92ec2096820517c1e10a66"
