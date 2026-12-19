@@ -3,7 +3,6 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -162,19 +161,25 @@ fn main() {
             }
         });
     }
-    // The panel applet, installed next to us, may see state and lock.
-    // So may the language server, for file metadata (its own class).
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let helper_exes: Vec<String> = ["skel-applet", "skel-lsp"]
-        .iter()
-        .filter_map(|n| here.as_ref()?.join(n).canonicalize().ok())
-        .map(|p| p.display().to_string())
-        .collect();
+    // The panel applet, the popup and the language server, installed
+    // next to us.
+    let beside = |name: &str| -> Vec<String> {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(name)))
+            .and_then(|p| p.canonicalize().ok())
+            .map(|p| p.display().to_string())
+            .into_iter()
+            .collect()
+    };
+    let helpers = skel_core::policy::Helpers {
+        applet: beside("skel-applet"),
+        popup: beside("skel-popup"),
+        lsp: beside("skel-lsp"),
+    };
     let server = Server {
         keyholder,
-        helper_exes,
+        helpers,
         audit,
         prompter,
         refusals,
