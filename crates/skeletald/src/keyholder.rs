@@ -24,7 +24,7 @@ use crate::home::Home;
 use crate::rules;
 use crate::vault::{Me, Vault, rpc, split_path};
 use skel_core::policy::{Class, run};
-use skel_proto::methods::{EnvUseResult, RunPrepareResult};
+use skel_proto::methods::{EnvResolveResult, EnvUseResult, RunPrepareResult};
 use skel_proto::secret;
 use std::path::Path;
 
@@ -49,6 +49,9 @@ struct Unlocked {
     /// Sensitive vaults OK'd for an agent session: (session, vault id).
     /// Gone with the keys.
     sensitive_ok: std::collections::BTreeSet<((i32, u64), String)>,
+    /// Keys the shell hook's digests, so one says whether values changed
+    /// without letting anyone test a guess at them. New at each unlock.
+    hook_key: Zeroizing<[u8; 32]>,
 }
 
 #[derive(Debug)]
@@ -244,6 +247,9 @@ impl Keyholder {
             vaults.insert(id, v);
         }
         let rules = rules::Guard::new(secret.local_key(crate::rules::KEY_CONTEXT));
+        let mut hook_key = Zeroizing::new([0u8; 32]);
+        skel_core::crypto::fill_random(&mut hook_key[..])
+            .map_err(|e| rpc(Code::Internal, e.to_string()))?;
         self.unlocked = Some(Unlocked {
             me,
             vaults,
@@ -251,6 +257,7 @@ impl Keyholder {
             piped: Default::default(),
             hour: Default::default(),
             sensitive_ok: Default::default(),
+            hook_key,
         });
         Ok(())
     }
@@ -1008,6 +1015,187 @@ impl Keyholder {
         u.rules.save(&home, &r.file)
     }
 
+    /// What the shell hook would load in `repo`, from the rules in force.
+    fn shell_plan(&mut self, repo: &rules::Repo) -> Result<ShellPlan, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let r = u.rules.load(&home)?;
+        let allowed = rules::rule_for(&r.file, repo)
+            .map(|x| x.shell.clone())
+            .unwrap_or_default();
+        let mut plan = ShellPlan::default();
+        for g in rules::grants(&r.file, repo) {
+            // Only what the repo still wants; never a loader variable (W6),
+            // whatever a rules file says.
+            if !repo.config.wants.contains(&g.env) || skel_core::format::is_loader_env(&g.env) {
+                continue;
+            }
+            if r.file.sensitive.contains(&g.vault_id) {
+                plan.sensitive.push(g.env);
+            } else if allowed.contains(&g) {
+                plan.load.push(g);
+            } else {
+                plan.waiting.push(g);
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The shell hook's answer for `cwd` (CLI-4): the approved `want`s you
+    /// allowed for the shell, from the vault you allowed each from. New
+    /// names, or a name now from another vault, wait for `skel allow`
+    /// (C1, N4); sensitive vaults never load (V4, D18). `skel use` plays
+    /// no part (M9). Values are sent only when the answer changed.
+    pub fn env_resolve(&mut self, cwd: &Path, have: &str) -> Result<Resolved, RpcError> {
+        let Some(repo) = Self::repo_of(cwd)? else {
+            return Ok((EnvResolveResult::default(), None));
+        };
+        let id = Some(repo.id.clone());
+        if !self.initialised() || self.is_locked() {
+            return Ok((
+                EnvResolveResult {
+                    repo: id,
+                    digest: format!("locked:{}", repo.root.display()),
+                    locked: true,
+                    ..EnvResolveResult::default()
+                },
+                None,
+            ));
+        }
+        let plan = self.shell_plan(&repo)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut pairs: Vec<(String, Zeroizing<Vec<u8>>)> = Vec::new();
+        // One value that can't be read (item gone or no longer exported,
+        // vault gone, a NUL byte) leaves the rest loading.
+        let mut unreadable = Vec::new();
+        for g in &plan.load {
+            match want_value(u, &home, &g.env, &g.vault_id) {
+                Ok(v) if !v.contains(&0) => pairs.push((g.env.clone(), v)),
+                _ => unreadable.push(g.env.clone()),
+            }
+        }
+        let waiting: Vec<String> = plan.waiting.iter().map(|g| g.env.clone()).collect();
+        let digest = if pairs.is_empty()
+            && waiting.is_empty()
+            && plan.sensitive.is_empty()
+            && unreadable.is_empty()
+        {
+            String::new()
+        } else {
+            hook_digest(
+                &u.hook_key,
+                &repo,
+                &pairs,
+                &[&waiting, &plan.sensitive, &unreadable],
+            )
+        };
+        let changed = digest != have;
+        let values = if changed && !pairs.is_empty() {
+            Some(
+                secret::encode_pairs(pairs.iter().map(|(k, v)| (k.as_str(), &v[..]))).ok_or_else(
+                    || {
+                        rpc(
+                            Code::Invalid,
+                            "a value holds a NUL byte, so it can't go in an environment variable",
+                        )
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
+        Ok((
+            EnvResolveResult {
+                repo: id,
+                digest,
+                values: values.as_ref().map(|_| 0),
+                waiting,
+                sensitive: plan.sensitive,
+                unreadable,
+                locked: false,
+            },
+            values,
+        ))
+    }
+
+    /// What `skel allow` would allow in `cwd`: every value the hook
+    /// could load there, with the `vault/item` it comes from, to show.
+    pub fn hook_allow_plan(
+        &mut self,
+        cwd: &Path,
+    ) -> Result<Vec<(skel_core::format::HomeGrant, String)>, RpcError> {
+        let repo = Self::need_repo(cwd)?;
+        let plan = self.shell_plan(&repo)?;
+        let all: Vec<_> = plan.load.into_iter().chain(plan.waiting).collect();
+        if all.is_empty() {
+            let e = if plan.sensitive.is_empty() {
+                rpc(
+                    Code::NotFound,
+                    format!("{} has no approved values to load", repo.id),
+                )
+                .fix("approve its `want`s first: `skel allow NAME…`")
+            } else {
+                rpc(
+                    Code::Refused,
+                    format!(
+                        "{} come from sensitive vaults, which never load in a shell",
+                        plan.sensitive.join(", ")
+                    ),
+                )
+                .fix("use `skel run -- <command>` for them")
+            };
+            return Err(e);
+        }
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut out = Vec::new();
+        for g in all {
+            let (v, item) = want_item(u, &home, &g.env, &g.vault_id)?;
+            let from = format!("{}/{}", v.name, item.name);
+            out.push((g, from));
+        }
+        Ok(out)
+    }
+
+    /// Saves what `skel allow` showed as the repo's shell values, in
+    /// place of what was there.
+    pub fn hook_allow_apply(
+        &mut self,
+        cwd: &Path,
+        grants: Vec<skel_core::format::HomeGrant>,
+    ) -> Result<(), RpcError> {
+        let repo = Self::need_repo(cwd)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let mut r = u.rules.load(&home)?;
+        unchanged(&r)?;
+        rules::rule_mut(&mut r.file, &repo).shell = grants;
+        u.rules.save(&home, &r.file)
+    }
+
+    /// Stops the shell hook loading anything in `cwd`'s repo.
+    pub fn hook_deny(&mut self, cwd: &Path) -> Result<(), RpcError> {
+        let repo = Self::need_repo(cwd)?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        // Taking trust back always works, even with edits waiting for
+        // `skel agents accept`: those stay waiting, unapplied.
+        let mut r = u.rules.load(&home)?;
+        if rules::rule_for(&r.file, &repo).is_none_or(|x| x.shell.is_empty()) {
+            return Err(rpc(
+                Code::NotFound,
+                "the shell hook doesn't load anything here",
+            ));
+        }
+        rules::rule_mut(&mut r.file, &repo).shell.clear();
+        if r.changed {
+            u.rules.save_in_force(&home, &r.file)
+        } else {
+            u.rules.save(&home, &r.file)
+        }
+    }
+
     /// The repo at each folder and its agent mode, for `skel agents`: the
     /// rules are read once. None when locked, for a folder that isn't
     /// absolute, or where no repo is now.
@@ -1542,25 +1730,8 @@ impl Keyholder {
         for s in sources {
             match s {
                 run::Source::Want { name, vault_id } => {
-                    let v = u.vaults.get_mut(&vault_id).ok_or_else(|| {
-                        rpc(
-                            Code::NotFound,
-                            format!("the vault approved for {name} is gone"),
-                        )
-                    })?;
-                    v.refresh(&home)?;
-                    let it = v
-                        .items()
-                        .iter()
-                        .find(|i| i.env.as_deref() == Some(name.as_str()))
-                        .cloned()
-                        .ok_or_else(|| {
-                            rpc(
-                                Code::NotFound,
-                                format!("no item in {} is exported as {name} any more", v.name),
-                            )
-                        })?;
-                    pairs.push((name, v.open_field(&it.name, it.kind.main_field())?));
+                    let value = want_value(u, &home, &name, &vault_id)?;
+                    pairs.push((name, value));
                 }
                 run::Source::Explicit { name, path } => {
                     let (vname, item, field) = split_path(&path)?;
@@ -1601,6 +1772,101 @@ impl Keyholder {
             Some(enc),
         ))
     }
+}
+
+/// The shell hook's answer, and the values to send with it.
+pub type Resolved = (EnvResolveResult, Option<Zeroizing<Vec<u8>>>);
+
+/// What the shell hook loads in a repo, split by why.
+#[derive(Debug, Default)]
+struct ShellPlan {
+    /// Allowed for the shell, from the vault it was allowed from.
+    load: Vec<skel_core::format::HomeGrant>,
+    /// Approved for the repo but not (or not from this vault) for the
+    /// shell.
+    waiting: Vec<skel_core::format::HomeGrant>,
+    /// Names from sensitive vaults: never loaded on cd.
+    sensitive: Vec<String>,
+}
+
+/// BLAKE3 context for [`hook_digest`] (X-6: one context per use).
+const HOOK_CONTEXT: &str = "skeletal/hook-digest/v1";
+
+/// Stands for one shell hook answer: the repo's folder, names and values,
+/// and what's left out. Keyed with a key that never leaves skeletald, so
+/// a digest can't be used to test a guessed value. Every part is
+/// length-prefixed so no two answers hash alike.
+fn hook_digest(
+    key: &[u8; 32],
+    repo: &rules::Repo,
+    pairs: &[(String, Zeroizing<Vec<u8>>)],
+    left_out: &[&[String]],
+) -> String {
+    use zeroize::Zeroize;
+    let k = Zeroizing::new(blake3::derive_key(HOOK_CONTEXT, key));
+    let mut h = blake3::Hasher::new_keyed(&k);
+    let mut part = |b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    part(repo.root.as_os_str().as_encoded_bytes());
+    part(repo.id.as_bytes());
+    part(&(pairs.len() as u64).to_le_bytes());
+    for (n, v) in pairs {
+        part(n.as_bytes());
+        part(v);
+    }
+    for list in left_out {
+        part(&(list.len() as u64).to_le_bytes());
+        for n in *list {
+            part(n.as_bytes());
+        }
+    }
+    let out = h.finalize().to_hex().to_string();
+    // The hasher has taken in every value.
+    h.zeroize();
+    out
+}
+
+/// The value an approved `want` gets: the main field of the item in
+/// `vault_id` exported as `name`.
+fn want_value(
+    u: &mut Unlocked,
+    home: &Home,
+    name: &str,
+    vault_id: &str,
+) -> Result<Zeroizing<Vec<u8>>, RpcError> {
+    let (v, item) = want_item(u, home, name, vault_id)?;
+    let field = item.kind.main_field();
+    v.open_field(&item.name, field)
+}
+
+/// The vault and item an approved `want` comes from.
+fn want_item<'a>(
+    u: &'a mut Unlocked,
+    home: &Home,
+    name: &str,
+    vault_id: &str,
+) -> Result<(&'a mut Vault, skel_core::format::Item), RpcError> {
+    let v = u.vaults.get_mut(vault_id).ok_or_else(|| {
+        rpc(
+            Code::NotFound,
+            format!("the vault approved for {name} is gone"),
+        )
+    })?;
+    v.refresh(home)?;
+    let it = v
+        .items()
+        .iter()
+        .find(|i| i.env.as_deref() == Some(name))
+        .cloned()
+        .ok_or_else(|| {
+            rpc(
+                Code::NotFound,
+                format!("no item in {} is exported as {name} any more", v.name),
+            )
+        })?;
+    Ok((v, it))
 }
 
 /// A change on top of rules edited outside Skeletal would save over
