@@ -27,6 +27,7 @@ exactly the kind of agent that writes it, so these rules apply to every change
 | `skel-pick` | search and preview for the popups and `skel pick` | MIT or Apache-2.0 |
 | `skeletald` | the Skeletal service (key holder) | AGPL-3.0 |
 | `skel-cli` | the `skel` command | AGPL-3.0 |
+| `skel-lsp` | the language server for editors | AGPL-3.0 |
 
 ## Checks
 

@@ -1027,6 +1027,99 @@ pub fn ask(prompter: &dyn Prompter, show: Show) -> Result<String, RpcError> {
     }
 }
 
+/// "Accept these changes" for one vault item: what changed, by name.
+pub fn accept_item_show(peer: &Peer, path: &str, changes: Vec<String>) -> Show {
+    Show {
+        kind: Kind::Approve,
+        detail: Some("Changed outside Skeletal. Skeletal will trust it as the file has it.".into()),
+        ..confirm(
+            peer,
+            &format!("Accept these changes to {path}?"),
+            None,
+            changes,
+            vec![choice("cancel", "Cancel"), primary("accept", "Accept")],
+        )
+    }
+}
+
+/// The editor's "Set value…": skeletald's own hidden entry for one field
+/// (SPEC-005, V3). The value never passes through the editor.
+pub fn entry_show(peer: &Peer, path: &str, replacing: bool) -> Show {
+    Show {
+        version: 0,
+        id: String::new(),
+        kind: Kind::Entry,
+        title: cut(
+            &if replacing {
+                format!("New value for {path}")
+            } else {
+                format!("Value for {path}")
+            },
+            skel_proto::prompt::MAX_TITLE,
+        ),
+        detail: None,
+        command: None,
+        names: Vec::new(),
+        from: from(peer),
+        choices: vec![choice("cancel", "Cancel"), primary("save", "Save")],
+    }
+}
+
+/// The editor's "Generate now" on a field that already holds a value:
+/// replacing it takes an OK (E3).
+pub fn replace_show(peer: &Peer, path: &str) -> Show {
+    confirm(
+        peer,
+        &cut(
+            &format!("Replace the value of {path}?"),
+            skel_proto::prompt::MAX_TITLE,
+        ),
+        Some("The old value stays in its history.".into()),
+        Vec::new(),
+        vec![choice("cancel", "Cancel"), primary("replace", "Replace")],
+    )
+}
+
+/// Asks for a value. `Ok(None)` when you cancelled or closed the window;
+/// an error when it couldn't ask (no window, a bad answer).
+pub fn ask_value(
+    prompter: &dyn Prompter,
+    show: Show,
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, RpcError> {
+    match prompter.ask_value(show) {
+        Ok(Some(v)) if !v.is_empty() => Ok(Some(v)),
+        Ok(_) | Err(NoAnswer::Dismissed) => Ok(None),
+        Err(e) => Err(not_asked(e)),
+    }
+}
+
+/// Asks a yes or no. `Ok(true)` only for the `yes` choice; `Ok(false)` for
+/// anything else or a closed window; an error when it couldn't ask.
+pub fn ask_yes(prompter: &dyn Prompter, show: Show, yes: &str) -> Result<bool, RpcError> {
+    match prompter.ask(show) {
+        Ok(c) => Ok(c == yes),
+        Err(NoAnswer::Dismissed) => Ok(false),
+        Err(e) => Err(not_asked(e)),
+    }
+}
+
+/// A prompt that never got an answer from you.
+fn not_asked(e: NoAnswer) -> RpcError {
+    match e {
+        NoAnswer::Invalid(why) => rpc(Code::Invalid, format!("can't show that in a prompt: {why}")),
+        NoAnswer::Mismatch(_) => {
+            eprintln!("skeletald: {e}");
+            rpc(Code::Refused, "the prompt's answer didn't match")
+        }
+        NoAnswer::Unavailable(why) => rpc(
+            Code::Refused,
+            format!("Skeletal's own window couldn't open ({why})"),
+        )
+        .fix("run it again from your desktop session"),
+        NoAnswer::Dismissed => rpc(Code::Refused, "not approved"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

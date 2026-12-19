@@ -7,6 +7,11 @@
 //!
 //! Focus starts on the first choice, which is always the safe one, so
 //! Enter on a prompt you didn't expect does nothing harmful.
+//!
+//! An entry prompt (`Kind::Entry`, "Set value…" in an editor) also has a
+//! hidden text field. What is typed there goes back to skeletald by file
+//! descriptor with the save choice, never in a message, and Save takes a
+//! pointer press like any approval.
 
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +21,7 @@ use cosmic::widget::{self, button, text};
 use cosmic::{ApplicationExt, Element, cosmic_theme, executor};
 use skel_proto::Conn;
 use skel_proto::prompt::{Kind, Show, client};
+use skel_proto::zeroize::Zeroizing;
 
 /// Window size: fixed, so tiling floats it. The width is libcosmic's
 /// dialog width.
@@ -86,7 +92,11 @@ fn height(show: &Show) -> f32 {
     const MONO_LINE: f32 = 20.;
     const CAPTION: f32 = 17.;
     const BUTTONS: f32 = 32. + 32.; // space_l gap, then space_l buttons
+    const FIELD: f32 = 32.; // a text input, then space_s above it
     let mut text = TITLE + GAP + CAPTION;
+    if show.kind == Kind::Entry {
+        text += GAP + FIELD;
+    }
     if let Some(d) = &show.detail {
         text += BODY_LINE * lines(d, BODY);
     }
@@ -121,7 +131,8 @@ struct Pending {
 #[derive(Clone)]
 struct Flags(Arc<Mutex<Option<Pending>>>);
 
-#[derive(Debug, Clone)]
+// `Debug` by hand: `Typed` holds what you typed, which never prints.
+#[derive(Clone)]
 enum Message {
     Choose(usize),
     Close,
@@ -131,6 +142,24 @@ enum Message {
     Key,
     /// Whether the safe choice had focus when Enter was pressed.
     KeyOnSafe(bool),
+    /// The hidden field changed (entry prompts only).
+    Typed(String),
+    /// Show or hide what's in the field.
+    Reveal,
+}
+
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Message::Choose(i) => write!(f, "Choose({i})"),
+            Message::Close => f.write_str("Close"),
+            Message::Focused => f.write_str("Focused"),
+            Message::Key => f.write_str("Key"),
+            Message::KeyOnSafe(on) => write!(f, "KeyOnSafe({on})"),
+            Message::Typed(_) => f.write_str("Typed(..)"),
+            Message::Reveal => f.write_str("Reveal"),
+        }
+    }
 }
 
 struct Prompt {
@@ -141,6 +170,14 @@ struct Prompt {
     first: widget::Id,
     /// A key tried to press a choice that needs a click: say so.
     hint: bool,
+    /// The hidden field (entry prompts only) and its id. Each new text
+    /// wipes the one before (libcosmic's text input keeps its own copy,
+    /// which this program can't wipe: it goes when the process exits,
+    /// right after the answer).
+    value: Zeroizing<String>,
+    field: widget::Id,
+    /// Whether the field shows what's typed (it starts hidden).
+    shown: bool,
 }
 
 impl cosmic::Application for Prompt {
@@ -174,15 +211,19 @@ impl cosmic::Application for Prompt {
             conn: Some(p.conn),
             first: first.clone(),
             hint: false,
+            value: Zeroizing::new(String::new()),
+            field: widget::Id::unique(),
+            shown: false,
         };
         let title = match app.show.kind {
             Kind::Confirm => "Skeletal",
             Kind::Approve => "Skeletal: approve",
+            Kind::Entry => "Skeletal: set a value",
         };
         // A dialog has no title bar: the window is all dialog, as in
         // COSMIC's own. The title still names it in the window switcher.
         app.core.window.show_headerbar = false;
-        let mut tasks = vec![button::focus(first)];
+        let mut tasks = vec![app.start_focus()];
         if let Some(id) = app.core.main_window_id() {
             tasks.push(app.set_window_title(title.into(), id));
             // Ask for keyboard focus, so the prompt can be answered without
@@ -207,16 +248,47 @@ impl cosmic::Application for Prompt {
                     eprintln!("skel-prompt: no such choice");
                     std::process::exit(1);
                 };
-                if let Err(e) = client::answer(&mut conn, &self.show, &self.hash, &c.id) {
+                // An entry prompt's save choice sends the value with it (and
+                // never sends an empty one: the button is off until then).
+                let entry = self.show.kind == Kind::Entry && i == 1;
+                if entry && self.value.is_empty() {
+                    self.conn = Some(conn);
+                    return Task::none();
+                }
+                let sent = if entry {
+                    client::answer_value(
+                        &mut conn,
+                        &self.show,
+                        &self.hash,
+                        &c.id,
+                        self.value.as_bytes(),
+                    )
+                } else {
+                    client::answer(&mut conn, &self.show, &self.hash, &c.id)
+                };
+                if let Err(e) = sent {
                     eprintln!("skel-prompt: couldn't send the answer ({})", e.kind());
                     std::process::exit(1);
                 }
+                // Exit right away: that ends the copies this program can't
+                // wipe (the text input's own). While it runs, other
+                // programs can't read its memory (non-dumpable, see
+                // `main`).
                 std::process::exit(0);
+            }
+            Message::Typed(v) => {
+                self.value = Zeroizing::new(v);
+                Task::none()
+            }
+            Message::Reveal => {
+                self.shown = !self.shown;
+                Task::none()
             }
             Message::Close => std::process::exit(0),
             // Each time the window gets focus, it lands on the safe choice,
             // so Enter after switching back never picks a risky one.
-            Message::Focused => button::focus(self.first.clone()),
+            // (On an entry prompt it lands on the field instead.)
+            Message::Focused => self.start_focus(),
             // A key press on the safe choice answers it (see `view`); on
             // any other, nothing happens, so explain why.
             Message::Key => {
@@ -284,6 +356,21 @@ impl cosmic::Application for Prompt {
                 .push(widget::space::vertical().height(space_s))
                 .push(text::monotext(s.names.join("  ")));
         }
+        if s.kind == Kind::Entry {
+            // Typing and pasting work; copying out of it doesn't while it's
+            // hidden. Enter here does nothing: Save takes a click.
+            let field = widget::secure_input(
+                "Value",
+                self.value.as_str(),
+                Some(Message::Reveal),
+                !self.shown,
+            )
+            .id(self.field.clone())
+            .on_input(Message::Typed);
+            col = col
+                .push(widget::space::vertical().height(space_s))
+                .push(field);
+        }
         col = col
             .push(widget::space::vertical().height(space_s))
             .push(text::caption(s.from.as_str()));
@@ -324,7 +411,10 @@ impl cosmic::Application for Prompt {
             // reader's "click"): libcosmic sends both to `on_press`. Every
             // other choice needs a pointer press (`on_press_down`), since
             // other programs can type into this window (Q1).
-            let b = if look.keys {
+            let empty = s.kind == Kind::Entry && i == 1 && self.value.is_empty();
+            let b = if empty {
+                b
+            } else if look.keys {
                 b.on_press(Message::Choose(i))
             } else {
                 b.on_press_down(Message::Choose(i))
@@ -334,7 +424,10 @@ impl cosmic::Application for Prompt {
                 buttons = buttons.push(widget::space::horizontal());
                 if self.hint {
                     buttons = buttons
-                        .push(text::caption("Click to approve"))
+                        .push(text::caption(match s.kind {
+                            Kind::Entry => "Click to save",
+                            _ => "Click to approve",
+                        }))
                         .push(widget::space::horizontal().width(Length::Fixed(space_xxs.into())));
                 }
             }
@@ -352,6 +445,17 @@ impl cosmic::Application for Prompt {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+}
+
+impl Prompt {
+    /// Where focus goes when the window opens or comes back: the field on
+    /// an entry prompt, the safe choice otherwise.
+    fn start_focus(&self) -> Task<Message> {
+        match self.show.kind {
+            Kind::Entry => widget::text_input::focus(self.field.clone()),
+            _ => button::focus(self.first.clone()),
+        }
     }
 }
 
@@ -466,5 +570,25 @@ mod tests {
         let tall = height(&show("x\n".repeat(8)));
         assert!(tall > short);
         assert_eq!(height(&show("x\n".repeat(200))), MAX_HEIGHT);
+    }
+
+    #[test]
+    fn an_entry_prompt_makes_room_for_its_field() {
+        let mut show = Show {
+            version: skel_proto::prompt::VERSION,
+            id: "p1".into(),
+            kind: Kind::Confirm,
+            title: "Value for work/api".into(),
+            detail: None,
+            command: None,
+            names: vec![],
+            from: "skel-lsp".into(),
+            choices: vec![choice("cancel", false, false), choice("save", true, false)],
+        };
+        let plain = height(&show);
+        show.kind = Kind::Entry;
+        assert_eq!(height(&show), plain + 16. + 32.);
+        // Save is never reachable by keys.
+        assert!(!looks(&show.choices)[1].keys);
     }
 }

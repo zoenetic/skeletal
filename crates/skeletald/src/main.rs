@@ -161,7 +161,8 @@ fn main() {
             }
         });
     }
-    // The panel applet and the popup, installed next to us.
+    // The panel applet, the popup and the language server, installed
+    // next to us.
     let beside = |name: &str| -> Vec<String> {
         std::env::current_exe()
             .ok()
@@ -174,6 +175,7 @@ fn main() {
     let helpers = skel_core::policy::Helpers {
         applet: beside("skel-applet"),
         popup: beside("skel-popup"),
+        lsp: beside("skel-lsp"),
     };
     let server = Server {
         keyholder,

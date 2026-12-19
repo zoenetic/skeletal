@@ -40,7 +40,7 @@ pub struct Server {
     pub drop_pending: Arc<std::sync::atomic::AtomicBool>,
     /// The installed `skel` binary: callers running it are `terminal`.
     pub skel_exe: String,
-    /// Installed paths of Skeletal's desktop helpers (the panel applet).
+    /// Installed paths of Skeletal's desktop helpers and language server.
     pub helpers: skel_core::policy::Helpers,
     pub uid: u32,
     /// Tests only: pretend every caller is this class.
@@ -86,6 +86,7 @@ fn class_of(c: Class) -> CallerClass {
         Class::Terminal => CallerClass::Terminal,
         Class::Agent => CallerClass::Agent,
         Class::Helper => CallerClass::Helper,
+        Class::Lsp => CallerClass::Lsp,
         Class::Popup => CallerClass::Popup,
         Class::Other => CallerClass::Other,
     }
@@ -141,6 +142,11 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         Class::Agent => matches!(method, "hello" | "status" | "run.prepare"),
         // The panel applet: state and the Lock button, never values.
         Class::Helper => matches!(method, "hello" | "status" | "lock" | "applet.state"),
+        // V3: the language server gets metadata only.
+        Class::Lsp => matches!(
+            method,
+            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved" | "doc.accept"
+        ),
         // The search popup: lists, copies and shows (gestures decide
         // which ask), and saves one item's existing fields (M3 Q1, D38).
         Class::Popup => matches!(
@@ -360,6 +366,13 @@ impl Server {
                 _ => {}
             }
         }
+        // It asks with no lock held, so it takes the lock itself.
+        if req.method == DocSeal::NAME {
+            return self.doc_seal(peer, req);
+        }
+        if req.method == DocAccept::NAME {
+            return self.doc_accept(peer, req);
+        }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::apply_pending(&mut *kh, &self.drop_pending);
         match req.method.as_str() {
@@ -431,6 +444,14 @@ impl Server {
             VaultList::NAME => {
                 let _: Empty = req.params()?;
                 ok(id, &kh.vaults()?)
+            }
+            DocSaved::NAME => {
+                let p: DocSavedParams = req.params()?;
+                ok(id, &kh.doc_saved(&p.vault)?)
+            }
+            DocMetaGet::NAME => {
+                let p: DocMetaParams = req.params()?;
+                ok(id, &kh.doc_meta(&p.vault)?)
             }
             ItemList::NAME => {
                 let p: ItemListParams = req.params()?;
@@ -835,12 +856,93 @@ fn agent_name(e: &skel_core::audit::Entry) -> String {
     }
 }
 
-/// Calls too routine to log when they succeed.
+/// Allowed calls not written to the audit log (refusals always are).
+/// `doc.meta` runs on every open and save in an editor and gives names
+/// and ages only: a deliberate exception, written into SPEC-003's Audit
+/// section for Oz to confirm.
 fn quiet(method: &str) -> bool {
-    matches!(method, "hello" | "status")
+    matches!(method, "hello" | "status" | "doc.meta")
 }
 
 impl Server {
+    /// "Accept these changes": check, ask with no lock held, then accept
+    /// only if the file is still what was shown.
+    fn doc_accept(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {
+        let id = req.id;
+        {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            crate::session::apply_pending(&mut *kh, &self.drop_pending);
+        }
+        let p: DocAcceptParams = req.params()?;
+        let (vault, changes, shown) = {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            kh.doc_accept_check(&p)?
+        };
+        let Some(changes) = changes else {
+            return ok(id, &DocAcceptResult { accepted: true });
+        };
+        let path = format!("{vault}/{}", p.item);
+        if !crate::gesture::ask_yes(
+            &*self.prompter,
+            crate::gesture::accept_item_show(peer, &path, changes),
+            "accept",
+        )? {
+            return ok(id, &DocAcceptResult { accepted: false });
+        }
+        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        kh.doc_accept(&p, &shown)?;
+        ok(id, &DocAcceptResult { accepted: true })
+    }
+
+    /// `doc.seal`: check, ask (the hidden entry, or the replace OK) with no
+    /// lock held, then seal.
+    fn doc_seal(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {
+        let id = req.id;
+        {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            crate::session::apply_pending(&mut *kh, &self.drop_pending);
+        }
+        let p: DocSealParams = req.params()?;
+        // Check first, then ask with no lock held, then seal.
+        let (vault, has_value, recipe) = {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            kh.doc_seal_check(&p)?
+        };
+        let path = format!("{vault}/{}#{}", p.item, p.field);
+        let cancelled = || ok(id, &DocSealResult { sealed: None });
+        let value = match p.how {
+            SealHow::Set => {
+                let show = crate::gesture::entry_show(peer, &path, has_value);
+                match crate::gesture::ask_value(&*self.prompter, show)? {
+                    Some(v) => v,
+                    None => return cancelled(),
+                }
+            }
+            SealHow::Generate => {
+                if has_value
+                    && !crate::gesture::ask_yes(
+                        &*self.prompter,
+                        crate::gesture::replace_show(peer, &path),
+                        "replace",
+                    )?
+                {
+                    return cancelled();
+                }
+                let r = recipe.unwrap_or_default();
+                let v = skel_core::generate::generate(&r)
+                    .map_err(|e| rpc(Code::Invalid, e.to_string()))?;
+                Zeroizing::new(v.as_bytes().to_vec())
+            }
+        };
+        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        ok(
+            id,
+            &DocSealResult {
+                sealed: Some(kh.doc_seal(&p, &value, has_value)?),
+            },
+        )
+    }
+
     /// Writes the call's audit entry, plus one line on stderr for the
     /// journal. Who, what, allowed or refused; never values (T7, X-5).
     fn record(

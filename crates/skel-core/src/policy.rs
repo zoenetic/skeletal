@@ -70,6 +70,9 @@ pub enum Class {
     /// One of Skeletal's own desktop helpers (the panel applet), started
     /// from its installed path. Sees state and can lock; never values.
     Helper,
+    /// The language server (`skel-lsp`), started from its installed path
+    /// by an editor. Gets file metadata only, never values (V3).
+    Lsp,
     /// Skeletal's search popup, from its installed path, started by the
     /// desktop's own shortcut handler (see [`POPUP_LAUNCHERS`]). Lists
     /// items, copies on Enter, saves one item's existing fields (M3, Q1).
@@ -82,6 +85,8 @@ pub enum Class {
 pub struct Helpers {
     pub applet: Vec<String>,
     pub popup: Vec<String>,
+    /// The language server, `skel-lsp`.
+    pub lsp: Vec<String>,
 }
 
 /// Programs that start the popup when you press its shortcut, by
@@ -168,7 +173,8 @@ pub fn is_agent_program(p: &Proc) -> bool {
 
 /// `caller` is the connecting process, `ancestors` its parents up to init.
 /// `orphaned`: the caller's parent is init or a user service manager.
-/// `helpers`: installed paths of Skeletal's desktop helpers.
+/// `helpers`: installed paths of Skeletal's desktop helpers and its
+/// language server (`skel-lsp`, which gets its own class).
 pub fn classify(
     caller: &Proc,
     ancestors: &[Proc],
@@ -194,6 +200,8 @@ pub fn classify(
         Class::Popup
     } else if is(&helpers.applet) {
         Class::Helper
+    } else if is(&helpers.lsp) {
+        Class::Lsp
     } else {
         Class::Other
     }
@@ -222,6 +230,7 @@ mod tests {
         let helpers = Helpers {
             applet: vec!["/opt/skel/skel-applet".to_string()],
             popup: vec!["/opt/skel/skel-popup".to_string()],
+            lsp: vec![],
         };
         let popup = p("/opt/skel/skel-popup", &["skel-popup"]);
         let comp = p("/usr/bin/cosmic-comp", &["cosmic-comp"]);
@@ -274,6 +283,7 @@ mod tests {
         let helpers = Helpers {
             applet: vec!["/usr/libexec/skel-applet".to_string()],
             popup: vec![],
+            lsp: vec!["/usr/libexec/skel-lsp".to_string()],
         };
         let applet = p("/usr/libexec/skel-applet", &["skel-applet"]);
         let panel = p("/usr/bin/cosmic-panel", &["cosmic-panel"]);
@@ -285,6 +295,13 @@ mod tests {
         // Started by an agent, it's the agent.
         let agent = p("/usr/bin/claude", &["claude"]);
         assert_eq!(c(&applet, std::slice::from_ref(&agent)), Class::Agent);
+        // The language server has its own class, from its installed path.
+        let lsp = p("/usr/libexec/skel-lsp", &["skel-lsp"]);
+        let editor = p("/usr/bin/nvim", &["nvim"]);
+        assert_eq!(c(&lsp, std::slice::from_ref(&editor)), Class::Lsp);
+        assert_eq!(c(&lsp, std::slice::from_ref(&agent)), Class::Agent);
+        let fake = p("/tmp/skel-lsp", &["skel-lsp"]);
+        assert_eq!(c(&fake, std::slice::from_ref(&editor)), Class::Other);
         let mut hidden = applet.clone();
         hidden.unreadable = true;
         assert_eq!(c(&hidden, std::slice::from_ref(&panel)), Class::Other);
@@ -550,7 +567,7 @@ pub mod run {
                     scrub: true,
                 }
             }
-            Class::Helper | Class::Popup | Class::Other => {
+            Class::Helper | Class::Lsp | Class::Popup | Class::Other => {
                 Decision::Refused("only the skel command can run things".into())
             }
         }

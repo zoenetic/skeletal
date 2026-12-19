@@ -294,7 +294,7 @@ pub struct WriteResult {
 
 method!(ItemPut, "item.put", ItemPutParams, WriteResult);
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeParams {
     #[serde(default)]
@@ -305,6 +305,12 @@ pub struct RecipeParams {
     /// Passphrase of this many words instead of characters.
     #[serde(default)]
     pub words: Option<u32>,
+    /// Between passphrase words.
+    #[serde(default)]
+    pub separator: Option<String>,
+    /// Characters never used.
+    #[serde(default)]
+    pub exclude: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -701,3 +707,135 @@ pub struct AgentActivity {
 }
 
 method!(AppletStateGet, "applet.state", Empty, AppletState);
+
+// The language server (SPEC-005, V3): names, ages and counts for one
+// vault file; never a value, and never a value's length (E6).
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocMetaParams {
+    /// The vault id from the file's `vault` node.
+    pub vault: String,
+}
+
+/// When and where a sealed field was last set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocField {
+    pub item: String,
+    pub field: String,
+    pub version: u32,
+    /// Unix seconds.
+    pub time: i64,
+    pub device: String,
+    /// Versions kept, the current one included.
+    pub versions: u32,
+}
+
+/// An item `(ref)` completion may offer: names only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocRef {
+    pub vault: String,
+    pub item: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocMeta {
+    /// The vault is one of yours. When false, nothing else is filled in
+    /// (a fresh clone, or a vault from elsewhere: parse-only).
+    pub known: bool,
+    pub name: Option<String>,
+    pub sensitive: bool,
+    pub fields: Vec<DocField>,
+    /// Items edited outside Skeletal (MAC mismatch).
+    pub flagged: Vec<String>,
+    /// Every item in your vaults, for `(ref)` completion.
+    pub refs: Vec<DocRef>,
+}
+
+method!(DocMetaGet, "doc.meta", DocMetaParams, DocMeta);
+
+/// How `doc.seal` gets the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SealHow {
+    /// Typed or pasted into skeletald's own entry prompt.
+    Set,
+    /// Made from a recipe; a prompt only to replace a value (E3).
+    Generate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSealParams {
+    /// The vault id from the file.
+    pub vault: String,
+    pub item: String,
+    /// The item's type as the file says, for a new item.
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub field: String,
+    pub how: SealHow,
+    /// For `generate`: the recipe in the editor, which may not be saved.
+    #[serde(default)]
+    pub recipe: Option<RecipeParams>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSealResult {
+    /// The `skeletal:v1:…` text to put in the file as `(sealed)"…"`. Bound
+    /// to the vault, item, type and field; recorded when the file is
+    /// saved. `None`: you cancelled in the prompt, and nothing changed.
+    #[serde(default)]
+    pub sealed: Option<String>,
+}
+
+// Seals a new value for the editor (SPEC-005 section 4, V3). The value
+// never passes through the editor: skeletald asks for it itself.
+method!(DocSeal, "doc.seal", DocSealParams, DocSealResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSavedParams {
+    /// The vault id; skeletald reads the file itself.
+    pub vault: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocSavedResult {
+    /// Items whose changes were recorded.
+    pub recorded: Vec<String>,
+    /// Items with changes that need "Accept these changes" (E1).
+    pub waiting: Vec<String>,
+}
+
+// The editor saved a vault file: record what this session sealed and the
+// plain edits that need no gesture (E1). Everything else stays flagged.
+method!(DocSaved, "doc.saved", DocSavedParams, DocSavedResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocAcceptParams {
+    /// The vault id from the file.
+    pub vault: String,
+    /// One item edited outside Skeletal.
+    pub item: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocAcceptResult {
+    /// False: you said no in the prompt, and nothing changed.
+    pub accepted: bool,
+}
+
+// "Accept these changes" (SPEC-005 section 3, E1): Skeletal's own prompt
+// lists what changed; yes trusts the item as the saved file has it.
+method!(DocAccept, "doc.accept", DocAcceptParams, DocAcceptResult);

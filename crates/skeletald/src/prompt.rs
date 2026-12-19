@@ -19,7 +19,8 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use skel_proto::Conn;
-use skel_proto::prompt::{Answer, Show, VERSION, shown_hash};
+use skel_proto::prompt::{Answer, Kind, Show, VERSION, shown_hash};
+use zeroize::Zeroizing;
 
 /// How long a prompt may stay open before it counts as "no". A deadline
 /// for the whole exchange, not per read.
@@ -56,9 +57,21 @@ impl std::fmt::Display for NoAnswer {
 }
 
 /// Shows a prompt and returns the id of the choice made.
+/// A value typed into an entry prompt.
+type Value = Zeroizing<Vec<u8>>;
+
 pub trait Prompter: Send + Sync + std::fmt::Debug {
     /// `show.id` and `show.version` are filled in by the prompter.
     fn ask(&self, show: Show) -> Result<String, NoAnswer>;
+
+    /// Shows a [`Kind::Entry`] prompt and returns the value typed, or
+    /// `None` when cancelled. Prompters that can't take a value say so.
+    fn ask_value(&self, show: Show) -> Result<Option<Zeroizing<Vec<u8>>>, NoAnswer> {
+        let _ = show;
+        Err(NoAnswer::Unavailable(
+            "this prompt can't take a value".into(),
+        ))
+    }
 }
 
 /// The real one: a separate program on a private socket pair.
@@ -201,7 +214,34 @@ pub fn accept(sent: &[u8], show: &Show, answer: &[u8]) -> Result<String, NoAnswe
 }
 
 impl Prompter for ProcessPrompter {
-    fn ask(&self, mut show: Show) -> Result<String, NoAnswer> {
+    fn ask(&self, show: Show) -> Result<String, NoAnswer> {
+        if show.kind == Kind::Entry {
+            return Err(NoAnswer::Invalid("an entry prompt goes through ask_value"));
+        }
+        self.exchange(show).map(|(c, _)| c)
+    }
+
+    fn ask_value(&self, show: Show) -> Result<Option<Zeroizing<Vec<u8>>>, NoAnswer> {
+        if show.kind != Kind::Entry {
+            return Err(NoAnswer::Invalid("ask_value needs an entry prompt"));
+        }
+        let save = show.choices.get(1).map(|c| c.id.clone());
+        let (choice, value) = self.exchange(show)?;
+        if Some(&choice) == save.as_ref() {
+            value
+                .map(Some)
+                .ok_or(NoAnswer::Mismatch("a save with no value"))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+impl ProcessPrompter {
+    /// One prompt: show it, read one answer, check it. An entry prompt's
+    /// save comes with exactly one fd holding the value; nothing else
+    /// carries fds.
+    fn exchange(&self, mut show: Show) -> Result<(String, Option<Value>), NoAnswer> {
         use std::sync::atomic::Ordering;
         let ahead = self.queued.fetch_add(1, Ordering::SeqCst);
         let _queued = Queued(&self.queued);
@@ -239,10 +279,34 @@ impl Prompter for ProcessPrompter {
             // find out whether it ever started.
             _ => return Err(gone(&mut child)),
         };
-        if conn.take_fds(1).is_ok() {
-            return Err(NoAnswer::Mismatch("an answer never carries fds"));
+        let choice = accept(&sent, &show, &body)?;
+        let wants_value =
+            show.kind == Kind::Entry && show.choices.get(1).is_some_and(|c| c.id == choice);
+        let promised = serde_json::from_slice::<Answer>(&body)
+            .ok()
+            .and_then(|a| a.value);
+        if !wants_value {
+            if promised.is_some() || conn.take_fds(1).is_ok() {
+                return Err(NoAnswer::Mismatch("an answer never carries fds"));
+            }
+            return Ok((choice, None));
         }
-        accept(&sent, &show, &body)
+        if promised != Some(0) {
+            return Err(NoAnswer::Mismatch("a save with no value"));
+        }
+        let fds = conn
+            .take_fds(1)
+            .map_err(|_| NoAnswer::Mismatch("a save with no value"))?;
+        if conn.take_fds(1).is_ok() {
+            return Err(NoAnswer::Mismatch("an answer carries one value"));
+        }
+        let fd = fds
+            .into_iter()
+            .next()
+            .ok_or(NoAnswer::Mismatch("a save with no value"))?;
+        let value = skel_proto::secret::from_fd(&fd)
+            .map_err(|_| NoAnswer::Mismatch("the value couldn't be read"))?;
+        Ok((choice, Some(value)))
     }
 }
 
@@ -310,6 +374,7 @@ mod tests {
             "withfd" => {
                 let a = Answer {
                     version: VERSION,
+                    value: None,
                     id: s.id.clone(),
                     shown: hash,
                     choice: "purge".into(),
@@ -323,6 +388,7 @@ mod tests {
                 // read timeout.
                 let a = Answer {
                     version: VERSION,
+                    value: None,
                     id: s.id.clone(),
                     shown: hash,
                     choice: "purge".into(),
@@ -349,8 +415,51 @@ mod tests {
                 other.id = "someone-else".into();
                 client::answer(&mut conn, &other, &hash, "purge").unwrap();
             }
+            "entry" => client::answer_value(&mut conn, &s, &hash, "save", b"typed").unwrap(),
+            // A save without the value, or a cancel that sends one.
+            "entry-nofd" => client::answer(&mut conn, &s, &hash, "save").unwrap(),
+            "entry-cancelfd" => {
+                client::answer_value(&mut conn, &s, &hash, "cancel", b"typed").unwrap();
+            }
             choice => client::answer(&mut conn, &s, &hash, choice).unwrap(),
         }
+    }
+
+    fn entry() -> Show {
+        let mut s = show();
+        s.kind = Kind::Entry;
+        s.title = "Value for work/stripe#value".into();
+        s.choices[1] = Choice {
+            id: "save".into(),
+            label: "Save".into(),
+            primary: true,
+            danger: false,
+        };
+        s
+    }
+
+    #[test]
+    fn entry_values_come_by_fd_with_save_only() {
+        let v = prompter("entry").ask_value(entry()).unwrap();
+        assert_eq!(v.as_deref().map(Vec::as_slice), Some(&b"typed"[..]));
+        assert_eq!(prompter("cancel").ask_value(entry()), Ok(None));
+        assert!(matches!(
+            prompter("entry-nofd").ask_value(entry()),
+            Err(NoAnswer::Mismatch(_))
+        ));
+        assert!(matches!(
+            prompter("entry-cancelfd").ask_value(entry()),
+            Err(NoAnswer::Mismatch(_))
+        ));
+        // The kinds don't mix.
+        assert!(matches!(
+            prompter("save").ask(entry()),
+            Err(NoAnswer::Invalid(_))
+        ));
+        assert!(matches!(
+            prompter("purge").ask_value(show()),
+            Err(NoAnswer::Invalid(_))
+        ));
     }
 
     fn prompter(mode: &str) -> ProcessPrompter {
@@ -455,6 +564,7 @@ mod tests {
         let good = |choice: &str, id: &str, shown: &str| {
             serde_json::to_vec(&Answer {
                 version: VERSION,
+                value: None,
                 id: id.into(),
                 shown: shown.into(),
                 choice: choice.into(),
