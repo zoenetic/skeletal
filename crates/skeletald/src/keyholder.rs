@@ -24,7 +24,7 @@ use crate::home::Home;
 use crate::rules;
 use crate::vault::{Me, Vault, rpc, split_path};
 use skel_core::policy::{Class, run};
-use skel_proto::methods::{EnvUseResult, RunPrepareResult};
+use skel_proto::methods::{DocField, DocMeta, DocRef, EnvUseResult, RunPrepareResult};
 use skel_proto::secret;
 use std::path::Path;
 
@@ -281,6 +281,67 @@ impl Keyholder {
             });
         }
         Ok(out)
+    }
+
+    /// Metadata for the language server: when each sealed field was set,
+    /// on which device, how many versions are kept, flagged items, and the
+    /// names `(ref)` completion offers. Never a value or its length (V3, E6).
+    pub fn doc_meta(&mut self, vault_id: &str) -> Result<DocMeta, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let sensitive = u.rules.load(&home)?.file.sensitive;
+        let mut meta = DocMeta {
+            known: false,
+            name: None,
+            sensitive: false,
+            fields: Vec::new(),
+            flagged: Vec::new(),
+            refs: Vec::new(),
+        };
+        // An id that isn't one of your vaults (a fresh clone, someone
+        // else's file) learns nothing, not even your other vaults' names.
+        let Some(this) = u.vaults.values_mut().find(|v| v.id == vault_id) else {
+            return Ok(meta);
+        };
+        this.refresh(&home)?;
+        meta.known = true;
+        meta.name = Some(this.name.clone());
+        meta.sensitive = sensitive.contains(&this.id);
+        meta.flagged = this.flagged.iter().cloned().collect();
+        for it in this.items() {
+            for f in &it.fields {
+                let key = format!("{}#{}", it.name, f.name);
+                let Some(&version) = this.state.versions.get(&key) else {
+                    continue;
+                };
+                let (time, device) = this.write_info(&key, version);
+                let kept = this.history.versions(&it.name, &f.name).len() as u32 + 1;
+                meta.fields.push(DocField {
+                    item: it.name.clone(),
+                    field: f.name.clone(),
+                    version,
+                    time,
+                    device,
+                    versions: kept,
+                });
+            }
+        }
+        // `(ref)` targets: names only, never from a sensitive vault other
+        // than this one. A vault that won't load is left out, not fatal.
+        for v in u.vaults.values_mut() {
+            if v.id != vault_id && (sensitive.contains(&v.id) || v.refresh(&home).is_err()) {
+                continue;
+            }
+            for it in v.items() {
+                meta.refs.push(DocRef {
+                    vault: v.name.clone(),
+                    item: it.name.clone(),
+                    item_type: it.kind.as_str().to_owned(),
+                    fields: it.fields.iter().map(|f| f.name.clone()).collect(),
+                });
+            }
+        }
+        Ok(meta)
     }
 
     /// Runs `f` on the named vault, refreshed from disk first.

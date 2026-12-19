@@ -24,6 +24,11 @@ pub enum Context {
     },
     /// Inside `sets="…"` of a `generate` line.
     CharSets,
+    /// Inside a `(ref)"…"` string that starts at this byte offset (just
+    /// after the opening quote).
+    Ref {
+        start: usize,
+    },
     Nothing,
 }
 
@@ -49,6 +54,9 @@ pub fn context(text: &str, offset: usize) -> Context {
     let mut i = 0;
     // Inside a string at the cursor: the property key it belongs to.
     let mut open_string: Option<Option<String>> = None;
+    // Offset just after a `(type)` annotation, and the type.
+    let mut typed: Option<(usize, String)> = None;
+    let mut ref_start = None;
 
     let end_word = |word: &mut String, words: &mut Vec<String>| {
         if !word.is_empty() {
@@ -82,6 +90,7 @@ pub fn context(text: &str, offset: usize) -> Context {
                     end_word(&mut word, &mut words);
                     None
                 };
+                let is_ref = typed.as_ref().is_some_and(|(at, t)| *at == i && t == "ref");
                 i += 1;
                 let start = i;
                 let mut closed = false;
@@ -96,6 +105,9 @@ pub fn context(text: &str, offset: usize) -> Context {
                     }
                 }
                 if !closed {
+                    if is_ref {
+                        ref_start = Some(start);
+                    }
                     open_string = Some(key);
                     break;
                 }
@@ -135,9 +147,12 @@ pub fn context(text: &str, offset: usize) -> Context {
             _ => {
                 // Type annotations like (sealed) are skipped.
                 if c == b'(' {
+                    let from = i + 1;
                     while i < b.len() && b[i] != b')' {
                         i += 1;
                     }
+                    let ty = before.get(from..i).unwrap_or("").to_owned();
+                    typed = Some((i + 1, ty));
                 } else if let Some(ch) = before[i..].chars().next() {
                     word.push(ch);
                     i += ch.len_utf8();
@@ -151,6 +166,9 @@ pub fn context(text: &str, offset: usize) -> Context {
     // A half-typed first word counts as the line's start: the editor
     // filters the list by it.
     let line_start = words.is_empty();
+    if let Some(start) = ref_start {
+        return Context::Ref { start };
+    }
     if let Some(key) = open_string {
         let on_generate = words.first().is_some_and(|w| w == "generate");
         return if on_generate && key.as_deref() == Some("sets") {
@@ -272,7 +290,7 @@ pub fn items(kind: Option<FileKind>, cx: &Context) -> Vec<CompletionItem> {
             ..Default::default()
         })
         .collect(),
-        Context::Nothing => Vec::new(),
+        Context::Ref { .. } | Context::Nothing => Vec::new(),
     }
 }
 
@@ -335,6 +353,11 @@ mod tests {
         );
         assert_eq!(at("login \"x\" {\n    username |"), Context::Nothing);
         assert_eq!(at("login \"x|"), Context::Nothing);
+        assert_eq!(
+            at("env \"x\" {\n    value (ref)\"personal/gi|"),
+            Context::Ref { start: 26 }
+        );
+        assert_eq!(at("env \"x\" {\n    value (sealed)\"ab|"), Context::Nothing);
     }
 
     #[test]

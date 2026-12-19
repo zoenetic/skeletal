@@ -2,27 +2,35 @@
 //! documents. Nothing here logs, stores or forwards document text (E5).
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
-use lsp_server::{Connection, ErrorCode, Message, Notification, Request, Response};
+use crossbeam_channel::{Receiver, Sender, select};
+use skel_core::format::{SkelFile, Value, VaultFile};
+use skel_core::generate::entropy_bits;
+use skel_proto::methods::DocMeta;
+
+use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
-    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _,
-    PublishDiagnostics,
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
+    Notification as _, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting, InlayHintRequest,
-    Request as _, SemanticTokensFullRequest,
+    Completion, DocumentSymbolRequest, FoldingRangeRequest, Formatting, HoverRequest,
+    InlayHintRefreshRequest, InlayHintRequest, Request as _, SemanticTokensFullRequest,
 };
 use lsp_types::{
-    CompletionOptions, CompletionParams, CompletionResponse, Diagnostic, DiagnosticSeverity,
-    DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
-    DocumentFormattingParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
-    FoldingRange, FoldingRangeKind, FoldingRangeParams, FoldingRangeProviderCapability,
-    InitializeParams, InlayHint, InlayHintLabel, InlayHintParams, NumberOrString, OneOf,
-    PositionEncodingKind, PublishDiagnosticsParams, SemanticToken, SemanticTokenType,
-    SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions,
-    SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities,
-    ServerCapabilities, ServerInfo, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextEdit, Uri,
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
+    CompletionTextEdit, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentFormattingParams,
+    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, FoldingRange, FoldingRangeKind,
+    FoldingRangeParams, FoldingRangeProviderCapability, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, InlayHint, InlayHintLabel, InlayHintParams,
+    MarkupContent, MarkupKind, MessageType, NumberOrString, OneOf, PositionEncodingKind,
+    PublishDiagnosticsParams, SaveOptions, SemanticToken, SemanticTokenType, SemanticTokens,
+    SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensOptions, SemanticTokensParams,
+    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
+    ShowMessageParams, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -30,14 +38,25 @@ use serde::de::DeserializeOwned;
 use crate::analysis::{Analysis, Claim, Mode, Outline, Severity};
 use crate::complete;
 use crate::lines::{Encoding, LineIndex};
+use crate::service::{self, Answer, Service, Why};
 
 /// The semantic token type for sealed values: editors dim it; the Skeletal
 /// extensions hide it behind the pill.
 pub const SEALED_TOKEN: &str = "sealedValue";
 
-/// The pill shown before a sealed value. Details (age, strength) need the
-/// service and come later; with no service it's just the mask.
+/// The mask at the start of every pill. Never the value's length (E6).
 pub const PILL: &str = "••••••";
+
+/// How long to wait before asking a locked or absent skeletald again.
+const RETRY: Duration = Duration::from_secs(5);
+
+/// What skeletald said about one vault.
+#[derive(Debug)]
+enum Meta {
+    Asked,
+    Ready(DocMeta),
+    Missing(Why, Instant),
+}
 
 struct Doc {
     claim: Claim,
@@ -47,6 +66,8 @@ struct Doc {
     analysis: Analysis,
     /// The text as opened, for the lockfile's "don't edit" error.
     opened: u64,
+    /// The vault id, from the last time the file parsed.
+    vault: Option<String>,
 }
 
 impl Doc {
@@ -59,6 +80,26 @@ impl Doc {
             text,
             version,
             opened,
+            vault: None,
+        }
+        .with_vault()
+    }
+
+    fn with_vault(mut self) -> Doc {
+        self.note_vault();
+        self
+    }
+
+    fn note_vault(&mut self) {
+        if let Some(id) = &self.analysis.vault_id {
+            self.vault = Some(id.clone());
+        }
+    }
+
+    fn vault_file(&self) -> Option<&VaultFile> {
+        match self.analysis.parsed.as_ref().map(|p| &p.file) {
+            Some(SkelFile::Vault(v)) => Some(v),
+            _ => None,
         }
     }
 
@@ -66,6 +107,7 @@ impl Doc {
         self.lines = LineIndex::new(&self.text);
         let edited = hash(&self.text) != self.opened;
         self.analysis = Analysis::new(self.claim, &self.text, edited);
+        self.note_vault();
     }
 }
 
@@ -78,10 +120,20 @@ pub struct Server {
     conn: Connection,
     enc: Encoding,
     docs: HashMap<String, Doc>,
+    asks: Sender<String>,
+    answers: Receiver<Answer>,
+    metas: HashMap<String, Meta>,
+    /// The client can be told to ask for inlay hints again.
+    refresh_hints: bool,
+    told_unreachable: bool,
+    next_id: i32,
 }
 
 /// Runs the server on a connection until the client shuts it down.
-pub fn run(conn: Connection) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub fn run(
+    conn: Connection,
+    svc: Box<dyn Service>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (id, params) = conn.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
     let enc = negotiate(&params);
@@ -93,10 +145,24 @@ pub fn run(conn: Connection) -> Result<(), Box<dyn std::error::Error + Send + Sy
         },
     });
     conn.initialize_finish(id, result)?;
+    let refresh_hints = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|w| w.inlay_hint.as_ref())
+        .and_then(|h| h.refresh_support)
+        .unwrap_or(false);
+    let (asks, answers) = service::spawn(svc);
     let mut server = Server {
         conn,
         enc,
         docs: HashMap::new(),
+        asks,
+        answers,
+        metas: HashMap::new(),
+        refresh_hints,
+        told_unreachable: false,
+        next_id: 1,
     };
     server.main_loop()
 }
@@ -124,6 +190,9 @@ pub fn capabilities(enc: Encoding) -> ServerCapabilities {
             TextDocumentSyncOptions {
                 open_close: Some(true),
                 change: Some(TextDocumentSyncKind::INCREMENTAL),
+                save: Some(TextDocumentSyncSaveOptions::SaveOptions(SaveOptions {
+                    include_text: Some(false),
+                })),
                 ..Default::default()
             },
         )),
@@ -131,8 +200,9 @@ pub fn capabilities(enc: Encoding) -> ServerCapabilities {
         document_symbol_provider: Some(OneOf::Left(true)),
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
+        hover_provider: Some(HoverProviderCapability::Simple(true)),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec![" ".into(), "\"".into()]),
+            trigger_characters: Some(vec![" ".into(), "\"".into(), "/".into(), "#".into()]),
             ..Default::default()
         }),
         semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
@@ -154,24 +224,83 @@ type Handled = Result<serde_json::Value, (ErrorCode, String)>;
 
 impl Server {
     fn main_loop(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        while let Ok(msg) = self.conn.receiver.recv() {
-            match msg {
-                Message::Request(req) => {
-                    if self.conn.handle_shutdown(&req)? {
-                        return Ok(());
+        loop {
+            let answers = self.answers.clone();
+            select! {
+                recv(self.conn.receiver) -> msg => {
+                    let Ok(msg) = msg else { return Ok(()) };
+                    match msg {
+                        Message::Request(req) => {
+                            if self.conn.handle_shutdown(&req)? {
+                                return Ok(());
+                            }
+                            let id = req.id.clone();
+                            let resp = match self.request(req) {
+                                Ok(v) => Response::new_ok(id, v),
+                                Err((code, msg)) => Response::new_err(id, code as i32, msg),
+                            };
+                            self.conn.sender.send(resp.into())?;
+                        }
+                        Message::Notification(n) => self.notification(n)?,
+                        Message::Response(_) => {}
                     }
-                    let id = req.id.clone();
-                    let resp = match self.request(req) {
-                        Ok(v) => Response::new_ok(id, v),
-                        Err((code, msg)) => Response::new_err(id, code as i32, msg),
-                    };
-                    self.conn.sender.send(resp.into())?;
                 }
-                Message::Notification(n) => self.notification(n)?,
-                Message::Response(_) => {}
+                recv(answers) -> a => {
+                    if let Ok(a) = a {
+                        self.answer(a)?;
+                    }
+                }
             }
         }
+    }
+
+    /// Asks skeletald about the vault a file belongs to, unless it already
+    /// knows, or asked recently. `again`: ask even if it knows (on save).
+    fn want_meta(&mut self, uri: &Uri, again: bool) {
+        let Some(vault) = self.doc(uri).and_then(|d| d.vault.clone()) else {
+            return;
+        };
+        let ask = match self.metas.get(&vault) {
+            None => true,
+            Some(Meta::Asked) => false,
+            Some(Meta::Ready(_)) => again,
+            Some(Meta::Missing(_, at)) => again || at.elapsed() >= RETRY,
+        };
+        if ask && self.asks.send(vault.clone()).is_ok() {
+            self.metas.insert(vault, Meta::Asked);
+        }
+    }
+
+    fn answer(&mut self, a: Answer) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let meta = match a.meta {
+            Ok(m) => Meta::Ready(m),
+            Err(why) => {
+                if why == Why::Unreachable && !self.told_unreachable {
+                    self.told_unreachable = true;
+                    let n = Notification::new(
+                        ShowMessage::METHOD.to_owned(),
+                        ShowMessageParams {
+                            typ: MessageType::INFO,
+                            message: "Skeletal isn't running. Files still check and format.".into(),
+                        },
+                    );
+                    self.conn.sender.send(n.into())?;
+                }
+                Meta::Missing(why, Instant::now())
+            }
+        };
+        self.metas.insert(a.vault, meta);
+        if self.refresh_hints {
+            let id = RequestId::from(format!("skel-{}", self.next_id));
+            self.next_id += 1;
+            let r = Request::new(id, InlayHintRefreshRequest::METHOD.to_owned(), ());
+            self.conn.sender.send(r.into())?;
+        }
         Ok(())
+    }
+
+    fn meta_of(&self, d: &Doc) -> Option<&Meta> {
+        self.metas.get(d.vault.as_ref()?)
     }
 
     fn request(&mut self, req: Request) -> Handled {
@@ -205,7 +334,10 @@ impl Server {
             }
             InlayHintRequest::METHOD => {
                 let p: InlayHintParams = params(req)?;
-                to_json(self.doc(&p.text_document.uri).map(|d| pills(d, self.enc)))
+                to_json(
+                    self.doc(&p.text_document.uri)
+                        .map(|d| pills(d, self.meta_of(d), self.enc, service::now())),
+                )
             }
             Completion::METHOD => {
                 let p: CompletionParams = params(req)?;
@@ -213,7 +345,21 @@ impl Server {
                 to_json(self.doc(&pos.text_document.uri).map(|d| {
                     let at = d.lines.offset(&d.text, pos.position, self.enc);
                     let cx = complete::context(&d.text, at);
-                    CompletionResponse::Array(complete::items(d.analysis.kind, &cx))
+                    let items = match cx {
+                        complete::Context::Ref { start } => {
+                            refs(d, self.meta_of(d), self.enc, start, at)
+                        }
+                        _ => complete::items(d.analysis.kind, &cx),
+                    };
+                    CompletionResponse::Array(items)
+                }))
+            }
+            HoverRequest::METHOD => {
+                let p: HoverParams = params(req)?;
+                let pos = p.text_document_position_params;
+                to_json(self.doc(&pos.text_document.uri).and_then(|d| {
+                    let at = d.lines.offset(&d.text, pos.position, self.enc);
+                    hover(d, self.meta_of(d), at, service::now())
                 }))
             }
             _ => Err((ErrorCode::MethodNotFound, "not supported".into())),
@@ -236,6 +382,7 @@ impl Server {
                 let doc = Doc::new(claim, p.text_document.text, p.text_document.version);
                 self.docs.insert(uri.as_str().to_owned(), doc);
                 self.publish(&uri)?;
+                self.want_meta(&uri, false);
             }
             DidChangeTextDocument::METHOD => {
                 let Ok(p) = serde_json::from_value::<DidChangeTextDocumentParams>(n.params) else {
@@ -260,6 +407,14 @@ impl Server {
                 doc.version = p.text_document.version;
                 doc.reanalyse();
                 self.publish(&uri)?;
+                self.want_meta(&uri, false);
+            }
+            DidSaveTextDocument::METHOD => {
+                if let Ok(p) =
+                    serde_json::from_value::<lsp_types::DidSaveTextDocumentParams>(n.params)
+                {
+                    self.want_meta(&p.text_document.uri, true);
+                }
             }
             DidCloseTextDocument::METHOD => {
                 let Ok(p) = serde_json::from_value::<DidCloseTextDocumentParams>(n.params) else {
@@ -433,7 +588,43 @@ fn tokens(d: &Doc, enc: Encoding) -> SemanticTokens {
     }
 }
 
-fn pills(d: &Doc, enc: Encoding) -> Vec<InlayHint> {
+/// The pill text for one sealed value: strength or "set", and age, or
+/// "locked". Never the value's length (E6).
+fn pill_text(
+    d: &Doc,
+    meta: Option<&Meta>,
+    item: Option<&str>,
+    field: Option<&str>,
+    now: i64,
+) -> String {
+    let (Some(item), Some(field)) = (item, field) else {
+        return PILL.into();
+    };
+    match meta {
+        Some(Meta::Missing(Why::Locked | Why::Unreachable, _)) => format!("{PILL} · locked"),
+        Some(Meta::Ready(m)) if m.known => {
+            let Some(f) = m.fields.iter().find(|f| f.item == item && f.field == field) else {
+                return PILL.into();
+            };
+            let strength = recipe_bits(d, item, field)
+                .map_or_else(|| "set".to_owned(), |b| format!("{b:.0} bits"));
+            format!("{PILL} · {strength} · {}", service::age(f.time, now))
+        }
+        _ => PILL.into(),
+    }
+}
+
+fn recipe_bits(d: &Doc, item: &str, field: &str) -> Option<f64> {
+    let r = d
+        .vault_file()?
+        .item(item)?
+        .field(field)?
+        .generate
+        .as_ref()?;
+    Some(entropy_bits(r))
+}
+
+fn pills(d: &Doc, meta: Option<&Meta>, enc: Encoding, now: i64) -> Vec<InlayHint> {
     if d.analysis.mode == Mode::TooBig {
         return Vec::new();
     }
@@ -442,7 +633,13 @@ fn pills(d: &Doc, enc: Encoding) -> Vec<InlayHint> {
         .iter()
         .map(|s| InlayHint {
             position: d.lines.position(&d.text, s.start, enc),
-            label: InlayHintLabel::String(PILL.into()),
+            label: InlayHintLabel::String(pill_text(
+                d,
+                meta,
+                s.item.as_deref(),
+                s.field.as_deref(),
+                now,
+            )),
             kind: None,
             text_edits: None,
             tooltip: None,
@@ -451,4 +648,123 @@ fn pills(d: &Doc, enc: Encoding) -> Vec<InlayHint> {
             data: None,
         })
         .collect()
+}
+
+/// `(ref)` completion: every `vault/item#field` in your vaults, names only.
+fn refs(
+    d: &Doc,
+    meta: Option<&Meta>,
+    enc: Encoding,
+    start: usize,
+    at: usize,
+) -> Vec<CompletionItem> {
+    let Some(Meta::Ready(m)) = meta else {
+        return Vec::new();
+    };
+    let range = d.lines.range(&d.text, start, at, enc);
+    let mut out = Vec::new();
+    for r in &m.refs {
+        for f in &r.fields {
+            let path = format!("{}/{}#{}", r.vault, r.item, f);
+            out.push(CompletionItem {
+                label: path.clone(),
+                kind: Some(CompletionItemKind::REFERENCE),
+                detail: Some(r.item_type.clone()),
+                filter_text: Some(path.clone()),
+                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                    range,
+                    new_text: path,
+                })),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// Hover on an item or field: type, last change, versions kept, recipe
+/// strength. Never a value or its length (E6).
+fn hover(d: &Doc, meta: Option<&Meta>, at: usize, now: i64) -> Option<Hover> {
+    let v = d.vault_file()?;
+    let inside = |o: &&Outline| o.start <= at && at < o.end;
+    let item_node = d.analysis.outline.iter().skip(1).find(inside)?;
+    let item = v.item(&item_node.name)?;
+    let field_node = item_node.children.iter().find(inside);
+    let ready = match meta {
+        Some(Meta::Ready(m)) if m.known => Some(m),
+        _ => None,
+    };
+    let locked = matches!(meta, Some(Meta::Missing(Why::Locked | Why::Unreachable, _)));
+    let mut lines = Vec::new();
+    match field_node.and_then(|f| item.field(&f.name)) {
+        Some(f) => {
+            let sealed = f.values.iter().any(|v| matches!(v, Value::Sealed(_)));
+            let kind = if sealed {
+                "sealed"
+            } else if f.values.iter().any(|v| matches!(v, Value::Ref(_))) {
+                "reference"
+            } else if f.values.is_empty() {
+                "not set yet"
+            } else {
+                "plain"
+            };
+            lines.push(format!("**{}** · {kind}", f.name));
+            if sealed {
+                let w = ready.and_then(|m| {
+                    m.fields
+                        .iter()
+                        .find(|x| x.item == item.name && x.field == f.name)
+                });
+                match w {
+                    Some(w) => lines.push(format!(
+                        "Set {} on {} · {} kept",
+                        service::age(w.time, now),
+                        w.device,
+                        plural(w.versions, "version")
+                    )),
+                    None if locked => lines.push("Unlock Skeletal to see when it was set.".into()),
+                    None => {}
+                }
+            }
+            if let Some(r) = &f.generate {
+                lines.push(format!("Recipe: about {:.0} bits", entropy_bits(r)));
+            }
+        }
+        None => {
+            lines.push(format!("**{}** · {}", item.name, item.kind));
+            let newest = ready.and_then(|m| {
+                m.fields
+                    .iter()
+                    .filter(|x| x.item == item.name)
+                    .max_by_key(|x| x.time)
+            });
+            if let Some(w) = newest {
+                lines.push(format!(
+                    "Changed {} on {}",
+                    service::age(w.time, now),
+                    w.device
+                ));
+            } else if locked {
+                lines.push("Unlock Skeletal to see when it changed.".into());
+            }
+            if ready.is_some_and(|m| m.flagged.contains(&item.name)) {
+                lines.push("Edited outside Skeletal.".into());
+            }
+        }
+    }
+    Some(Hover {
+        contents: HoverContents::Markup(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: lines.join("\n\n"),
+        }),
+        range: None,
+    })
+}
+
+fn plural(n: u32, unit: &str) -> String {
+    if n == 1 {
+        format!("1 {unit}")
+    } else {
+        format!("{n} {unit}s")
+    }
 }

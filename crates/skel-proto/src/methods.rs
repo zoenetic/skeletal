@@ -644,3 +644,55 @@ pub struct AgentActivity {
 }
 
 method!(AppletStateGet, "applet.state", Empty, AppletState);
+
+// The language server (SPEC-005, V3): names, ages and counts for one
+// vault file; never a value, and never a value's length (E6).
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocMetaParams {
+    /// The vault id from the file's `vault` node.
+    pub vault: String,
+}
+
+/// When and where a sealed field was last set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocField {
+    pub item: String,
+    pub field: String,
+    pub version: u32,
+    /// Unix seconds.
+    pub time: i64,
+    pub device: String,
+    /// Versions kept, the current one included.
+    pub versions: u32,
+}
+
+/// An item `(ref)` completion may offer: names only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocRef {
+    pub vault: String,
+    pub item: String,
+    #[serde(rename = "type")]
+    pub item_type: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocMeta {
+    /// The vault is one of yours. When false, nothing else is filled in
+    /// (a fresh clone, or a vault from elsewhere: parse-only).
+    pub known: bool,
+    pub name: Option<String>,
+    pub sensitive: bool,
+    pub fields: Vec<DocField>,
+    /// Items edited outside Skeletal (MAC mismatch).
+    pub flagged: Vec<String>,
+    /// Every item in your vaults, for `(ref)` completion.
+    pub refs: Vec<DocRef>,
+}
+
+method!(DocMetaGet, "doc.meta", DocMetaParams, DocMeta);

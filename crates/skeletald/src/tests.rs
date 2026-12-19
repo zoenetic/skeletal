@@ -1171,9 +1171,11 @@ fn who_may_call_what() {
         assert_eq!(allowed(Class::Agent, false, m), agent, "agent {m}");
         let other = matches!(m, "hello" | "status");
         assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
+        let lsp = matches!(m, "hello" | "status" | "doc.meta");
+        assert_eq!(allowed(Class::Lsp, false, m), lsp, "lsp {m}");
         // V7: root only ever unlocks, whatever it looks like.
         let root = matches!(m, "hello" | "unlock.password");
-        for class in [Class::Terminal, Class::Agent, Class::Other] {
+        for class in [Class::Terminal, Class::Agent, Class::Lsp, Class::Other] {
             assert_eq!(allowed(class, true, m), root, "root {class:?} {m}");
         }
     }
@@ -1417,6 +1419,95 @@ fn a_terminals_failures_are_all_logged() {
         .filter(|e| e.class == "terminal" && e.method == "item.get" && e.outcome != "ok")
         .count();
     assert_eq!(failed, 40);
+}
+
+/// The language server gets names, ages and version counts for a vault
+/// file, and nothing that holds or measures a value (V3, E6).
+#[test]
+fn the_language_server_gets_metadata_only() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "one")],
+    )
+    .unwrap();
+    put(
+        &mut t,
+        "personal/github",
+        None,
+        None,
+        &[("password", "CANARY-two")],
+    )
+    .unwrap();
+    let (vaults, _) = t.call::<VaultList>(&Empty {}, &[]).unwrap();
+    let id = vaults[0].id.clone();
+
+    let mut lsp = connect(&kh, Class::Lsp);
+    let (m, _) = lsp
+        .call::<DocMetaGet>(&DocMetaParams { vault: id.clone() }, &[])
+        .unwrap();
+    assert!(m.known);
+    assert_eq!(m.name.as_deref(), Some("personal"));
+    assert_eq!(m.fields.len(), 1);
+    let f = &m.fields[0];
+    assert_eq!((f.item.as_str(), f.field.as_str()), ("github", "password"));
+    assert_eq!(f.versions, 2);
+    assert!(f.time > 0 && !f.device.is_empty());
+    assert_eq!(m.refs.len(), 1);
+    assert_eq!(m.refs[0].fields, ["password"]);
+    let json = serde_json::to_string(&m).unwrap();
+    assert!(
+        !json.contains("CANARY") && !json.contains("one\""),
+        "{json}"
+    );
+
+    // A vault that isn't yours: nothing but the names.
+    let (m, _) = lsp
+        .call::<DocMetaGet>(
+            &DocMetaParams {
+                vault: "vlt_aaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(!m.known && m.fields.is_empty() && m.name.is_none());
+    // Not even the names of your vaults' items (a fresh clone, E7).
+    assert!(m.refs.is_empty() && m.flagged.is_empty());
+    // A sensitive vault's names go only to its own files.
+    kh.lock().unwrap().set_sensitive("personal", true).unwrap();
+    let (m, _) = lsp
+        .call::<DocMetaGet>(&DocMetaParams { vault: id.clone() }, &[])
+        .unwrap();
+    assert!(m.sensitive && m.refs.len() == 1);
+
+    // Never values.
+    let refused = lsp
+        .call::<ItemGet>(
+            &ItemGetParams {
+                path: "personal/github".into(),
+                to: GetTo::Pipe,
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(refused), Code::Refused);
+    // Locked: the server says so, and the pills will too.
+    t.call::<Lock>(&Empty {}, &[]).unwrap();
+    let locked = lsp
+        .call::<DocMetaGet>(
+            &DocMetaParams {
+                vault: "vlt_aaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            },
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(code(locked), Code::Locked);
 }
 
 /// The panel applet sees state and today's agent runs, can lock, and
