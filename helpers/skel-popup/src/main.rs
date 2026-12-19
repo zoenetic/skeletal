@@ -15,6 +15,9 @@
 //! and the preview's rules live in `skel-pick`, shared with other
 //! desktops. The list has no values: Enter asks skeletald for one.
 //!
+//! Once skeletald has answered, the popup makes itself non-dumpable, so
+//! other programs of yours can't trace it (see [`Conns`]).
+//!
 //! A copied value is served from here, never handed to a clipboard
 //! tool: the popup offers it to whoever pastes, marked for clipboard
 //! managers to skip, and wipes it after 30 seconds.
