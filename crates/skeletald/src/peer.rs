@@ -165,9 +165,14 @@ fn agent_facts(
 /// such as a `SKELETAL_HOME` the agent chose, and serve your later
 /// `skel` calls from it.
 pub fn started_by_agent() -> bool {
-    let me = std::process::id() as i32;
+    under_agent(std::process::id() as i32)
+}
+
+/// Whether `pid` or a process it descends from looks like an agent, by the
+/// same rules as [`started_by_agent`].
+pub fn under_agent(pid: i32) -> bool {
     let my_uid = rustix::process::getuid().as_raw();
-    let mut cur = me;
+    let mut cur = pid;
     for _ in 0..MAX_DEPTH {
         let p = read_proc(cur);
         if p.unreadable {
