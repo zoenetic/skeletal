@@ -45,8 +45,8 @@ use cosmic::widget::{self, divider, scrollable, text, text_input};
 use cosmic::{Element, theme};
 use skel_pick::{Action, Hit, Index, Preview, Shown, Special};
 use skel_proto::methods::{
-    Base, CallerClass, Empty, GetTo, ItemGet, ItemGetParams, ItemInfo, ItemList, ItemListParams,
-    ItemPut, ItemPutParams, Status, VaultList,
+    Base, CallerClass, Empty, GetTo, ItemCode, ItemGet, ItemGetParams, ItemInfo, ItemList,
+    ItemListParams, ItemPut, ItemPutParams, Status, VaultList,
 };
 use skel_proto::{Client, Code};
 use zeroize::Zeroizing;
@@ -444,16 +444,22 @@ fn failed(shared: &Shared, c: Client, e: &skel_proto::RpcError) -> Failed {
     f
 }
 
-/// Asks skeletald for `path`'s value for the clipboard. Never asked
-/// twice: a sensitive vault's prompt would show again.
-fn get(shared: &Shared, path: String) -> Result<Offer, Failed> {
+/// Asks skeletald for `path`'s value for the clipboard, or with `code`
+/// the current 2FA code from it. Never asked twice: a sensitive vault's
+/// prompt would show again.
+fn get(shared: &Shared, path: String, code: bool) -> Result<Offer, Failed> {
     let mut c = take(shared)?;
     let params = ItemGetParams {
         path,
         to: GetTo::Clipboard,
     };
-    match c.call::<ItemGet>(&params, &[]) {
-        Ok((_, fds)) => {
+    let r = if code {
+        c.call::<ItemCode>(&params, &[]).map(|(_, fds)| fds)
+    } else {
+        c.call::<ItemGet>(&params, &[]).map(|(_, fds)| fds)
+    };
+    match r {
+        Ok(fds) => {
             keep(shared, c);
             let fd = fds.into_iter().next().ok_or(Failed::Unreachable)?;
             let v = skel_proto::secret::from_fd(&fd).map_err(|_| Failed::Unreachable)?;
@@ -622,8 +628,10 @@ impl Popup {
         if p.flagged {
             return Task::none();
         }
-        let Some(Action::Copy { field }) = p.primary else {
-            return Task::none();
+        let (field, code) = match p.primary {
+            Some(Action::Copy { field }) => (field, false),
+            Some(Action::CopyCode { field }) => (field, true),
+            None => return Task::none(),
         };
         let path = format!("{}/{}#{}", it.vault, it.name, field);
         let sensitive = self.sensitive.contains(&it.vault);
@@ -632,7 +640,7 @@ impl Popup {
         let n = self.asked;
         let ask = Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || get(&shared, path))
+                tokio::task::spawn_blocking(move || get(&shared, path, code))
                     .await
                     .unwrap_or(Err(Failed::Unreachable))
             },
@@ -1177,6 +1185,9 @@ impl Popup {
             (None, _) if self.editing.is_some() => Some("Enter saves · Esc cancels".to_owned()),
             (None, Some(Action::Copy { field })) => {
                 Some(format!("Enter copies {field} · Ctrl+E changes"))
+            }
+            (None, Some(Action::CopyCode { .. })) => {
+                Some("Enter copies the 2FA code · Ctrl+E changes".to_owned())
             }
             (None, _) => Some("Ctrl+E changes".to_owned()),
         };

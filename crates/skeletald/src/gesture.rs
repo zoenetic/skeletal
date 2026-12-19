@@ -258,7 +258,13 @@ fn confirm(
 /// gesture for a copy, so a copy asks nothing more. Still asks for a
 /// sensitive vault, and for Show. An item edited outside Skeletal (F3)
 /// isn't handed out at all until a write confirms it.
-fn popup_get(kh: &Mutex<Keyholder>, peer: &Peer, p: ItemGetParams) -> Result<Need, RpcError> {
+fn popup_get(
+    kh: &Mutex<Keyholder>,
+    peer: &Peer,
+    p: ItemGetParams,
+    code: bool,
+) -> Result<Need, RpcError> {
+    let what = if code { "2FA code" } else { "value" };
     let ask = |show| {
         Ok(Need::Ask {
             show: Box::new(show),
@@ -275,7 +281,7 @@ fn popup_get(kh: &Mutex<Keyholder>, peer: &Peer, p: ItemGetParams) -> Result<Nee
         )),
         GetTo::Screen => ask(confirm(
             peer,
-            "Show this value?",
+            &format!("Show this {what}?"),
             None,
             vec![p.path],
             vec![choice("cancel", "Cancel"), primary("show", "Show")],
@@ -292,7 +298,7 @@ fn popup_get(kh: &Mutex<Keyholder>, peer: &Peer, p: ItemGetParams) -> Result<Nee
             }
             ask(confirm(
                 peer,
-                "Copy this value?",
+                &format!("Copy this {what}?"),
                 Some("The clipboard is cleared after 30 seconds".into()),
                 vec![p.path],
                 vec![choice("cancel", "Cancel"), primary("copy", "Copy")],
@@ -332,12 +338,12 @@ pub fn need(
         })
     };
     match req.method.as_str() {
-        ItemGet::NAME if peer.class == Class::Popup => {
+        ItemGet::NAME | ItemCode::NAME if peer.class == Class::Popup => {
             let p: ItemGetParams = req.params()?;
             if locked() {
                 return Err(locked_err());
             }
-            popup_get(kh, peer, p)
+            popup_get(kh, peer, p, req.method == ItemCode::NAME)
         }
         ItemPut::NAME if peer.class == Class::Popup => {
             let p: ItemPutParams = req.params()?;
@@ -366,22 +372,28 @@ pub fn need(
                 Ok(Need::Nothing)
             }
         }
-        ItemGet::NAME => {
+        // A code is a value too: it asks as a get does.
+        ItemGet::NAME | ItemCode::NAME => {
             let p: ItemGetParams = req.params()?;
             if locked() {
                 return Err(locked_err());
             }
+            let what = if req.method == ItemCode::NAME {
+                "2FA code"
+            } else {
+                "value"
+            };
             match p.to {
                 GetTo::Screen => ask(confirm(
                     peer,
-                    "Show this value on screen?",
+                    &format!("Show this {what} on screen?"),
                     None,
                     vec![p.path],
                     vec![choice("cancel", "Cancel"), primary("show", "Show")],
                 )),
                 GetTo::Clipboard => ask(confirm(
                     peer,
-                    "Copy this value?",
+                    &format!("Copy this {what}?"),
                     Some("The clipboard is cleared after 30 seconds".into()),
                     vec![p.path],
                     vec![choice("cancel", "Cancel"), primary("copy", "Copy")],

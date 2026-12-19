@@ -1176,7 +1176,7 @@ fn who_may_call_what() {
         assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
         let popup = matches!(
             m,
-            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.put"
+            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
         );
         assert_eq!(allowed(Class::Popup, false, m), popup, "popup {m}");
         // V7: root only ever unlocks, whatever it looks like.
@@ -2176,6 +2176,97 @@ fn want_and_agents_lists() {
     );
 }
 
+/// 2FA codes are made in skeletald from the sealed secret; the secret
+/// itself never leaves.
+#[test]
+fn codes_come_from_the_sealed_secret() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    // "12345678901234567890" in base32: RFC 6238's key.
+    put(
+        &mut t,
+        "personal/bank",
+        Some("totp"),
+        None,
+        &[("secret", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")],
+    )
+    .unwrap();
+    let digits = ItemPutParams {
+        path: "personal/bank".into(),
+        plain: [("digits".to_owned(), "8".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&digits, &[]).unwrap();
+
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    let ask = |p: &mut Client, path: &str| {
+        p.call::<ItemCode>(
+            &ItemGetParams {
+                path: path.into(),
+                to: GetTo::Clipboard,
+            },
+            &[],
+        )
+        .map(|(r, fds)| {
+            let v = secret::from_fd(&fds[0]).unwrap();
+            (String::from_utf8(v.to_vec()).unwrap(), r.expires_in)
+        })
+    };
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (got, left) = ask(&mut p, "personal/bank#secret").unwrap();
+    let after = before + 1;
+    let params = skel_core::totp::Params {
+        digits: 8,
+        ..Default::default()
+    };
+    let key = b"12345678901234567890";
+    let want: Vec<String> = [before, after]
+        .iter()
+        .map(|t| skel_core::totp::code(key, &params, *t).0.to_string())
+        .collect();
+    assert!(want.contains(&got), "{got} not in {want:?}");
+    assert!((1..=30).contains(&left));
+    // No prompt outside a sensitive vault, like a copy.
+    assert!(seen.shown.lock().unwrap().is_empty());
+    // The secret's field must be named, and must hold a 2FA secret.
+    assert_eq!(
+        code(ask(&mut p, "personal/bank").unwrap_err()),
+        Code::Invalid
+    );
+    put(
+        &mut t,
+        "personal/odd",
+        Some("totp"),
+        None,
+        &[("secret", "not base32!")],
+    )
+    .unwrap();
+    assert_eq!(
+        code(ask(&mut p, "personal/odd#secret").unwrap_err()),
+        Code::Invalid
+    );
+    assert_eq!(
+        code(ask(&mut p, "personal/none#secret").unwrap_err()),
+        Code::NotFound
+    );
+    // Agents get no codes.
+    let mut a = connect(&kh, Class::Agent);
+    let r = a.call::<ItemCode>(
+        &ItemGetParams {
+            path: "personal/bank#secret".into(),
+            to: GetTo::Pipe,
+        },
+        &[],
+    );
+    assert_eq!(code(r.unwrap_err()), Code::Refused);
+}
+
 /// The search popup won't copy an item whose seal is broken, or save
 /// over it.
 #[test]
@@ -2481,6 +2572,168 @@ fn a_put_from_a_stale_listing_is_refused() {
             .unwrap_err();
         assert_eq!(e.kind(), Some(Code::Conflict));
     }
+}
+
+/// A 2FA item's plain fields set how its codes are made; other items'
+/// don't. Bad settings, broken seals and sensitive vaults are handled as
+/// for any value, and every prompt says it's a 2FA code.
+#[test]
+fn code_settings_and_refusals() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    let rfc = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let plain = |path: &str, k: &str, v: &str| ItemPutParams {
+        path: path.into(),
+        plain: [(k.to_owned(), v.to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    let ask = |p: &mut Client, path: &str| {
+        p.call::<ItemCode>(
+            &ItemGetParams {
+                path: path.into(),
+                to: GetTo::Clipboard,
+            },
+            &[],
+        )
+        .map(|(r, fds)| {
+            let v = secret::from_fd(&fds[0]).unwrap();
+            (String::from_utf8(v.to_vec()).unwrap(), r.expires_in)
+        })
+    };
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let want = |params: &skel_core::totp::Params, at: u64| -> Vec<String> {
+        [at, at + 1]
+            .iter()
+            .map(|t| skel_core::totp::code(rfc_key(), params, *t).0.to_string())
+            .collect()
+    };
+    fn rfc_key() -> &'static [u8] {
+        b"12345678901234567890"
+    }
+
+    // A totp item's period and algorithm win over the defaults.
+    put(
+        &mut t,
+        "personal/bank",
+        Some("totp"),
+        None,
+        &[("secret", rfc)],
+    )
+    .unwrap();
+    t.call::<ItemPut>(&plain("personal/bank", "period", "60"), &[])
+        .unwrap();
+    t.call::<ItemPut>(&plain("personal/bank", "algorithm", "SHA256"), &[])
+        .unwrap();
+    let at = now();
+    let (got, left) = ask(&mut p, "personal/bank#secret").unwrap();
+    let params = skel_core::totp::Params {
+        period: 60,
+        algorithm: skel_core::totp::Algorithm::Sha256,
+        ..Default::default()
+    };
+    assert!(want(&params, at).contains(&got), "{got}");
+    assert!((1..=60).contains(&left));
+    // A setting that can't be: refused, not a code made some other way.
+    t.call::<ItemPut>(&plain("personal/bank", "digits", "9"), &[])
+        .unwrap();
+    assert_eq!(
+        code(ask(&mut p, "personal/bank#secret").unwrap_err()),
+        Code::Invalid
+    );
+
+    // A login's own 2FA field uses the defaults. Its plain fields can't
+    // be 2FA settings: a login has no such fields, and others are sealed.
+    put(
+        &mut t,
+        "personal/site",
+        Some("login"),
+        None,
+        &[("totp", rfc)],
+    )
+    .unwrap();
+    let e = t.call::<ItemPut>(&plain("personal/site", "period", "60"), &[]);
+    assert_eq!(code(e.unwrap_err()), Code::Invalid);
+    let at = now();
+    let (got, left) = ask(&mut p, "personal/site#totp").unwrap();
+    assert!(want(&Default::default(), at).contains(&got), "{got}");
+    assert!((1..=30).contains(&left));
+    assert!(seen.shown.lock().unwrap().is_empty());
+
+    // A broken seal: no code.
+    put(
+        &mut t,
+        "personal/shop",
+        Some("totp"),
+        None,
+        &[("secret", rfc)],
+    )
+    .unwrap();
+    t.call::<ItemPut>(&plain("personal/shop", "issuer", "shop.example"), &[])
+        .unwrap();
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("shop.example", "shop-example.evil")).unwrap();
+    assert_eq!(
+        code(ask(&mut p, "personal/shop#secret").unwrap_err()),
+        Code::Tampered
+    );
+
+    // A sensitive vault asks, and says what for.
+    t.call::<VaultSensitive>(
+        &VaultSensitiveParams {
+            vault: "personal".into(),
+            on: true,
+        },
+        &[],
+    )
+    .unwrap();
+    ask(&mut p, "personal/site#totp").unwrap();
+    // So does the terminal, on screen or to the clipboard.
+    let mut st = connect_prompted(&kh, Class::Terminal, seen.clone());
+    for to in [GetTo::Screen, GetTo::Clipboard] {
+        st.call::<ItemCode>(
+            &ItemGetParams {
+                path: "personal/site#totp".into(),
+                to,
+            },
+            &[],
+        )
+        .unwrap();
+    }
+    let titles: Vec<String> = seen
+        .shown
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.title.clone())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "Copy this 2FA code?",
+            "Show this 2FA code on screen?",
+            "Copy this 2FA code?"
+        ]
+    );
+    // Saying no: no code.
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Default::default()
+    });
+    let mut p = connect_prompted(&kh, Class::Popup, no);
+    assert_eq!(
+        code(ask(&mut p, "personal/site#totp").unwrap_err()),
+        Code::Refused
+    );
 }
 
 /// The shell hook (CLI-4): only values you allowed for the shell, from

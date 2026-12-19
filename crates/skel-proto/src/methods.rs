@@ -264,6 +264,19 @@ pub struct ItemGetParams {
 
 method!(ItemGet, "item.get", ItemGetParams, ValueResult);
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodeResult {
+    /// The current 2FA code, as text.
+    pub value: Fd,
+    /// Seconds before it changes.
+    pub expires_in: u64,
+}
+
+// The current 2FA code from a sealed TOTP secret (`vault/item#field`).
+// Asks as `item.get` does for the same `to`: the code is a value too.
+method!(ItemCode, "item.code", ItemGetParams, CodeResult);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ItemPutParams {
