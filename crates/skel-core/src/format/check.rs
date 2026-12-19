@@ -849,43 +849,27 @@ impl<'a> Checker<'a> {
                     }
                 }
                 "allow-home" => {
-                    let Some(env) = self.one_string_arg(c, "variable name") else {
-                        continue;
-                    };
-                    if !is_env_name(&env) {
-                        self.err(
-                            Code::Name,
-                            off(c),
-                            "this isn't a valid variable name".to_owned(),
-                            "use letters, digits and `_`",
-                        );
-                        continue;
+                    if let Some(g) = self.home_grant(
+                        c,
+                        "allow-home",
+                        "approve the want again with `skel want approve`",
+                    ) {
+                        rule.allow_home.push(g);
                     }
-                    let mut vault_id = None;
-                    let before = self.sink.items.len();
-                    for (key, e) in self.props(c, &["vault"]) {
-                        if let Some(s) = self.prop_str(e, key) {
-                            if is_vault_id(&s) {
-                                vault_id = Some(s);
-                            } else {
-                                self.err(
-                                    Code::VaultId,
-                                    eoff(e),
-                                    "the vault id is damaged",
-                                    "approve the want again with `skel want approve`",
-                                );
-                            }
+                }
+                "shell" => {
+                    if let Some(g) = self.home_grant(c, "shell", "allow it again with `skel allow`")
+                    {
+                        if rule.shell.iter().any(|x| x.env == g.env) {
+                            self.err(
+                                Code::Duplicate,
+                                off(c),
+                                "a variable listed twice",
+                                "keep one",
+                            );
+                        } else {
+                            rule.shell.push(g);
                         }
-                    }
-                    match vault_id {
-                        Some(vault_id) => rule.allow_home.push(HomeGrant { env, vault_id }),
-                        None if self.sink.items.len() == before => self.err(
-                            Code::VaultId,
-                            off(c),
-                            "`allow-home` needs vault=\"vlt_…\"",
-                            "approve the want again with `skel want approve`",
-                        ),
-                        None => {}
                     }
                 }
                 "mcp" => {
@@ -930,11 +914,51 @@ impl<'a> Checker<'a> {
                     Code::UnknownNode,
                     off(c),
                     "unknown rule".to_owned(),
-                    "repo rules are `allow`, `allow-home` and `mcp`",
+                    "repo rules are `allow`, `allow-home`, `mcp` and `shell`",
                 ),
             }
         }
         Some(rule)
+    }
+
+    /// `allow-home "VAR" vault="vlt_…"` and `shell "VAR" vault="vlt_…"`:
+    /// a variable and the home vault it comes from.
+    fn home_grant(&mut self, c: &KdlNode, what: &str, fix: &str) -> Option<HomeGrant> {
+        let env = self.one_string_arg(c, "variable name")?;
+        if !is_env_name(&env) {
+            self.err(
+                Code::Name,
+                off(c),
+                "this isn't a valid variable name".to_owned(),
+                "use letters, digits and `_`",
+            );
+            return None;
+        }
+        let mut vault_id = None;
+        let before = self.sink.items.len();
+        for (key, e) in self.props(c, &["vault"]) {
+            if let Some(s) = self.prop_str(e, key) {
+                if is_vault_id(&s) {
+                    vault_id = Some(s);
+                } else {
+                    self.err(Code::VaultId, eoff(e), "the vault id is damaged", fix);
+                }
+            }
+        }
+        match vault_id {
+            Some(vault_id) => Some(HomeGrant { env, vault_id }),
+            None => {
+                if self.sink.items.len() == before {
+                    self.err(
+                        Code::VaultId,
+                        off(c),
+                        format!("`{what}` needs vault=\"vlt_…\""),
+                        fix,
+                    );
+                }
+                None
+            }
+        }
     }
 
     fn program_rule(&mut self, node: &KdlNode) -> Option<ProgramRule> {

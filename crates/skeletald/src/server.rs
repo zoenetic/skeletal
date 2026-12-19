@@ -628,6 +628,41 @@ impl Server {
                 }
                 ok(id, &Empty {})
             }
+            EnvResolve::NAME => {
+                let p: EnvResolveParams = req.params()?;
+                let dir = cwd()?;
+                note.target = Some(dir.display().to_string());
+                let (r, values) = kh.env_resolve(&dir, &p.have)?;
+                // A prompt where nothing changed isn't worth a log line.
+                note.quiet = r.digest == p.have;
+                match values {
+                    Some(v) => {
+                        note.names = secret_names(&v);
+                        let fd =
+                            secret::to_fd(&v).map_err(|e| rpc(Code::Internal, e.to_string()))?;
+                        Ok((Response::ok(id, &r, 1), vec![fd]))
+                    }
+                    None => ok(id, &r),
+                }
+            }
+            HookAllow::NAME => {
+                let _: Empty = req.params()?;
+                let dir = cwd()?;
+                note.target = Some(dir.display().to_string());
+                // Exactly what the prompt showed.
+                let grants = approved_grants.ok_or_else(|| rpc(Code::Refused, "not approved"))?;
+                let names: Vec<String> = grants.iter().map(|g| g.env.clone()).collect();
+                note.names = names.clone();
+                kh.hook_allow_apply(&dir, grants)?;
+                ok(id, &HookAllowResult { names })
+            }
+            HookDeny::NAME => {
+                let _: Empty = req.params()?;
+                let dir = cwd()?;
+                note.target = Some(dir.display().to_string());
+                kh.hook_deny(&dir)?;
+                ok(id, &Empty {})
+            }
             RulesMode::NAME => {
                 let p: RulesModeParams = req.params()?;
                 if p.default {
@@ -718,6 +753,8 @@ pub struct Note {
     target: Option<String>,
     names: Vec<String>,
     command: Option<String>,
+    /// Succeeded with nothing worth logging.
+    quiet: bool,
 }
 
 impl Note {
@@ -883,13 +920,15 @@ impl Server {
     ) -> std::io::Result<()> {
         let outcome = err.map_or("ok", |e| e.data.skel.as_str());
         let class = class_of(peer.class).as_str();
+        // The shell hook asks at every prompt: routine successes stay out
+        // of the journal as well as the log.
+        if err.is_none() && (quiet(method) || note.quiet) {
+            return Ok(());
+        }
         eprintln!(
             "skeletald: {class} pid={} exe={} {method} {outcome}",
             peer.pid, peer.exe
         );
-        if err.is_none() && quiet(method) {
-            return Ok(());
-        }
         flush_refusals(&self.audit, &self.refusals)?;
         if err.is_some()
             && !self
