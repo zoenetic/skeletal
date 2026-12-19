@@ -97,8 +97,8 @@ fn connect_checked(path: &std::path::Path) -> std::io::Result<Client> {
     Ok(Client::from_stream(stream))
 }
 
-/// Starts skeletald from next to this binary when nothing is listening
-/// (until systemd socket activation is set up by the packages).
+/// Starts skeletald from next to this binary when nothing is listening:
+/// `skeletald.socket` isn't enabled (it listens from login when it is).
 fn start_service() -> Result<std::process::Child> {
     let exe = std::env::current_exe()
         .ok()
@@ -109,7 +109,7 @@ fn start_service() -> Result<std::process::Child> {
             exit::SERVICE,
             "skeletald isn't running and isn't installed next to skel",
         )
-        .fix("start it with `systemctl --user start skeletald`"));
+        .fix("start it with `systemctl --user enable --now skeletald.socket`"));
     };
     // Its own process group, so closing this terminal doesn't take it down.
     let mut cmd = std::process::Command::new(exe);
