@@ -41,7 +41,7 @@ pub struct Server {
     /// The installed `skel` binary: callers running it are `terminal`.
     pub skel_exe: String,
     /// Installed paths of Skeletal's desktop helpers (the panel applet).
-    pub helper_exes: Vec<String>,
+    pub helpers: skel_core::policy::Helpers,
     pub uid: u32,
     /// Tests only: pretend every caller is this class.
     #[cfg(test)]
@@ -86,8 +86,47 @@ fn class_of(c: Class) -> CallerClass {
         Class::Terminal => CallerClass::Terminal,
         Class::Agent => CallerClass::Agent,
         Class::Helper => CallerClass::Helper,
+        Class::Popup => CallerClass::Popup,
         Class::Other => CallerClass::Other,
     }
+}
+
+/// The popup edits one item's existing fields and nothing structural
+/// (D38): no new items or fields, no type or env change, and a sealed
+/// field stays sealed (a plain one stays plain). Renames, moves and new
+/// fields belong in the editor.
+pub(crate) fn popup_put_ok(
+    kh: &mut crate::keyholder::Keyholder,
+    p: &ItemPutParams,
+    values: &[(String, Zeroizing<Vec<u8>>)],
+) -> Result<(), RpcError> {
+    let no =
+        |why: &str| Err(rpc(Code::Refused, why.to_owned()).fix("make that change in your editor"));
+    if p.create || p.item_type.is_some() || p.env.is_some() {
+        return no("the popup only changes fields an item already has");
+    }
+    let (vault, item, field) = crate::vault::split_path(&p.path)?;
+    if field.is_some() {
+        return Err(rpc(
+            Code::Invalid,
+            "give the item (vault/item); fields go in the values",
+        ));
+    }
+    let Some(info) = kh.item_info(&vault, &item)? else {
+        return Err(rpc(Code::NotFound, format!("no item `{}`", p.path)));
+    };
+    if info.flagged {
+        return no("this item was changed outside Skeletal");
+    }
+    let has = |name: &str, sealed: bool| {
+        info.fields
+            .iter()
+            .any(|f| f.name == name && f.sealed == sealed)
+    };
+    if !p.plain.keys().all(|n| has(n, false)) || !values.iter().all(|(n, _)| has(n, true)) {
+        return no("the popup only changes fields an item already has");
+    }
+    Ok(())
 }
 
 /// What each class may call (SPEC-003 section 3; M1 subset).
@@ -102,6 +141,12 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         Class::Agent => matches!(method, "hello" | "status" | "run.prepare"),
         // The panel applet: state and the Lock button, never values.
         Class::Helper => matches!(method, "hello" | "status" | "lock" | "applet.state"),
+        // The search popup: lists, copies and shows (gestures decide
+        // which ask), and saves one item's existing fields (M3 Q1, D38).
+        Class::Popup => matches!(
+            method,
+            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.put"
+        ),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
     }
@@ -132,7 +177,7 @@ impl Server {
 
     pub fn connection(&self, stream: UnixStream) {
         #[allow(unused_mut)]
-        let mut peer = match peer::inspect(&stream, &self.skel_exe, &self.helper_exes) {
+        let mut peer = match peer::inspect(&stream, &self.skel_exe, &self.helpers) {
             Ok(p) => p,
             Err(_) => return,
         };
@@ -404,6 +449,11 @@ impl Server {
                     Some(i) => secret::decode_pairs(&fd_arg(i)?)
                         .ok_or_else(|| rpc(Code::Invalid, "values aren't `field=value` pairs"))?,
                 };
+                // `kh` stays locked from this check to the write, so
+                // nothing changes the item in between.
+                if peer.class == Class::Popup {
+                    popup_put_ok(&mut kh, &p, &values)?;
+                }
                 ok(
                     id,
                     &WriteResult {
