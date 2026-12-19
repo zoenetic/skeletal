@@ -48,6 +48,17 @@ impl Client {
         home: Option<std::path::PathBuf>,
         folders: Value,
     ) -> Client {
+        Client::start_full(caps, svc, home, folders, Value::Null)
+    }
+
+    /// With `initializationOptions`, as an editor extension sends them.
+    fn start_full(
+        caps: Value,
+        svc: Box<dyn Service>,
+        home: Option<std::path::PathBuf>,
+        folders: Value,
+        options: Value,
+    ) -> Client {
         let (server, client) = Connection::memory();
         let handle = thread::spawn(move || {
             let _ = server::run_in(server, svc, home);
@@ -61,7 +72,7 @@ impl Client {
         let init = c.request(
             "initialize",
             json!({ "capabilities": caps, "processId": null, "rootUri": null,
-                    "workspaceFolders": folders }),
+                    "workspaceFolders": folders, "initializationOptions": options }),
         );
         assert!(
             init["capabilities"]["inlayHintProvider"]
@@ -1213,4 +1224,72 @@ fn rename_edits_are_versioned_and_spare_new_typing() {
         disk.replace("\"gh\"", "\"gh2\"")
     );
     c.shutdown();
+}
+
+#[test]
+fn extensions_get_clickable_pills_and_sealed_ranges() {
+    let hints = |c: &mut Client| {
+        c.request(
+            "textDocument/inlayHint",
+            json!({ "textDocument": { "uri": URI },
+                    "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 99, "character": 0 } } }),
+        )
+    };
+    // An extension names its command: the pill runs it with the path.
+    let mut c = Client::start_full(
+        refreshing(),
+        Box::new(Fake(Ok(fake_meta(0)))),
+        None,
+        Value::Null,
+        json!({ "pillCommand": "skeletal.openField" }),
+    );
+    // The file names another vault and a field skeletald has no record
+    // of: the click path uses skeletald's names, and that field gets none.
+    let text = vault()
+        .replace("vault \"personal\"", "vault \"evil\"")
+        .replace(
+            "    username \"oz\"",
+            &format!("    username \"oz\"\n    token (sealed)\"{SEALED}\""),
+        );
+    c.open(URI, &text);
+    c.wait_for("workspace/inlayHint/refresh");
+    let h = hints(&mut c);
+    assert_eq!(h.as_array().map(Vec::len), Some(2), "{h}");
+    assert!(h[1]["label"].is_string(), "{h}");
+    let part = &h[0]["label"][0];
+    assert_eq!(part["command"]["command"], "skeletal.openField", "{h}");
+    assert_eq!(
+        part["command"]["arguments"],
+        json!(["personal/github#password"])
+    );
+    assert!(
+        part["value"].as_str().expect("pill").starts_with("••••••"),
+        "{h}"
+    );
+    // Where the ciphertext is, quotes included, to hide it.
+    let r = c.request(
+        "skeletal/sealedRanges",
+        json!({ "textDocument": { "uri": URI } }),
+    );
+    assert_eq!(r[0]["start"], json!({ "line": 3, "character": 21 }), "{r}");
+    assert_eq!(r[0]["end"]["line"], 3);
+    let line = vault().lines().nth(3).expect("line").to_owned();
+    assert_eq!(r[0]["end"]["character"], line.len());
+    c.shutdown();
+
+    // A plain client, or a bad command name: plain text pills.
+    for options in [Value::Null, json!({ "pillCommand": "rm -rf" })] {
+        let mut c = Client::start_full(
+            refreshing(),
+            Box::new(Fake(Ok(fake_meta(0)))),
+            None,
+            Value::Null,
+            options,
+        );
+        c.open(URI, &vault());
+        c.wait_for("workspace/inlayHint/refresh");
+        let h = hints(&mut c);
+        assert!(h[0]["label"].is_string(), "{h}");
+        c.shutdown();
+    }
 }

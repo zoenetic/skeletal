@@ -1,0 +1,174 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "KDL (Skeletal)",
+  "scopeName": "source.kdl.skeletal",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#node"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.kdl",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.kdl",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            {
+              "include": "#blockcomment"
+            }
+          ]
+        },
+        {
+          "name": "comment.block.slashdash.kdl",
+          "match": "/-"
+        }
+      ]
+    },
+    "blockcomment": {
+      "begin": "/\\*",
+      "end": "\\*/",
+      "patterns": [
+        {
+          "include": "#blockcomment"
+        }
+      ]
+    },
+    "node": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#type"
+        },
+        {
+          "begin": "([^\\s\\\\/(){}\\[\\];=\"#0-9][^\\s\\\\/(){}\\[\\];=\"#]*|\\\"(?:[^\\\"\\\\]|\\\\.)*\\\")",
+          "beginCaptures": {
+            "1": {
+              "name": "entity.name.tag.kdl"
+            }
+          },
+          "end": "(?=[;}\\n])|(\\{)",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.section.block.begin.kdl"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#entries"
+            }
+          ]
+        },
+        {
+          "match": "\\}",
+          "name": "punctuation.section.block.end.kdl"
+        },
+        {
+          "match": ";",
+          "name": "punctuation.terminator.kdl"
+        }
+      ]
+    },
+    "type": {
+      "begin": "\\(",
+      "end": "\\)",
+      "name": "meta.type.kdl",
+      "patterns": [
+        {
+          "match": "sealed",
+          "name": "storage.modifier.sealed.kdl"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "match": "[^)\\s]+",
+          "name": "entity.name.type.kdl"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.raw.kdl",
+          "begin": "(#+)\"",
+          "end": "\"\\1"
+        },
+        {
+          "name": "string.quoted.triple.kdl",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.kdl",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            }
+          ]
+        }
+      ]
+    },
+    "escape": {
+      "name": "constant.character.escape.kdl",
+      "match": "\\\\(?:[nrtbfs\"\\\\]|u\\{[0-9a-fA-F]{1,6}\\}|\\s+)"
+    },
+    "entries": {
+      "patterns": [
+        {
+          "include": "#comments"
+        },
+        {
+          "include": "#type"
+        },
+        {
+          "match": "([^\\s\\\\/(){}\\[\\];=\"#0-9][^\\s\\\\/(){}\\[\\];=\"#]*|\\\"(?:[^\\\"\\\\]|\\\\.)*\\\")(=)",
+          "captures": {
+            "1": {
+              "name": "variable.other.property.kdl"
+            },
+            "2": {
+              "name": "keyword.operator.assignment.kdl"
+            }
+          }
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "match": "#(?:true|false|null|inf|-inf|nan)\\b",
+          "name": "constant.language.kdl"
+        },
+        {
+          "match": "[+-]?(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?)\\b",
+          "name": "constant.numeric.kdl"
+        },
+        {
+          "match": "\\\\\\s*$",
+          "name": "punctuation.separator.continuation.kdl"
+        },
+        {
+          "match": "[^\\s\\\\/(){}\\[\\];=\"#0-9][^\\s\\\\/(){}\\[\\];=\"#]*",
+          "name": "string.unquoted.kdl"
+        }
+      ]
+    }
+  }
+}

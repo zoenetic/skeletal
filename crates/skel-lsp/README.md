@@ -92,3 +92,12 @@ Emacs (eglot):
   value), and refs to it in your vaults follow. Save your open vault
   files first; the editor then gets the new files. `skel mv` does the
   same from the terminal.
+
+## Editor extensions
+
+The Skeletal extensions (`editors/`) talk plain LSP plus two small things:
+
+- `initializationOptions.pillCommand`: a client command name (letters, digits, `.`, `_`, `-`). Pills then come as one clickable label part that runs it with the field's `vault/item#field`. The extension opens that field in `skel-popup --item`.
+- `skeletal/sealedRanges` (`{ textDocument }` to a list of ranges): where each sealed string is, quotes included, so the extension can hide it behind its pill.
+
+Neither carries a value: names and places only.
