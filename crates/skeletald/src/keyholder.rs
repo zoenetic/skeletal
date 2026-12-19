@@ -11,7 +11,7 @@ use skel_core::generate;
 use skel_core::recovery::Recovery;
 use skel_core::vault::history::Version;
 use skel_proto::methods::{
-    FieldInfo, HistoryEntry, ItemGenerateParams, ItemInfo, ItemListParams, ItemPutParams,
+    Base, FieldInfo, HistoryEntry, ItemGenerateParams, ItemInfo, ItemListParams, ItemPutParams,
     PurgeResult, RecipeParams, VaultInfo, WantInfo,
 };
 use skel_proto::{Code, RpcError};
@@ -422,6 +422,26 @@ impl Keyholder {
                     Code::Exists,
                     format!("`{vname}/{item}` already exists"),
                 ));
+            }
+            for (field, base) in &p.base {
+                let now = existing.as_ref().and_then(|it| it.field(field));
+                let same = match (base, now.map(|f| &f.values)) {
+                    (Base::Plain(t), Some(vals)) => {
+                        !matches!(vals.first(), Some(Value::Sealed(_))) && plain_text(vals) == *t
+                    }
+                    (Base::Sealed(ver), Some(vals)) => {
+                        matches!(vals.first(), Some(Value::Sealed(_)))
+                            && v.state.versions.get(&format!("{item}#{field}")) == ver.as_ref()
+                    }
+                    (_, None) => false,
+                };
+                if !same {
+                    return Err(rpc(
+                        Code::Conflict,
+                        format!("`{vname}/{item}` changed since it was listed"),
+                    )
+                    .fix("look at it again, then make the change"));
+                }
             }
             let kind = match (&existing, &p.item_type) {
                 (Some(it), Some(t)) if t != it.kind.as_str() => {

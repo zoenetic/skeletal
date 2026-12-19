@@ -17,9 +17,14 @@
 //! A copied value is served from here, never handed to a clipboard
 //! tool: the popup offers it to whoever pastes, marked for clipboard
 //! managers to skip, and wipes it after 30 seconds.
+//!
+//! Ctrl+E changes the fields shown, in place (J10): plain ones start
+//! filled in, sealed ones start empty and stay as they are unless typed
+//! over. Enter saves, Esc puts it back. Anything else about an item is
+//! changed in the editor.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -40,8 +45,8 @@ use cosmic::widget::{self, divider, scrollable, text, text_input};
 use cosmic::{Element, theme};
 use skel_pick::{Action, Hit, Index, Preview, Shown, Special};
 use skel_proto::methods::{
-    CallerClass, Empty, GetTo, ItemGet, ItemGetParams, ItemInfo, ItemList, ItemListParams, Status,
-    VaultList,
+    Base, CallerClass, Empty, GetTo, ItemGet, ItemGetParams, ItemInfo, ItemList, ItemListParams,
+    ItemPut, ItemPutParams, Status, VaultList,
 };
 use skel_proto::{Client, Code};
 use zeroize::Zeroizing;
@@ -92,7 +97,6 @@ enum Message {
     /// Up or Down.
     Move(isize),
     Select(usize),
-    Hide,
     /// Enter: copy the selected item's main field.
     Copy,
     /// What skeletald gave for copy number N.
@@ -101,7 +105,32 @@ enum Message {
     HideAfter(u64),
     /// Give up on getting the keyboard back, if still waiting.
     GiveUp(u64),
+    /// Esc: stop changing, or close.
+    Escape,
+    /// Ctrl+E: change the selected item's fields.
+    Edit,
+    /// Tab while changing.
+    Next,
+    Typed(usize, Typed),
+    /// Show or hide what was typed in a sealed field.
+    Peek(usize),
+    /// Enter while changing.
+    Save,
+    Saved(Result<(), Failed>),
     Layer(LayerEvent, SurfaceId),
+}
+
+/// What was typed in a field. iced hands each keystroke's text over as a
+/// `String` and clones messages, so this wipes its copy when dropped and
+/// never prints it. The text input keeps the value it's given as well;
+/// that copy is iced's and goes when the edit ends.
+#[derive(Clone)]
+struct Typed(Zeroizing<String>);
+
+impl std::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Typed(…)")
+    }
 }
 
 /// Why a copy didn't happen.
@@ -111,7 +140,68 @@ enum Failed {
     Gone,
     /// Refused or not approved.
     No,
+    /// Changed elsewhere since it was listed.
+    Conflict,
+    ReadOnly,
     Unreachable,
+}
+
+/// One field being changed.
+struct Change {
+    name: String,
+    sealed: bool,
+    /// Plain: what it was. Sealed: empty.
+    was: String,
+    /// Sealed: its version when listed. A save is refused if it moved.
+    version: Option<u32>,
+    now: Zeroizing<String>,
+    /// Sealed and not shown.
+    hidden: bool,
+    id: widget::Id,
+}
+
+/// The item being changed: its fields as the preview showed them.
+struct Editing {
+    vault: String,
+    item: String,
+    fields: Vec<Change>,
+    /// Sent and not answered yet.
+    saving: bool,
+}
+
+/// What a save sends: changed plain fields, typed sealed ones, and what
+/// each held when listed.
+#[derive(Default)]
+struct Changes {
+    plain: BTreeMap<String, String>,
+    sealed: Vec<(String, Zeroizing<String>)>,
+    base: BTreeMap<String, Base>,
+}
+
+/// The fields that changed. A sealed field left empty is unchanged:
+/// clearing one isn't a thing the popup does.
+fn changes(fields: &[Change]) -> Changes {
+    let mut c = Changes::default();
+    for f in fields {
+        if f.sealed {
+            if f.now.is_empty() {
+                continue;
+            }
+            c.sealed.push((f.name.clone(), f.now.clone()));
+            c.base.insert(f.name.clone(), Base::Sealed(f.version));
+        } else if *f.now != f.was {
+            c.plain.insert(f.name.clone(), f.now.to_string());
+            c.base.insert(f.name.clone(), Base::Plain(f.was.clone()));
+        }
+    }
+    c
+}
+
+/// `name=value\0…` for the sealed fields. A value with a NUL in it can't
+/// be sent.
+fn sealed_pairs(sealed: &[(String, Zeroizing<String>)]) -> Result<Zeroizing<Vec<u8>>, Failed> {
+    skel_proto::secret::encode_pairs(sealed.iter().map(|(n, v)| (n.as_str(), v.as_bytes())))
+        .ok_or(Failed::No)
 }
 
 /// A copied value. Offered to whoever pastes, as text, while it lasts.
@@ -247,8 +337,10 @@ struct Popup {
     /// Counts copies asked for, so a late answer isn't taken for a
     /// later one.
     asked: u64,
-    /// Why the last copy failed, until the selection or query changes.
-    note: Option<Failed>,
+    /// What the last copy or save did, until the selection or query
+    /// changes.
+    note: Option<&'static str>,
+    editing: Option<Editing>,
 }
 
 fn main() -> cosmic::iced::Result {
@@ -318,47 +410,95 @@ fn load(shared: &Shared) -> Seen {
     Seen::Unreachable
 }
 
+/// Takes the kept connection out, or makes one. It's taken, not
+/// locked, for the call: a sensitive vault's prompt can take a while,
+/// and the list can still load on a connection of its own meanwhile.
+fn take(shared: &Shared) -> Result<Client, Failed> {
+    let taken = shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+    match taken {
+        Some(c) => Ok(c),
+        None => connect().map_err(|_| Failed::Unreachable),
+    }
+}
+
+/// Puts a connection back, unless the list made its own meanwhile.
+fn keep(shared: &Shared, c: Client) {
+    let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.is_none() {
+        *slot = Some(c);
+    }
+}
+
+/// What an error means here. Keeps the connection unless it was lost.
+fn failed(shared: &Shared, c: Client, e: &skel_proto::RpcError) -> Failed {
+    let f = match e.kind() {
+        Some(Code::Locked) => Failed::Locked,
+        Some(Code::NotFound) => Failed::Gone,
+        Some(Code::Conflict) => Failed::Conflict,
+        Some(Code::ReadOnly) => Failed::ReadOnly,
+        // A lost connection: make a new one next time.
+        Some(Code::Internal) | None => return Failed::Unreachable,
+        Some(_) => Failed::No,
+    };
+    keep(shared, c);
+    f
+}
+
 /// Asks skeletald for `path`'s value for the clipboard. Never asked
 /// twice: a sensitive vault's prompt would show again.
 fn get(shared: &Shared, path: String) -> Result<Offer, Failed> {
-    // The connection is taken out for the call, not locked: a sensitive
-    // vault's prompt can take a while, and the list can still load on
-    // a connection of its own meanwhile.
-    let taken = shared.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut c = match taken {
-        Some(c) => c,
-        None => connect().map_err(|_| Failed::Unreachable)?,
-    };
+    let mut c = take(shared)?;
     let params = ItemGetParams {
         path,
         to: GetTo::Clipboard,
     };
-    let r = c.call::<ItemGet>(&params, &[]);
-    let keep = |c: Client| {
-        let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
-        // The list may have made its own meanwhile: keep one.
-        if slot.is_none() {
-            *slot = Some(c);
-        }
-    };
-    match r {
+    match c.call::<ItemGet>(&params, &[]) {
         Ok((_, fds)) => {
-            keep(c);
+            keep(shared, c);
             let fd = fds.into_iter().next().ok_or(Failed::Unreachable)?;
             let v = skel_proto::secret::from_fd(&fd).map_err(|_| Failed::Unreachable)?;
             Ok(Offer::new(v))
         }
-        Err(e) => {
-            let failed = match e.kind() {
-                Some(Code::Locked) => Failed::Locked,
-                Some(Code::NotFound) => Failed::Gone,
-                // A lost connection: make a new one next time.
-                Some(Code::Internal) | None => return Err(Failed::Unreachable),
-                Some(_) => Failed::No,
-            };
-            keep(c);
-            Err(failed)
+        Err(e) => Err(failed(shared, c, &e)),
+    }
+}
+
+/// Saves changed fields of `vault/item`: plain ones as text, sealed ones
+/// in a sealed memfd. skeletald refuses it if any of them changed since
+/// the list was fetched.
+fn put(shared: &Shared, path: String, ch: Changes) -> Result<(), Failed> {
+    let fd = if ch.sealed.is_empty() {
+        None
+    } else {
+        let pairs = sealed_pairs(&ch.sealed)?;
+        Some(skel_proto::secret::to_fd(&pairs).map_err(|_| Failed::Unreachable)?)
+    };
+    let mut c = take(shared)?;
+    let params = ItemPutParams {
+        path,
+        plain: ch.plain,
+        values: fd.as_ref().map(|_| 0),
+        base: ch.base,
+        ..Default::default()
+    };
+    let fds: Vec<_> = fd.iter().map(std::os::fd::AsFd::as_fd).collect();
+    match c.call::<ItemPut>(&params, &fds) {
+        Ok(_) => {
+            keep(shared, c);
+            Ok(())
         }
+        Err(e) => Err(failed(shared, c, &e)),
+    }
+}
+
+/// What a failure says under the preview.
+fn says(f: Failed) -> &'static str {
+    match f {
+        Failed::Gone => "It's gone: search again",
+        Failed::No => "Not done",
+        Failed::Conflict => "Changed elsewhere: try again",
+        Failed::ReadOnly => "This vault can't be changed here",
+        Failed::Locked | Failed::Unreachable => "Skeletal didn't answer",
     }
 }
 
@@ -436,6 +576,8 @@ impl Popup {
         self.index = None;
         self.sel = 0;
         self.note = None;
+        // Typed values go with it.
+        self.editing = None;
         // Closed before skeletald answered: don't copy after all.
         if matches!(self.copying, Copying::Here(_) | Copying::Done) {
             self.copying = Copying::Idle;
@@ -469,7 +611,7 @@ impl Popup {
     }
 
     fn copy(&mut self) -> Task<Message> {
-        if !matches!(self.copying, Copying::Idle) {
+        if self.editing.is_some() || !matches!(self.copying, Copying::Idle) {
             return Task::none();
         }
         let Some(it) = self.selected() else {
@@ -547,7 +689,7 @@ impl Popup {
             }
             Settled::Note(f) => {
                 self.copying = Copying::Idle;
-                self.note = Some(f);
+                self.note = Some(says(f));
                 return Task::none();
             }
             Settled::Paste(offer) if self.open => {
@@ -567,6 +709,84 @@ impl Popup {
         tasks.push(self.open_surface());
         tasks.push(after(REFOCUS_FOR, Message::GiveUp(self.opening)));
         Task::batch(tasks)
+    }
+
+    fn edit(&mut self) -> Task<Message> {
+        if self.editing.is_some() || !matches!(self.copying, Copying::Idle) {
+            return Task::none();
+        }
+        let Some(it) = self.selected() else {
+            return Task::none();
+        };
+        let p = skel_pick::preview(it);
+        if p.flagged {
+            return Task::none();
+        }
+        let fields: Vec<Change> = p
+            .rows
+            .iter()
+            .filter_map(|r| {
+                let f = it.fields.iter().find(|f| f.name == r.field)?;
+                let was = if f.sealed {
+                    String::new()
+                } else {
+                    f.plain.clone().unwrap_or_default()
+                };
+                Some(Change {
+                    name: f.name.clone(),
+                    sealed: f.sealed,
+                    version: f.version,
+                    now: Zeroizing::new(was.clone()),
+                    was,
+                    hidden: f.sealed,
+                    id: widget::Id::unique(),
+                })
+            })
+            .collect();
+        let Some(first) = fields.first().map(|f| f.id.clone()) else {
+            return Task::none();
+        };
+        let (vault, item) = (it.vault.clone(), it.name.clone());
+        self.note = None;
+        self.editing = Some(Editing {
+            vault,
+            item,
+            fields,
+            saving: false,
+        });
+        text_input::focus(first)
+    }
+
+    fn save(&mut self) -> Task<Message> {
+        let Some(e) = self.editing.as_mut().filter(|e| !e.saving) else {
+            return Task::none();
+        };
+        let ch = changes(&e.fields);
+        if ch.plain.is_empty() && ch.sealed.is_empty() {
+            self.editing = None;
+            return text_input::focus(self.input.clone());
+        }
+        // Kept until skeletald answers, so a failed save can be tried
+        // again without typing it all over.
+        e.saving = true;
+        let sensitive = self.sensitive.contains(&e.vault);
+        let path = format!("{}/{}", e.vault, e.item);
+        let shared = self.conn.clone();
+        let ask = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || put(&shared, path, ch))
+                    .await
+                    .unwrap_or(Err(Failed::Unreachable))
+            },
+            |r| cosmic::Action::App(Message::Saved(r)),
+        );
+        if sensitive {
+            // Skeletal's prompt asks first: get out of its way. Saved
+            // or not, the prompt was the answer.
+            Task::batch([self.hide(), ask])
+        } else {
+            ask
+        }
     }
 }
 
@@ -603,6 +823,7 @@ impl cosmic::Application for Popup {
             opening: 0,
             asked: 0,
             note: None,
+            editing: None,
         };
         // The first run is a press of the shortcut too.
         let task = app.show();
@@ -614,9 +835,22 @@ impl cosmic::Application for Popup {
             Message::Seen(n, _) if !current(self.open, self.opening, n) => {}
             Message::Seen(_, s) => {
                 if let Seen::Items(l) = &s {
+                    // Keep the same item selected when the list comes
+                    // again, as after a save.
+                    let was = self.selected().map(|i| (i.vault.clone(), i.name.clone()));
                     self.index = Some(Index::new(l.items.as_ref().clone()));
                     self.sensitive = l.sensitive.clone();
                     self.search();
+                    if let (Some((v, n)), Some(ix)) = (was, &self.index) {
+                        let items = ix.items();
+                        if let Some(i) = self
+                            .hits
+                            .iter()
+                            .position(|h| items[h.item].vault == v && items[h.item].name == n)
+                        {
+                            self.sel = i;
+                        }
+                    }
                 } else {
                     self.index = None;
                     self.hits.clear();
@@ -624,24 +858,73 @@ impl cosmic::Application for Popup {
                 self.seen = s;
             }
             Message::Query(q) => {
+                if self.editing.is_some() {
+                    return Task::none();
+                }
                 self.query = q;
                 self.note = None;
                 self.search();
             }
             Message::Move(by) => {
-                if !self.hits.is_empty() {
+                if self.editing.is_none() && !self.hits.is_empty() {
                     let last = self.hits.len() - 1;
                     self.sel = self.sel.saturating_add_signed(by).min(last);
                     self.note = None;
                 }
             }
             Message::Select(i) => {
-                if i < self.hits.len() {
+                if self.editing.is_none() && i < self.hits.len() {
                     self.sel = i;
                     self.note = None;
                 }
             }
-            Message::Hide => return self.hide(),
+            Message::Escape => {
+                if self.editing.take().is_some() {
+                    return text_input::focus(self.input.clone());
+                }
+                return self.hide();
+            }
+            Message::Edit => return self.edit(),
+            Message::Next => {
+                if self.editing.is_some() {
+                    return cosmic::iced::runtime::widget::operation::focus_next();
+                }
+            }
+            Message::Typed(i, Typed(v)) => {
+                if let Some(f) = self.editing.as_mut().and_then(|e| e.fields.get_mut(i)) {
+                    f.now = v;
+                }
+            }
+            Message::Peek(i) => {
+                if let Some(f) = self.editing.as_mut().and_then(|e| e.fields.get_mut(i)) {
+                    f.hidden = !f.hidden;
+                }
+            }
+            Message::Save => return self.save(),
+            Message::Saved(r) => {
+                if !self.open {
+                    return Task::none();
+                }
+                self.note = Some(match r {
+                    Ok(()) => "Saved",
+                    Err(f) => says(f),
+                });
+                match r {
+                    // Changed elsewhere: show what it is now. The list and
+                    // preview show the new plain values after a save too.
+                    Ok(()) | Err(Failed::Conflict) => {
+                        self.editing = None;
+                        return Task::batch([self.fetch(), text_input::focus(self.input.clone())]);
+                    }
+                    // Anything else: what was typed is still there to try
+                    // again, or Esc.
+                    Err(_) => {
+                        if let Some(e) = &mut self.editing {
+                            e.saving = false;
+                        }
+                    }
+                }
+            }
             Message::Copy => return self.copy(),
             Message::Got(n, r) => return self.got(n, r),
             Message::HideAfter(n) if n == self.opening => return self.hide(),
@@ -686,12 +969,18 @@ impl cosmic::Application for Popup {
             cosmic::iced::Event::PlatformSpecific(PlatformSpecific::Wayland(
                 wayland::Event::Layer(e, _, id),
             )) => Some(Message::Layer(e, id)),
-            cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed { key, .. }) => match key {
+            cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                key, modifiers, ..
+            }) => match key {
+                Key::Character(c) if modifiers.control() && c.as_str() == "e" => {
+                    Some(Message::Edit)
+                }
+                Key::Named(Named::Tab) => Some(Message::Next),
                 Key::Named(Named::ArrowDown) => Some(Message::Move(1)),
                 Key::Named(Named::ArrowUp) => Some(Message::Move(-1)),
                 Key::Named(Named::PageDown) => Some(Message::Move(8)),
                 Key::Named(Named::PageUp) => Some(Message::Move(-8)),
-                Key::Named(Named::Escape) => Some(Message::Hide),
+                Key::Named(Named::Escape) => Some(Message::Escape),
                 _ => None,
             },
             _ => None,
@@ -839,13 +1128,41 @@ impl Popup {
             .padding([space_xxs, 0, 0, 0])
             .into()
         };
-        for r in p.rows {
-            let v = match r.shown {
-                Shown::Plain(s) => s,
-                Shown::Masked => "••••••••".into(),
-                Shown::Empty => "—".into(),
-            };
-            col = col.push(field(r.field, v));
+        if let Some(e) = &self.editing {
+            for (i, f) in e.fields.iter().enumerate() {
+                let input = if f.sealed {
+                    text_input::secure_input(
+                        "Unchanged",
+                        f.now.as_str(),
+                        Some(Message::Peek(i)),
+                        f.hidden,
+                    )
+                } else {
+                    text_input::text_input("", f.now.as_str())
+                };
+                let input = input
+                    .id(f.id.clone())
+                    .on_input(move |v| Message::Typed(i, Typed(Zeroizing::new(v))))
+                    .on_submit(|_| Message::Save)
+                    .width(Length::Fill);
+                col = col.push(
+                    widget::column::with_children(vec![
+                        text::caption(f.name.as_str()).into(),
+                        input.into(),
+                    ])
+                    .spacing(space_xxs)
+                    .padding([space_xxs, 0, 0, 0]),
+                );
+            }
+        } else {
+            for r in p.rows {
+                let v = match r.shown {
+                    Shown::Plain(s) => s,
+                    Shown::Masked => "••••••••".into(),
+                    Shown::Empty => "—".into(),
+                };
+                col = col.push(field(r.field, v));
+            }
         }
         if let Some(Special::Code { .. }) = p.special {
             col = col.push(field("2FA code".into(), "••• •••".into()));
@@ -853,14 +1170,15 @@ impl Popup {
         if p.more > 0 {
             col = col.push(text::caption(format!("+ {} more", p.more)));
         }
-        // What Enter does, or why it just didn't.
+        // What Enter does, or what it just did.
         let foot = match (self.note, &p.primary) {
-            (Some(Failed::Gone), _) => Some("It's gone: search again".to_owned()),
-            (Some(Failed::No), _) => Some("Not copied".to_owned()),
-            (Some(_), _) => Some("Couldn't copy it".to_owned()),
+            (Some(n), _) => Some(n.to_owned()),
             (None, _) if p.flagged => None,
-            (None, Some(Action::Copy { field })) => Some(format!("Enter copies {field}")),
-            (None, _) => None,
+            (None, _) if self.editing.is_some() => Some("Enter saves · Esc cancels".to_owned()),
+            (None, Some(Action::Copy { field })) => {
+                Some(format!("Enter copies {field} · Ctrl+E changes"))
+            }
+            (None, _) => Some("Ctrl+E changes".to_owned()),
         };
         let mut pane = widget::column::with_capacity(2).push(
             widget::container(scrollable(col))
@@ -952,5 +1270,63 @@ mod tests {
         assert!(!current(true, 3, 2), "from an earlier opening");
         assert!(!current(false, 3, 3), "closed meanwhile");
         assert!(!current(false, 3, 2));
+    }
+
+    fn field(name: &str, sealed: bool, was: &str, now: &str) -> Change {
+        Change {
+            name: name.into(),
+            sealed,
+            was: was.into(),
+            version: sealed.then_some(4),
+            now: Zeroizing::new(now.into()),
+            hidden: sealed,
+            id: widget::Id::unique(),
+        }
+    }
+
+    #[test]
+    fn a_save_sends_only_what_changed() {
+        let ch = changes(&[
+            field("username", false, "oz", "oz"),
+            field("url", false, "a.example", "b.example"),
+            field("password", true, "", ""),
+            field("totp", true, "", "JBSWY3DP"),
+        ]);
+        // An unchanged plain field and an empty sealed one stay out: an
+        // empty box never clears a secret.
+        assert_eq!(ch.plain.len(), 1);
+        assert_eq!(ch.plain["url"], "b.example");
+        let names: Vec<_> = ch.sealed.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["totp"]);
+        // Each changed field says what it was, so a change made elsewhere
+        // meanwhile is refused rather than saved over.
+        assert_eq!(ch.base.len(), 2);
+        assert_eq!(ch.base["url"], Base::Plain("a.example".into()));
+        assert_eq!(ch.base["totp"], Base::Sealed(Some(4)));
+        // Nothing typed: nothing to send.
+        let none = changes(&[
+            field("username", false, "oz", "oz"),
+            field("password", true, "", ""),
+        ]);
+        assert!(none.plain.is_empty() && none.sealed.is_empty() && none.base.is_empty());
+    }
+
+    #[test]
+    fn a_secret_with_a_nul_is_not_sent() {
+        let ok = [("password".to_owned(), Zeroizing::new("a b".to_owned()))];
+        assert_eq!(
+            sealed_pairs(&ok).ok().as_deref().map(Vec::as_slice),
+            Some(&b"password=a b\0"[..])
+        );
+        let nul = [("password".to_owned(), Zeroizing::new("a\0b".to_owned()))];
+        assert!(matches!(sealed_pairs(&nul), Err(Failed::No)));
+        assert_eq!(says(Failed::No), "Not done");
+        assert_eq!(says(Failed::Conflict), "Changed elsewhere: try again");
+    }
+
+    #[test]
+    fn typed_text_is_never_printed() {
+        let m = Message::Typed(0, Typed(Zeroizing::new("hunter2".into())));
+        assert!(!format!("{m:?}").contains("hunter2"));
     }
 }

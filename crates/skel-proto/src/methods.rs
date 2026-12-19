@@ -283,6 +283,21 @@ pub struct ItemPutParams {
     /// Refuse if the item already exists.
     #[serde(default)]
     pub create: bool,
+    /// Refuse with `Conflict` unless each named field still holds what
+    /// the caller last saw, so an edit made elsewhere meanwhile isn't
+    /// saved over.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base: BTreeMap<String, Base>,
+}
+
+/// What a field held when the caller listed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Base {
+    /// A plain field's text.
+    Plain(String),
+    /// A sealed field's version.
+    Sealed(Option<u32>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
