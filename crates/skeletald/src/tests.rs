@@ -1177,11 +1177,18 @@ fn who_may_call_what() {
         assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
         let popup = matches!(
             m,
-            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
+            "hello"
+                | "status"
+                | "vault.list"
+                | "item.list"
+                | "item.get"
+                | "item.code"
+                | "item.put"
+                | "item.generate"
         );
         assert_eq!(allowed(Class::Popup, false, m), popup, "popup {m}");
         // Opened by another program: the same, but no saving.
-        let opened = popup && m != "item.put";
+        let opened = popup && !matches!(m, "item.put" | "item.generate");
         assert_eq!(
             allowed(Class::OpenedPopup, false, m),
             opened,
@@ -2932,6 +2939,108 @@ fn an_opened_popup_asks_for_codes_and_shows_too() {
         );
     }
     assert!(seen.shown.lock().unwrap().is_empty());
+}
+
+/// The popup makes a new value for a sealed field an item has, from the
+/// field's own recipe, and nothing else; a sensitive vault asks first.
+#[test]
+fn the_popup_makes_new_values_for_existing_fields() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let user = ItemPutParams {
+        path: "personal/github".into(),
+        plain: [("username".to_owned(), "oz".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&user, &[]).unwrap();
+
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    let make = |p: &mut Client, path: &str| {
+        p.call::<ItemGenerate>(
+            &ItemGenerateParams {
+                path: path.into(),
+                item_type: None,
+                recipe: None,
+            },
+            &[],
+        )
+        .map(|(r, _)| r.version)
+    };
+    let value = |p: &mut Client| {
+        let (_, fds) = p
+            .call::<ItemGet>(
+                &ItemGetParams {
+                    path: "personal/github#password".into(),
+                    to: GetTo::Clipboard,
+                    ask: false,
+                },
+                &[],
+            )
+            .unwrap();
+        String::from_utf8(secret::from_fd(&fds[0]).unwrap().to_vec()).unwrap()
+    };
+    let v = make(&mut p, "personal/github#password").unwrap();
+    assert!(v > 1);
+    assert_ne!(value(&mut p), "hunter2");
+    assert!(seen.shown.lock().unwrap().is_empty());
+
+    // Not a plain field, a new field, a new item, or no field named.
+    for path in [
+        "personal/github#username",
+        "personal/github#pin",
+        "personal/new#password",
+        "personal/github",
+    ] {
+        assert!(make(&mut p, path).is_err(), "{path}");
+    }
+    // Nor a type or recipe of its own.
+    let own = ItemGenerateParams {
+        path: "personal/github#password".into(),
+        item_type: Some("login".into()),
+        recipe: None,
+    };
+    assert_eq!(
+        code(p.call::<ItemGenerate>(&own, &[]).unwrap_err()),
+        Code::Refused
+    );
+    assert!(seen.shown.lock().unwrap().is_empty());
+
+    // Opened by another program: never.
+    let mut o = connect_prompted(&kh, Class::OpenedPopup, seen.clone());
+    assert_eq!(
+        code(make(&mut o, "personal/github#password").unwrap_err()),
+        Code::Refused
+    );
+
+    // A sensitive vault asks first.
+    t.call::<VaultSensitive>(
+        &VaultSensitiveParams {
+            vault: "personal".into(),
+            on: true,
+        },
+        &[],
+    )
+    .unwrap();
+    make(&mut p, "personal/github#password").unwrap();
+    let titles: Vec<String> = seen
+        .shown
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.title.clone())
+        .collect();
+    assert_eq!(titles, ["Replace this value with a new one?"]);
 }
 
 /// The shell hook (CLI-4): only values you allowed for the shell, from

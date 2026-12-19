@@ -371,6 +371,31 @@ pub fn need(
             }
             popup_get(kh, peer, p, req.method == ItemCode::NAME)
         }
+        ItemGenerate::NAME if peer.class == Class::Popup => {
+            let p: ItemGenerateParams = req.params()?;
+            if locked() {
+                return Err(locked_err());
+            }
+            let (vname, _, _) = crate::vault::split_path(&p.path)?;
+            let sensitive = {
+                let mut kh = kh.lock().unwrap_or_else(|e| e.into_inner());
+                // Refused before anyone is asked; the server checks again
+                // when it writes.
+                crate::server::popup_generate_ok(&mut kh, &p)?;
+                kh.is_sensitive(&vname).unwrap_or(true)
+            };
+            if sensitive {
+                ask(confirm(
+                    peer,
+                    "Replace this value with a new one?",
+                    None,
+                    vec![p.path],
+                    vec![choice("cancel", "Cancel"), primary("replace", "Replace")],
+                ))
+            } else {
+                Ok(Need::Nothing)
+            }
+        }
         ItemPut::NAME if peer.class == Class::Popup => {
             let p: ItemPutParams = req.params()?;
             if locked() {

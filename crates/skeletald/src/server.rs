@@ -129,6 +129,34 @@ pub(crate) fn popup_put_ok(
     Ok(())
 }
 
+/// Whether the popup may make a new value for `p`: a sealed field the
+/// item already has, from that field's own recipe (or the default), on
+/// an item with an intact seal. Anything else is the editor's job.
+pub(crate) fn popup_generate_ok(
+    kh: &mut crate::keyholder::Keyholder,
+    p: &ItemGenerateParams,
+) -> Result<(), RpcError> {
+    let no =
+        |why: &str| Err(rpc(Code::Refused, why.to_owned()).fix("make that change in your editor"));
+    if p.item_type.is_some() || p.recipe.is_some() {
+        return no("the popup only makes new values for fields an item already has");
+    }
+    let (vault, item, field) = crate::vault::split_path(&p.path)?;
+    let Some(field) = field else {
+        return Err(rpc(Code::Invalid, "name the field (vault/item#field)"));
+    };
+    let Some(info) = kh.item_info(&vault, &item)? else {
+        return Err(rpc(Code::NotFound, format!("no item `{vault}/{item}`")));
+    };
+    if info.flagged {
+        return no("this item was changed outside Skeletal");
+    }
+    if !info.fields.iter().any(|f| f.name == field && f.sealed) {
+        return no("the popup only makes new values for fields an item already has");
+    }
+    Ok(())
+}
+
 /// What each class may call (SPEC-003 section 3; M1 subset).
 pub fn allowed(class: Class, root: bool, method: &str) -> bool {
     if root {
@@ -142,10 +170,18 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         // The panel applet: state and the Lock button, never values.
         Class::Helper => matches!(method, "hello" | "status" | "lock" | "applet.state"),
         // The search popup: lists, copies and shows (gestures decide
-        // which ask), and saves one item's existing fields (M3 Q1, D38).
+        // which ask), and saves one item's existing fields or makes a new
+        // value for one (M3 Q1, D38).
         Class::Popup => matches!(
             method,
-            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.code" | "item.put"
+            "hello"
+                | "status"
+                | "vault.list"
+                | "item.list"
+                | "item.get"
+                | "item.code"
+                | "item.put"
+                | "item.generate"
         ),
         // Started by something other than the shortcut (an editor's click
         // on a sealed value): finds and copies, but every value asks
@@ -491,6 +527,10 @@ impl Server {
             }
             ItemGenerate::NAME => {
                 let p: ItemGenerateParams = req.params()?;
+                // Checked with `kh` held through the write, as for a put.
+                if peer.class == Class::Popup {
+                    popup_generate_ok(&mut kh, &p)?;
+                }
                 ok(
                     id,
                     &WriteResult {

@@ -30,8 +30,12 @@
 //!
 //! Ctrl+E changes the fields shown, in place (J10): plain ones start
 //! filled in, sealed ones start empty and stay as they are unless typed
-//! over. Enter saves, Esc puts it back. Anything else about an item is
-//! changed in the editor.
+//! over. Enter saves, Esc puts it back. Generate gives a sealed field a
+//! new value from its recipe. Anything else about an item is changed in
+//! the editor.
+//!
+//! A sealed field's dots can be shown, after Skeletal's prompt; the value
+//! stays until the popup closes or another item is picked.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -57,8 +61,9 @@ use cosmic::widget::{self, divider, scrollable, text, text_input};
 use cosmic::{Element, theme};
 use skel_pick::{Action, Hit, Index, Preview, Shown, Special};
 use skel_proto::methods::{
-    Base, CallerClass, EVERY_VALUE_ASKS, Empty, GetTo, ItemCode, ItemGet, ItemGetParams, ItemInfo,
-    ItemList, ItemListParams, ItemPut, ItemPutParams, Status, VaultList,
+    Base, CallerClass, EVERY_VALUE_ASKS, Empty, GetTo, ItemCode, ItemGenerate, ItemGenerateParams,
+    ItemGet, ItemGetParams, ItemInfo, ItemList, ItemListParams, ItemPut, ItemPutParams, Status,
+    VaultList,
 };
 use skel_proto::{Client, Code};
 use zeroize::Zeroizing;
@@ -131,6 +136,13 @@ enum Message {
     /// Enter while changing.
     Save,
     Saved(Result<(), Failed>),
+    /// Show a sealed field's value, after Skeletal's prompt.
+    Reveal(String),
+    /// What skeletald gave for show number N.
+    Revealed(u64, Result<Offer, Failed>),
+    /// Replace the sealed field at this place in the form with a new
+    /// value from its recipe.
+    Generate(usize),
     /// Copy number N's value was wiped.
     Cleared(u64),
     /// Closed: go, if started by another program and nothing is left.
@@ -606,6 +618,10 @@ struct Popup {
     /// copied is left to paste, so the shortcut's next press starts a
     /// popup of its own.
     leave: bool,
+    /// Show number N, asked for this field, waiting on Skeletal's prompt.
+    revealing: Option<(u64, Target)>,
+    /// The value shown in place of the dots.
+    revealed: Option<Revealed>,
 }
 
 fn main() -> cosmic::iced::Result {
@@ -747,13 +763,9 @@ fn failed(shared: &Shared, c: Client, e: &skel_proto::RpcError) -> Failed {
 /// Asks skeletald for `path`'s value for the clipboard, or with `code`
 /// the current 2FA code from it. Never asked twice: a sensitive vault's
 /// prompt would show again.
-fn get(shared: &Shared, path: String, code: bool, ask: bool) -> Result<Offer, Failed> {
+fn get(shared: &Shared, path: String, to: GetTo, code: bool, ask: bool) -> Result<Offer, Failed> {
     let mut c = take(shared)?;
-    let params = ItemGetParams {
-        path,
-        to: GetTo::Clipboard,
-        ask,
-    };
+    let params = ItemGetParams { path, to, ask };
     let r = if code {
         c.call::<ItemCode>(&params, &[]).map(|(_, fds)| fds)
     } else {
@@ -795,6 +807,39 @@ fn put(shared: &Shared, path: String, ch: Changes) -> Result<(), Failed> {
             Ok(())
         }
         Err(e) => Err(failed(shared, c, &e)),
+    }
+}
+
+/// Replaces `vault/item#field`'s value with a new one from the field's
+/// recipe. skeletald refuses anything but a sealed field the item has.
+fn generate(shared: &Shared, path: String) -> Result<(), Failed> {
+    let mut c = take(shared)?;
+    let params = ItemGenerateParams {
+        path,
+        item_type: None,
+        recipe: None,
+    };
+    match c.call::<ItemGenerate>(&params, &[]) {
+        Ok(_) => {
+            keep(shared, c);
+            Ok(())
+        }
+        Err(e) => Err(failed(shared, c, &e)),
+    }
+}
+
+/// A sealed value shown on screen, until the popup closes or another
+/// item is picked.
+struct Revealed {
+    vault: String,
+    item: String,
+    field: String,
+    value: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Revealed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Revealed({}/{}#{})", self.vault, self.item, self.field)
     }
 }
 
@@ -883,8 +928,9 @@ impl Popup {
         self.index = None;
         self.sel = 0;
         self.note = None;
-        // Typed values go with it.
+        // Typed and shown values go with it.
         self.editing = None;
+        self.revealed = None;
         self.target = None;
         self.field = None;
         // Closed before skeletald answered: don't copy after all.
@@ -981,9 +1027,11 @@ impl Popup {
         let n = self.asked;
         let ask = Task::perform(
             async move {
-                tokio::task::spawn_blocking(move || get(&shared, path, code, prompted))
-                    .await
-                    .unwrap_or(Err(Failed::Unreachable))
+                tokio::task::spawn_blocking(move || {
+                    get(&shared, path, GetTo::Clipboard, code, prompted)
+                })
+                .await
+                .unwrap_or(Err(Failed::Unreachable))
             },
             move |r| cosmic::Action::App(Message::Got(n, r)),
         );
@@ -1102,6 +1150,8 @@ impl Popup {
         };
         let (vault, item) = (it.vault.clone(), it.name.clone());
         self.note = None;
+        // Whatever is saved or generated now, a shown value would be old.
+        self.revealed = None;
         self.editing = Some(Editing {
             vault,
             item,
@@ -1109,6 +1159,115 @@ impl Popup {
             saving: false,
         });
         text_input::focus(first)
+    }
+
+    /// Asks skeletald to show `field` of the selected item. Skeletal's
+    /// prompt always asks first, so the popup gets out of its way and
+    /// opens again on the same item with the value in place.
+    fn reveal(&mut self, field: String) -> Task<Message> {
+        if self.editing.is_some()
+            || !matches!(self.copying, Copying::Idle)
+            || self.revealing.is_some()
+        {
+            return Task::none();
+        }
+        let Some(it) = self.selected() else {
+            return Task::none();
+        };
+        if it.flagged || !it.fields.iter().any(|f| f.name == field && f.sealed) {
+            return Task::none();
+        }
+        let t = Target {
+            vault: it.vault.clone(),
+            item: it.name.clone(),
+            field: Some(field),
+        };
+        let path = format!(
+            "{}/{}#{}",
+            t.vault,
+            t.item,
+            t.field.as_deref().unwrap_or("")
+        );
+        let ask = self.asks;
+        let shared = self.conn.clone();
+        self.asked += 1;
+        let n = self.asked;
+        let task = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || get(&shared, path, GetTo::Screen, false, ask))
+                    .await
+                    .unwrap_or(Err(Failed::Unreachable))
+            },
+            move |r| cosmic::Action::App(Message::Revealed(n, r)),
+        );
+        let hide = self.hide();
+        self.revealing = Some((n, t));
+        Task::batch([hide, task])
+    }
+
+    /// Opens again on the item, showing the value; or, refused or
+    /// cancelled, stays closed.
+    fn shown(&mut self, n: u64, r: Result<Offer, Failed>) -> Task<Message> {
+        let Some((m, t)) = self.revealing.take() else {
+            return Task::none();
+        };
+        if m != n {
+            self.revealing = Some((m, t));
+            return Task::none();
+        }
+        let Ok(offer) = r else {
+            return self.leave_later();
+        };
+        if self.open {
+            // Opened again meanwhile: the value isn't shown there.
+            return Task::none();
+        }
+        let value = {
+            let v = offer.0.lock().unwrap_or_else(|e| e.into_inner());
+            Zeroizing::new(String::from_utf8_lossy(&v).into_owned())
+        };
+        offer.wipe();
+        self.revealed = Some(Revealed {
+            vault: t.vault.clone(),
+            item: t.item.clone(),
+            field: t.field.clone().unwrap_or_default(),
+            value,
+        });
+        self.target = Some(t);
+        self.show()
+    }
+
+    /// Replaces the sealed field at `i` in the form with a new value
+    /// from its recipe, then closes the form as a save does.
+    fn generate(&mut self, i: usize) -> Task<Message> {
+        let Some(e) = self.editing.as_mut().filter(|e| !e.saving) else {
+            return Task::none();
+        };
+        // Typed changes would be lost: save or cancel them first.
+        let ch = changes(&e.fields);
+        if !ch.plain.is_empty() || !ch.sealed.is_empty() {
+            return Task::none();
+        }
+        let Some(f) = e.fields.get(i).filter(|f| f.sealed) else {
+            return Task::none();
+        };
+        e.saving = true;
+        let sensitive = self.sensitive.contains(&e.vault);
+        let path = format!("{}/{}#{}", e.vault, e.item, f.name);
+        let shared = self.conn.clone();
+        let ask = Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || generate(&shared, path))
+                    .await
+                    .unwrap_or(Err(Failed::Unreachable))
+            },
+            |r| cosmic::Action::App(Message::Saved(r)),
+        );
+        if sensitive {
+            Task::batch([self.hide(), ask])
+        } else {
+            ask
+        }
     }
 
     fn save(&mut self) -> Task<Message> {
@@ -1183,6 +1342,8 @@ impl cosmic::Application for Popup {
             leave: target.is_some(),
             target,
             field: None,
+            revealing: None,
+            revealed: None,
         };
         // The first run is a press of the shortcut too.
         let task = app.show();
@@ -1231,6 +1392,7 @@ impl cosmic::Application for Popup {
                 self.query = q;
                 self.note = None;
                 self.field = None;
+                self.revealed = None;
                 self.search();
             }
             Message::Move(by) => {
@@ -1239,10 +1401,14 @@ impl cosmic::Application for Popup {
                     self.sel = self.sel.saturating_add_signed(by).min(last);
                     self.note = None;
                     self.field = None;
+                    self.revealed = None;
                 }
             }
             Message::Select(i) => {
                 if self.editing.is_none() && i < self.hits.len() {
+                    if i != self.sel {
+                        self.revealed = None;
+                    }
                     self.sel = i;
                     self.note = None;
                     self.field = None;
@@ -1271,6 +1437,9 @@ impl cosmic::Application for Popup {
                 }
             }
             Message::Save => return self.save(),
+            Message::Reveal(field) => return self.reveal(field),
+            Message::Revealed(n, r) => return self.shown(n, r),
+            Message::Generate(i) => return self.generate(i),
             Message::Saved(r) => {
                 if !self.open {
                     return Task::none();
@@ -1317,6 +1486,7 @@ impl cosmic::Application for Popup {
                     && !self.open
                     && self.offer.is_none()
                     && matches!(self.copying, Copying::Idle)
+                    && self.revealing.is_none()
                 {
                     std::process::exit(0);
                 }
@@ -1508,7 +1678,7 @@ impl Popup {
             .into()
     }
 
-    fn preview(&self) -> Element<'_, Message> {
+    fn preview<'a>(&'a self) -> Element<'a, Message> {
         let Some(it) = self.selected() else {
             return widget::Space::new().into();
         };
@@ -1527,15 +1697,18 @@ impl Popup {
                 "Changed outside Skeletal: check it in your editor",
             ));
         }
-        let field = |label: String, value: String| -> Element<'_, Message> {
+        fn row<'a>(label: String, value: Cow<'a, str>, pad: u16) -> Element<'a, Message> {
             widget::column::with_children(vec![
                 text::caption(label).into(),
                 text::body(value).into(),
             ])
-            .padding([space_xxs, 0, 0, 0])
+            .padding([pad, 0, 0, 0])
             .into()
-        };
+        }
+        let field = |label: String, value: Cow<'a, str>| row(label, value, space_xxs);
         if let Some(e) = &self.editing {
+            let ch = changes(&e.fields);
+            let nothing_typed = !e.saving && ch.plain.is_empty() && ch.sealed.is_empty();
             for (i, f) in e.fields.iter().enumerate() {
                 let input = if f.sealed {
                     text_input::secure_input(
@@ -1552,10 +1725,25 @@ impl Popup {
                     .on_input(move |v| Message::Typed(i, Typed(Zeroizing::new(v))))
                     .on_submit(|_| Message::Save)
                     .width(Length::Fill);
+                // A sealed field can get a new value from its recipe,
+                // once nothing typed would be lost.
+                let line: Element<'_, Message> = if f.sealed {
+                    widget::row::with_children(vec![
+                        input.into(),
+                        widget::button::text("Generate")
+                            .on_press_maybe(nothing_typed.then_some(Message::Generate(i)))
+                            .into(),
+                    ])
+                    .spacing(space_xxs)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    input.into()
+                };
                 col = col.push(
                     widget::column::with_children(vec![
                         text::caption(f.name.as_str()).into(),
-                        input.into(),
+                        line,
                     ])
                     .spacing(space_xxs)
                     .padding([space_xxs, 0, 0, 0]),
@@ -1563,23 +1751,49 @@ impl Popup {
             }
         } else {
             for r in p.rows {
-                let v = match r.shown {
-                    Shown::Plain(s) => s,
-                    Shown::Masked => "••••••••".into(),
-                    Shown::Empty => "—".into(),
+                let masked = matches!(r.shown, Shown::Masked);
+                let shown = self
+                    .revealed
+                    .as_ref()
+                    .filter(|v| v.vault == it.vault && v.item == it.name && v.field == r.field);
+                // A shown value is lent to the text widget, not copied
+                // here; the widget's own copy isn't wiped (U3).
+                let v: Cow<'_, str> = match (r.shown, shown) {
+                    (Shown::Masked, Some(v)) => Cow::Borrowed(v.value.as_str()),
+                    (Shown::Plain(s), _) => Cow::Owned(s),
+                    (Shown::Masked, None) => Cow::Borrowed("••••••••"),
+                    (Shown::Empty, _) => Cow::Borrowed("—"),
                 };
-                if self.field.as_deref() == Some(r.field.as_str()) {
+                let name = r.field.clone();
+                let one: Element<'_, Message> = if self.field.as_deref() == Some(r.field.as_str()) {
                     // The field another program asked for: Enter copies it.
-                    col = col.push(
-                        widget::column::with_children(vec![
-                            text::caption_heading(r.field).into(),
-                            text::heading(v).into(),
-                        ])
-                        .padding([space_xxs, 0, 0, 0]),
-                    );
+                    widget::column::with_children(vec![
+                        text::caption_heading(r.field).into(),
+                        text::heading(v).into(),
+                    ])
+                    .padding([space_xxs, 0, 0, 0])
+                    .into()
                 } else {
-                    col = col.push(field(r.field, v));
-                }
+                    field(r.field, v)
+                };
+                // Dots can be shown, after Skeletal's prompt; the same
+                // control as COSMIC's password fields.
+                col = col.push(if masked && shown.is_none() && !p.flagged {
+                    widget::row::with_children(vec![
+                        widget::container(one).width(Length::Fill).into(),
+                        widget::button::custom(
+                            widget::icon::from_name("document-properties-symbolic").size(16),
+                        )
+                        .class(theme::Button::Icon)
+                        .on_press(Message::Reveal(name))
+                        .padding(8)
+                        .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    one
+                });
             }
         }
         if let Some(Special::Code { .. }) = p.special {
@@ -1829,6 +2043,17 @@ mod tests {
         assert!(matches!(sealed_pairs(&nul), Err(Failed::No)));
         assert_eq!(says(Failed::No), "Not done");
         assert_eq!(says(Failed::Conflict), "Changed elsewhere: try again");
+    }
+
+    #[test]
+    fn a_shown_value_is_never_printed() {
+        let r = Revealed {
+            vault: "work".into(),
+            item: "github".into(),
+            field: "password".into(),
+            value: Zeroizing::new("hunter2".into()),
+        };
+        assert!(!format!("{r:?}").contains("hunter2"));
     }
 
     #[test]
@@ -2092,5 +2317,107 @@ mod tests {
             String::from_utf8_lossy(&out.stdout)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    /// A popup with one login in its list, open, as if skeletald had
+    /// answered.
+    fn popup_with_login() -> Popup {
+        use cosmic::Application;
+        use skel_proto::methods::FieldInfo;
+        let (mut app, _) = Popup::init(Core::default(), Args::default());
+        let item = ItemInfo {
+            vault: "work".into(),
+            name: "github".into(),
+            item_type: "login".into(),
+            env: None,
+            tags: vec![],
+            fields: vec![FieldInfo {
+                name: "password".into(),
+                sealed: true,
+                plain: None,
+                version: Some(1),
+                generate: false,
+            }],
+            flagged: false,
+        };
+        listed(&mut app, item);
+        app
+    }
+
+    fn listed(app: &mut Popup, item: ItemInfo) {
+        app.index = Some(Index::new(vec![item]));
+        app.search();
+    }
+
+    #[test]
+    fn a_shown_value_goes_with_the_item_or_a_change() {
+        use cosmic::Application;
+        let mut app = popup_with_login();
+        let item = app.selected().unwrap().clone();
+        assert!(app.open);
+        let _ = app.reveal("password".into());
+        // Out of the prompt's way.
+        assert!(!app.open);
+        let n = app.revealing.as_ref().unwrap().0;
+        // A late answer for another show does nothing.
+        let _ = app.shown(n + 1, Ok(offer("stale")));
+        assert!(app.revealed.is_none());
+        let _ = app.shown(n, Ok(offer("hunter2")));
+        assert!(app.open);
+        assert_eq!(app.revealed.as_ref().unwrap().value.as_str(), "hunter2");
+        // Opens again on the same item and field.
+        assert_eq!(
+            app.target.as_ref().unwrap().field.as_deref(),
+            Some("password")
+        );
+
+        // Searching again clears it.
+        listed(&mut app, item.clone());
+        let _ = app.update(Message::Query("git".into()));
+        assert!(app.revealed.is_none());
+
+        // So does starting a change: a new value would make it old.
+        app.revealed = Some(Revealed {
+            vault: "work".into(),
+            item: "github".into(),
+            field: "password".into(),
+            value: Zeroizing::new("hunter2".into()),
+        });
+        let _ = app.edit();
+        assert!(app.editing.is_some());
+        assert!(app.revealed.is_none());
+
+        // And closing.
+        app.revealed = Some(Revealed {
+            vault: "work".into(),
+            item: "github".into(),
+            field: "password".into(),
+            value: Zeroizing::new("hunter2".into()),
+        });
+        let _ = app.hide();
+        assert!(app.revealed.is_none());
+    }
+
+    #[test]
+    fn a_refused_show_stays_closed() {
+        let mut app = popup_with_login();
+        let _ = app.reveal("password".into());
+        let n = app.revealing.as_ref().unwrap().0;
+        let _ = app.shown(n, Err(Failed::No));
+        assert!(!app.open);
+        assert!(app.revealed.is_none() && app.revealing.is_none());
+    }
+
+    #[test]
+    fn generate_waits_until_nothing_typed_would_be_lost() {
+        use cosmic::Application;
+        let mut app = popup_with_login();
+        let _ = app.edit();
+        let _ = app.update(Message::Typed(0, Typed(Zeroizing::new("typed".into()))));
+        let _ = app.generate(0);
+        assert!(!app.editing.as_ref().unwrap().saving);
+        let _ = app.update(Message::Typed(0, Typed(Zeroizing::new(String::new()))));
+        let _ = app.generate(0);
+        assert!(app.editing.as_ref().unwrap().saving);
     }
 }
