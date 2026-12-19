@@ -49,7 +49,7 @@ use serde::de::DeserializeOwned;
 
 use crate::analysis::{Analysis, Claim, FieldSpan, Mode, Outline, Severity};
 use crate::complete;
-use crate::lines::{Encoding, LineIndex};
+use crate::lines::{self, Encoding, LineIndex};
 use crate::nav;
 use crate::service::{self, Answer, Job, NotSealed, Service, Why};
 use lsp_types::request::{PrepareRenameRequest, Rename};
@@ -200,6 +200,8 @@ pub struct Server {
     home: Option<PathBuf>,
     /// The workspace folders, for repo files.
     roots: Vec<PathBuf>,
+    /// Their files' texts, while unchanged on disk.
+    disk: std::cell::RefCell<nav::DiskCache>,
 }
 
 /// Runs the server on a connection until the client shuts it down.
@@ -292,6 +294,7 @@ pub fn run_in(
         next_id: 1,
         home,
         roots,
+        disk: Default::default(),
     };
     server.main_loop()
 }
@@ -883,15 +886,7 @@ impl Server {
                     return Ok(());
                 };
                 for change in p.content_changes {
-                    match change.range {
-                        Some(r) => {
-                            let lines = LineIndex::new(&doc.text);
-                            let a = lines.offset(&doc.text, r.start, enc);
-                            let b = lines.offset(&doc.text, r.end, enc).max(a);
-                            doc.text.replace_range(a..b, &change.text);
-                        }
-                        None => doc.text = change.text,
-                    }
+                    lines::apply_change(&mut doc.text, change.range, &change.text, enc);
                 }
                 doc.version = p.text_document.version;
                 doc.reanalyse();
@@ -1105,13 +1100,18 @@ impl Server {
             .iter()
             .map(|(uri, d)| nav::Source {
                 uri: uri.clone(),
-                text: d.text.clone(),
+                text: std::sync::Arc::from(d.text.as_str()),
             })
             .collect();
         out.sort_by(|a, b| a.uri.cmp(&b.uri));
         // By path: clients encode URIs in their own ways.
         let open: HashSet<PathBuf> = self.docs.keys().filter_map(|u| nav::uri_path(u)).collect();
-        out.extend(nav::disk_sources(self.home.as_deref(), &self.roots, &open));
+        out.extend(nav::disk_sources(
+            self.home.as_deref(),
+            &self.roots,
+            &open,
+            &mut self.disk.borrow_mut(),
+        ));
         out
     }
 

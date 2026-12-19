@@ -15,6 +15,8 @@ use skel_proto::methods::{
 use crate::server;
 use crate::service::{NotSealed, Offline, Service, Why};
 
+mod sync_fuzz;
+
 const SEALED: &str = "skeletal:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 fn vault() -> String {
@@ -846,10 +848,7 @@ struct Dir(std::path::PathBuf);
 
 impl Dir {
     fn new(name: &str) -> Dir {
-        let d = std::env::temp_dir().join(format!("skel-lsp-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).expect("temp dir");
-        Dir(d)
+        Dir(crate::nav::tests::private_dir(&format!("skel-lsp-{name}")))
     }
 
     fn uri(&self, file: &str) -> String {
