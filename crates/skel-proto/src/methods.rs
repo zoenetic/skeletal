@@ -562,6 +562,60 @@ pub struct EnvUseResult {
 
 method!(EnvUse, "env.use", EnvUseParams, EnvUseResult);
 
+// The shell hook (SPEC-004 CLI-4, C1, N4, V4, M9)
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvResolveParams {
+    /// The `digest` of the answer the shell last acted on, "" for none.
+    #[serde(default)]
+    pub have: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvResolveResult {
+    /// The repo skeletald found from the caller's folder, if any.
+    pub repo: Option<String>,
+    /// Stands for this answer without giving anything in it away. "" when
+    /// there's nothing to load. When it equals `have`, nothing changed and
+    /// no values are sent.
+    pub digest: String,
+    /// `NAME=value\0…` to load in place of what's loaded now.
+    pub values: Option<Fd>,
+    /// Values the repo has that aren't allowed for the shell yet (new, or
+    /// from another vault than you allowed): `skel allow`.
+    pub waiting: Vec<String>,
+    /// Left out: from a sensitive vault, which never loads on cd.
+    pub sensitive: Vec<String>,
+    /// Allowed, but couldn't be read: the item or vault is gone, it's no
+    /// longer exported under this name, or it isn't usable as a variable.
+    #[serde(default)]
+    pub unreadable: Vec<String>,
+    /// Skeletal is locked, so nothing loads.
+    pub locked: bool,
+}
+
+method!(
+    EnvResolve,
+    "env.resolve",
+    EnvResolveParams,
+    EnvResolveResult
+);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookAllowResult {
+    /// What the shell hook now loads in this repo.
+    pub names: Vec<String>,
+}
+
+// Lets the shell hook load this repo's values (asks in Skeletal's window).
+method!(HookAllow, "hook.allow", Empty, HookAllowResult);
+
+// Stops the shell hook loading this repo's values.
+method!(HookDeny, "hook.deny", Empty, Empty);
+
 // Audit
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

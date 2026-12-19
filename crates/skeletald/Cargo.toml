@@ -15,7 +15,7 @@ name = "skeletald"
 path = "src/main.rs"
 
 [dependencies]
-blake3 = { version = "1.8.8", default-features = false }
+blake3 = { version = "1.8.8", default-features = false, features = ["zeroize"] }
 listenfd = "1.0.2"
 rustix = { version = "1.1.6", features = ["net", "fs", "process", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
