@@ -19,6 +19,9 @@ pub use client::Client;
 pub use error::{Code, RpcError};
 pub use frame::Conn;
 pub use rpc::{Request, Response};
+/// For programs that hold a value briefly (the entry prompt), without a
+/// dependency of their own.
+pub use zeroize;
 
 /// API major version (SPEC-003 section 7).
 pub const API: u32 = 1;

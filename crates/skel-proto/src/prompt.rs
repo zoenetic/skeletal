@@ -44,6 +44,9 @@ pub enum Kind {
     /// Something else wants a value or a change: an agent's command, a
     /// sensitive vault, a new MCP server, a mode change.
     Approve,
+    /// Type or paste a new value for one field (hidden entry). The value
+    /// comes back by fd with the second choice, never in the JSON.
+    Entry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +102,10 @@ pub struct Answer {
     pub shown: String,
     /// One of the offered [`Choice::id`]s.
     pub choice: String,
+    /// [`Kind::Entry`] only, with its second choice: index of the fd that
+    /// carries the value typed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<u8>,
 }
 
 impl Show {
@@ -135,6 +142,9 @@ impl Show {
         }
         if self.choices.iter().filter(|c| c.primary).count() > 1 {
             return Err("at most one primary choice");
+        }
+        if self.kind == Kind::Entry && (self.choices.len() != 2 || self.choices[1].danger) {
+            return Err("an entry prompt has Cancel and one safe way to save");
         }
         text(&self.id, MAX_LABEL, false)?;
         text(&self.title, MAX_TITLE, false)?;
@@ -242,9 +252,31 @@ pub mod client {
             id: show.id.clone(),
             shown: shown.to_owned(),
             choice: choice.to_owned(),
+            value: None,
         };
         let body = serde_json::to_vec(&a).map_err(io::Error::other)?;
         conn.send(&body, &[])
+    }
+
+    /// Sends an entry prompt's answer with the value typed, in a sealed
+    /// memfd: never in the JSON.
+    pub fn answer_value(
+        conn: &mut Conn,
+        show: &Show,
+        shown: &str,
+        choice: &str,
+        value: &[u8],
+    ) -> io::Result<()> {
+        let a = Answer {
+            version: VERSION,
+            id: show.id.clone(),
+            shown: shown.to_owned(),
+            choice: choice.to_owned(),
+            value: Some(0),
+        };
+        let body = serde_json::to_vec(&a).map_err(io::Error::other)?;
+        let fd = crate::secret::to_fd(value)?;
+        conn.send(&body, &[fd.as_fd()])
     }
 }
 

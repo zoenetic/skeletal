@@ -85,6 +85,22 @@ pub struct SealedSpan {
     pub field: Option<String>,
 }
 
+/// A field of an item, for code actions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldSpan {
+    pub item: String,
+    /// The item's type: its node name.
+    pub kind: String,
+    pub field: String,
+    /// The field node, from its name to its end.
+    pub start: usize,
+    pub end: usize,
+    pub name_end: usize,
+    /// Where its arguments end; `name_end` when it has none. Replacing
+    /// `name_end..values_end` replaces its values and keeps its recipe.
+    pub values_end: usize,
+}
+
 /// One node for the outline and folding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Outline {
@@ -106,6 +122,8 @@ pub struct Analysis {
     pub parsed: Option<Parsed>,
     pub outline: Vec<Outline>,
     pub sealed: Vec<SealedSpan>,
+    /// Item fields (vault files only).
+    pub fields: Vec<FieldSpan>,
     /// The `vault` node's `id`, read even when the rest doesn't check out.
     pub vault_id: Option<String>,
 }
@@ -119,6 +137,7 @@ impl Analysis {
             parsed: None,
             outline: Vec::new(),
             sealed: Vec::new(),
+            fields: Vec::new(),
             vault_id: None,
         };
         if text.len() > BIG_FILE {
@@ -219,6 +238,9 @@ impl Analysis {
                     .map(|n| outline(text, n, true))
                     .collect();
                 collect_sealed(text, tree, &mut a.sealed);
+                if a.kind == Some(FileKind::Vault) {
+                    collect_fields(text, tree, &mut a.fields);
+                }
             }
             if let Some(p) = &a.parsed {
                 weak_recipes(text, tree, p, &mut a.problems);
@@ -407,6 +429,40 @@ fn collect_sealed(text: &str, doc: &KdlDocument, out: &mut Vec<SealedSpan>) {
     }
 }
 
+fn collect_fields(text: &str, doc: &KdlDocument, out: &mut Vec<FieldSpan>) {
+    // The first node is the vault itself; items follow.
+    for n in doc.nodes().iter().skip(1) {
+        let Some(item) = first_string(n) else {
+            continue;
+        };
+        for f in n.children().map(|c| c.nodes()).unwrap_or_default() {
+            let span = f.span();
+            let start = skip_blank(text, span.offset());
+            let end = (span.offset() + span.len()).min(text.len());
+            let name_end = word_or_string(text.get(..end).unwrap_or(text), start).max(start);
+            let values_end = f
+                .entries()
+                .iter()
+                .map(|e| {
+                    let e_end = (e.span().offset() + e.span().len()).min(end);
+                    let trimmed = text.get(..e_end).map_or(e_end, |t| t.trim_end().len());
+                    trimmed.max(name_end)
+                })
+                .max()
+                .unwrap_or(name_end);
+            out.push(FieldSpan {
+                item: item.clone(),
+                kind: n.name().value().to_owned(),
+                field: f.name().value().to_owned(),
+                start,
+                end,
+                name_end,
+                values_end,
+            });
+        }
+    }
+}
+
 fn collect_any(text: &str, doc: &KdlDocument, out: &mut Vec<SealedSpan>) {
     for n in doc.nodes() {
         out.extend(n.entries().iter().filter_map(|e| sealed_span(text, e)));
@@ -494,6 +550,36 @@ mod tests {
     const VAULT: &str = "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
         login \"github\" {\n    password (sealed)\"skeletal:v1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n    username \"oz\"\n}\n\n\
         login \"bank\" {\n    password {\n        generate length=8 sets=\"digits\"\n    }\n}\n";
+
+    #[test]
+    fn fields_know_where_their_values_are() {
+        let a = Analysis::new(Claim::SkelKdl, VAULT, false);
+        let f: Vec<_> = a
+            .fields
+            .iter()
+            .map(|f| {
+                (
+                    f.item.as_str(),
+                    f.kind.as_str(),
+                    f.field.as_str(),
+                    &VAULT[f.name_end..f.values_end],
+                )
+            })
+            .collect();
+        let sealed = &VAULT[VAULT.find(" (sealed)").expect("sealed")
+            ..VAULT.find("\n    username").expect("username")];
+        assert_eq!(
+            f,
+            vec![
+                ("github", "login", "password", sealed),
+                ("github", "login", "username", " \"oz\""),
+                ("bank", "login", "password", ""),
+            ]
+        );
+        // The recipe sits after the values, so replacing them keeps it.
+        let bank = &a.fields[2];
+        assert!(VAULT[bank.values_end..bank.end].contains("generate"));
+    }
 
     #[test]
     fn claims_by_name() {

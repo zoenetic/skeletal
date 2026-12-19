@@ -428,6 +428,7 @@ pub fn parse_recipe(words: &[String]) -> Result<Option<RecipeParams>> {
         length: None,
         sets: None,
         words: None,
+        ..Default::default()
     };
     let mut sets = Vec::new();
     let mut n = None;

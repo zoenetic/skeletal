@@ -24,7 +24,9 @@ use crate::home::Home;
 use crate::rules;
 use crate::vault::{Me, Vault, rpc, split_path};
 use skel_core::policy::{Class, run};
-use skel_proto::methods::{DocField, DocMeta, DocRef, EnvUseResult, RunPrepareResult};
+use skel_proto::methods::{
+    DocField, DocMeta, DocRef, DocSavedResult, DocSealParams, EnvUseResult, RunPrepareResult,
+};
 use skel_proto::secret;
 use std::path::Path;
 
@@ -49,7 +51,30 @@ struct Unlocked {
     /// Sensitive vaults OK'd for an agent session: (session, vault id).
     /// Gone with the keys.
     sensitive_ok: std::collections::BTreeSet<((i32, u64), String)>,
+    /// Values the editor sealed through `doc.seal`, by the hash of their
+    /// sealed text, until the file is saved (E1). Gone with the keys.
+    sealed_for_editor: BTreeMap<[u8; 32], EditorSeal>,
 }
+
+/// One value sealed for the editor and not yet saved.
+#[derive(Debug, Clone)]
+struct EditorSeal {
+    vault: String,
+    item: String,
+    field: String,
+    version: u32,
+    /// Order sealed in, so the oldest goes first.
+    seq: u64,
+}
+
+/// What "Accept these changes" would show: the vault's name, the change
+/// lines (`None`: nothing to accept), and a hash of the file as it was
+/// shown, so a change while the prompt is open is caught.
+pub type AcceptCheck = (String, Option<Vec<String>>, [u8; 32]);
+
+/// Most unsaved editor seals kept; past that the oldest go (they'd just
+/// need setting again).
+pub(crate) const MAX_EDITOR_SEALS: usize = 256;
 
 #[derive(Debug)]
 pub struct Keyholder {
@@ -118,6 +143,13 @@ fn recipe_from(p: &RecipeParams) -> Result<Recipe, RpcError> {
             "a passphrase (words) can't also have a length or sets",
         ));
     }
+    for (s, max) in [(&p.separator, 16), (&p.exclude, 256)] {
+        if s.as_ref().is_some_and(|s| s.len() > max) {
+            return Err(rpc(Code::Invalid, "a recipe setting is too long"));
+        }
+    }
+    r.separator = p.separator.clone();
+    r.exclude = p.exclude.clone();
     Ok(r)
 }
 
@@ -251,6 +283,7 @@ impl Keyholder {
             piped: Default::default(),
             hour: Default::default(),
             sensitive_ok: Default::default(),
+            sealed_for_editor: Default::default(),
         });
         Ok(())
     }
@@ -342,6 +375,213 @@ impl Keyholder {
             }
         }
         Ok(meta)
+    }
+
+    /// Before `doc.seal` asks anything: the vault's name, whether the
+    /// field already holds a value (replacing one with a generated value
+    /// takes an OK, E3), and the recipe a generate would use.
+    pub fn doc_seal_check(
+        &mut self,
+        p: &DocSealParams,
+    ) -> Result<(String, bool, Option<Recipe>), RpcError> {
+        if !skel_core::format::is_item_name(&p.item) || !skel_core::format::is_field_name(&p.field)
+        {
+            return Err(rpc(Code::Invalid, "that isn't an item and field name"));
+        }
+        let kind = ItemType::from_name(&p.item_type).ok_or_else(|| {
+            rpc(
+                Code::Invalid,
+                format!("`{}` isn't an item type", p.item_type),
+            )
+        })?;
+        let given = p.recipe.as_ref().map(recipe_from).transpose()?;
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let v = vault_by_id(u, &p.vault)?;
+        v.refresh(&home).ok();
+        if v.read_only() {
+            return Err(rpc(
+                Code::ReadOnly,
+                "this vault was written by a newer Skeletal",
+            ));
+        }
+        let it = v.item(&p.item);
+        if let Some(it) = it
+            && it.kind != kind
+        {
+            return Err(rpc(
+                Code::Invalid,
+                format!("`{}` is a {} in the saved file", p.item, it.kind),
+            ));
+        }
+        let field = it.and_then(|i| i.field(&p.field));
+        let has_value =
+            field.is_some_and(|f| !f.values.is_empty()) || v.version_of(&p.item, &p.field) > 0;
+        let recipe = given.or_else(|| field.and_then(|f| f.generate.clone()));
+        Ok((v.name.clone(), has_value, recipe))
+    }
+
+    /// Seals `value` for the editor. Nothing is recorded until the file is
+    /// saved (`doc.saved`); the sealed text is all the editor gets.
+    ///
+    /// `had_value` is what `doc_seal_check` said before the prompt: if the
+    /// field got a value since (a `skel set`, a sync), sealing now would
+    /// replace it without the confirm (E3), so it's refused.
+    pub fn doc_seal(
+        &mut self,
+        p: &DocSealParams,
+        value: &[u8],
+        had_value: bool,
+    ) -> Result<String, RpcError> {
+        let (_, has_value, _) = self.doc_seal_check(p)?;
+        if has_value && !had_value {
+            return Err(rpc(
+                Code::Conflict,
+                "the field got a value while Skeletal was asking; try again",
+            ));
+        }
+        let kind = ItemType::from_name(&p.item_type).ok_or_else(|| {
+            rpc(
+                Code::Invalid,
+                format!("`{}` isn't an item type", p.item_type),
+            )
+        })?;
+        let u = self.me()?;
+        let v = vault_by_id(u, &p.vault)?;
+        let (text, version) = v.seal_value(kind, &p.item, &p.field, value)?;
+        let seals = &mut u.sealed_for_editor;
+        let seq = seals.values().map(|s| s.seq + 1).max().unwrap_or(0);
+        if seals.len() >= MAX_EDITOR_SEALS {
+            // The oldest goes; it only needs setting again.
+            if let Some(k) = seals.iter().min_by_key(|(_, s)| s.seq).map(|(k, _)| *k) {
+                seals.remove(&k);
+            }
+        }
+        seals.insert(
+            *blake3::hash(text.as_bytes()).as_bytes(),
+            EditorSeal {
+                vault: p.vault.clone(),
+                item: p.item.clone(),
+                field: p.field.clone(),
+                version,
+                seq,
+            },
+        );
+        Ok(text)
+    }
+
+    /// What "Accept these changes" would change for one item.
+    pub fn doc_accept_check(
+        &mut self,
+        p: &skel_proto::methods::DocAcceptParams,
+    ) -> Result<AcceptCheck, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let v = vault_by_id(u, &p.vault)?;
+        v.refresh(&home)?;
+        if v.read_only() {
+            return Err(rpc(
+                Code::ReadOnly,
+                "this vault was written by a newer Skeletal",
+            ));
+        }
+        let shown = *blake3::hash(v.file_text.as_bytes()).as_bytes();
+        if !v.flagged.contains(&p.item) {
+            return Ok((v.name.clone(), None, shown));
+        }
+        let old = v.committed(&home)?;
+        let lines = v.accept_changes(&p.item, old.as_ref())?;
+        if lines.len() > skel_proto::prompt::MAX_NAMES
+            || lines.iter().any(|l| l.len() > skel_proto::prompt::MAX_NAME)
+        {
+            // Never shortened: what you accept is what you saw.
+            return Err(rpc(
+                Code::Invalid,
+                "too many changes to show at once; undo some, save, and accept the rest",
+            ));
+        }
+        Ok((v.name.clone(), Some(lines), shown))
+    }
+
+    /// Accepts one item, if the file is still the one shown.
+    pub fn doc_accept(
+        &mut self,
+        p: &skel_proto::methods::DocAcceptParams,
+        shown: &[u8; 32],
+    ) -> Result<(), RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let Unlocked { me, vaults, .. } = u;
+        let v = vaults
+            .get_mut(&p.vault)
+            .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))?;
+        v.refresh(&home)?;
+        if blake3::hash(v.file_text.as_bytes()).as_bytes() != shown {
+            return Err(rpc(
+                Code::Conflict,
+                "the file changed while Skeletal was asking; try again",
+            ));
+        }
+        let old = v.committed(&home)?;
+        v.accept_item(&home, me, now(), &p.item, old.as_ref())
+    }
+
+    /// The editor saved a vault file. Items changed only in ways that need
+    /// no gesture are recorded: plain fields, and values this session
+    /// sealed through `doc.seal`. Anything else (an older or foreign
+    /// sealed value, a `(ref)`, a `url`, a removed secret field, a type
+    /// change) leaves the item flagged, waiting for "Accept" (E1).
+    pub fn doc_saved(&mut self, vault_id: &str) -> Result<DocSavedResult, RpcError> {
+        let home = self.cfg.home.clone();
+        let u = self.me()?;
+        let Unlocked {
+            me,
+            vaults,
+            sealed_for_editor,
+            ..
+        } = u;
+        let v = vaults
+            .get_mut(vault_id)
+            .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))?;
+        if v.read_only() {
+            return Err(rpc(
+                Code::ReadOnly,
+                "this vault was written by a newer Skeletal",
+            ));
+        }
+        v.refresh(&home)?;
+        let mut out = DocSavedResult {
+            recorded: Vec::new(),
+            waiting: Vec::new(),
+        };
+        if v.flagged.is_empty() {
+            return Ok(out);
+        }
+        let old = v.committed(&home)?;
+        let old_vf = old.as_ref().and_then(crate::vault::vault_file);
+        let mut sealed = Vec::new();
+        let mut used = Vec::new();
+        for name in v.flagged.clone() {
+            let Some(new) = v.item(&name) else { continue };
+            let before = old_vf.and_then(|f| f.item(&name));
+            match judge_saved(v, vault_id, new, before, sealed_for_editor) {
+                Some(writes) => {
+                    for (field, text, version, key) in writes {
+                        sealed.push((name.clone(), field, text, version));
+                        used.push(key);
+                    }
+                    out.recorded.push(name);
+                }
+                None => out.waiting.push(name),
+            }
+        }
+        if !out.recorded.is_empty() {
+            v.record_saved(&home, me, now(), &sealed, &out.recorded, old.as_ref())?;
+            for k in used {
+                sealed_for_editor.remove(&k);
+            }
+        }
+        Ok(out)
     }
 
     /// Runs `f` on the named vault, refreshed from disk first.
@@ -1694,4 +1934,78 @@ fn plain_text(values: &[Value]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn vault_by_id<'a>(u: &'a mut Unlocked, id: &str) -> Result<&'a mut Vault, RpcError> {
+    u.vaults
+        .get_mut(id)
+        .ok_or_else(|| rpc(Code::NotFound, "that vault isn't one of yours"))
+}
+
+/// One sealed value to record: field, sealed text, version, and its key
+/// in the editor's unsaved seals.
+type SavedWrite = (String, String, u32, [u8; 32]);
+
+/// Can a saved item be recorded without a gesture (E1)? `Some` with the
+/// sealed values to record, or `None` when it must wait for "Accept".
+fn judge_saved(
+    v: &Vault,
+    vault_id: &str,
+    new: &skel_core::format::Item,
+    before: Option<&skel_core::format::Item>,
+    seals: &BTreeMap<[u8; 32], EditorSeal>,
+) -> Option<Vec<SavedWrite>> {
+    if before.is_some_and(|b| b.kind != new.kind) {
+        return None;
+    }
+    let mut writes = Vec::new();
+    for f in &new.fields {
+        let old = before.and_then(|b| b.field(&f.name));
+        if old.is_some_and(|o| o.values == f.values) {
+            continue;
+        }
+        if f.name == "url" || f.values.iter().any(|x| matches!(x, Value::Ref(_))) {
+            return None;
+        }
+        let sealed: Vec<&String> = f
+            .values
+            .iter()
+            .filter_map(|x| match x {
+                Value::Sealed(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        match sealed.as_slice() {
+            [] => {
+                // A plain value replacing a sealed one drops a secret.
+                if old.is_some_and(|o| o.values.iter().any(|x| matches!(x, Value::Sealed(_)))) {
+                    return None;
+                }
+            }
+            [text] if f.values.len() == 1 => {
+                let key = *blake3::hash(text.as_bytes()).as_bytes();
+                let s = seals.get(&key)?;
+                if s.vault != vault_id
+                    || s.item != new.name
+                    || s.field != f.name
+                    || s.version <= v.version_of(&new.name, &f.name)
+                {
+                    return None;
+                }
+                writes.push((f.name.clone(), (*text).clone(), s.version, key));
+            }
+            _ => return None,
+        }
+    }
+    // A secret field taken out is a delete, which takes a gesture (V1).
+    if let Some(b) = before {
+        for f in &b.fields {
+            if new.field(&f.name).is_none()
+                && f.values.iter().any(|x| matches!(x, Value::Sealed(_)))
+            {
+                return None;
+            }
+        }
+    }
+    Some(writes)
 }
