@@ -1,4 +1,5 @@
-//! skeletald: listens on `$XDG_RUNTIME_DIR/skeletal/skeletald.sock`.
+//! skeletald: listens on `$XDG_RUNTIME_DIR/skeletal/skeletald.sock`, or
+//! takes that socket from systemd when `skeletald.socket` started it.
 
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -55,6 +56,22 @@ fn watch_session(keyholder: Arc<Mutex<Keyholder>>, pending: Arc<AtomicBool>) {
     });
 }
 
+/// Makes the socket ourselves (started by `skel` or by hand).
+fn listen(socket: &std::path::Path, dir: &std::path::Path) -> UnixListener {
+    skel_store::folder::make_dir(dir)
+        .unwrap_or_else(|e| fail(&format!("can't create {}: {e}", dir.display())));
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    // A stale socket from a previous run: only remove it if nobody answers.
+    if socket.exists() {
+        if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+            fail("skeletald is already running");
+        }
+        let _ = std::fs::remove_file(socket);
+    }
+    UnixListener::bind(socket)
+        .unwrap_or_else(|e| fail(&format!("can't listen on {}: {e}", socket.display())))
+}
+
 fn main() {
     // Checked first, while /proc/self is still ours to read as usual.
     if skeletald::peer::started_by_agent() {
@@ -84,18 +101,15 @@ fn main() {
     }
     .unwrap_or_else(|| fail("XDG_RUNTIME_DIR isn't set"));
     let dir = socket.parent().unwrap_or_else(|| fail("bad socket path"));
-    skel_store::folder::make_dir(dir)
-        .unwrap_or_else(|e| fail(&format!("can't create {}: {e}", dir.display())));
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    // A stale socket from a previous run: only remove it if nobody answers.
-    if socket.exists() {
-        if std::os::unix::net::UnixStream::connect(&socket).is_ok() {
-            fail("skeletald is already running");
-        }
-        let _ = std::fs::remove_file(&socket);
-    }
-    let listener = UnixListener::bind(&socket)
-        .unwrap_or_else(|e| fail(&format!("can't listen on {}: {e}", socket.display())));
+    // From systemd: the socket unit made the folder (0700) and the socket,
+    // and holds them between runs, so there's nothing to clean up.
+    let activated = skeletald::activation::systemd_listener(&socket)
+        .unwrap_or_else(|e| fail(&format!("{e}; check skeletald.socket")));
+    let from_systemd = activated.is_some();
+    let listener = match activated {
+        Some(l) => l,
+        None => listen(&socket, dir),
+    };
     let skel_exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("skel")))
@@ -124,7 +138,13 @@ fn main() {
         .and_then(|p| p.parent().map(|d| d.join("skel-prompt")))
         .filter(|p| p.exists())
     {
-        Some(p) => Arc::new(ProcessPrompter::new(p)),
+        Some(p) => {
+            let mut p = ProcessPrompter::new(p);
+            // Started by systemd, maybe before the desktop: find its
+            // display each time a prompt opens.
+            p.display_from_manager = from_systemd;
+            Arc::new(p)
+        }
         None => Arc::new(NoPrompter(
             "skel-prompt isn't installed next to skeletald".into(),
         )),
