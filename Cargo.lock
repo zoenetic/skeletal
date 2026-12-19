@@ -1509,6 +1509,7 @@ dependencies = [
  "serde_json",
  "skel-core",
  "skel-proto",
+ "skeletald",
 ]
 
 [[package]]

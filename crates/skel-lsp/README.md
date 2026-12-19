@@ -69,3 +69,20 @@ Emacs (eglot):
 (add-to-list 'auto-mode-alist '("\\.skel\\.kdl\\'" . kdl-mode))
 (add-to-list 'eglot-server-programs '(kdl-mode . ("skel-lsp")))
 ```
+
+## Navigation
+
+- **Go to definition** on a `(ref)"vault/item#field"` opens that field (or
+  item) in its vault file.
+- **Find references** on a `(ref)`, or on an item or field in a vault
+  file, lists every `(ref)` to it.
+- Both look in open files first (unsaved text included), then in your
+  home vault files (`~/.skeletal/*.skel.kdl`, or `$SKELETAL_HOME`) and in
+  `*.skel.kdl` and `skeletal.kdl` at the top of each workspace folder.
+  Nothing deeper is read, and symlinks are skipped.
+- Your home vault files are searched before workspace files, but a file
+  in a cloned repo can still declare a vault of the same name: definition
+  shows where a name is declared, not that it's your vault. Navigation
+  never shows values.
+- A `url` field is a clickable link only in your own vaults (a file
+  from elsewhere could point anywhere).

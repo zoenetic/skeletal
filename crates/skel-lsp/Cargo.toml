@@ -21,7 +21,10 @@ log = "0.4"
 lsp-server = "0.10"
 lsp-types = "0.97"
 serde = { version = "1", features = ["derive"] }
-rustix = { version = "1.1.6", features = ["net", "process", "std"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "std"] }
 serde_json = "1.0.154"
 skel-core = { version = "0.0.1", path = "../skel-core" }
 skel-proto = { version = "0.0.1", path = "../skel-proto" }
+
+[dev-dependencies]
+skeletald = { version = "0.0.1", path = "../skeletald" }

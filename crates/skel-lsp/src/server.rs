@@ -1,7 +1,8 @@
 //! The protocol loop: one thread, every request answered from the open
 //! documents. Nothing here logs, stores or forwards document text (E5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select};
@@ -15,9 +16,9 @@ use lsp_types::notification::{
     Notification as _, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    ApplyWorkspaceEdit, CodeActionRequest, Completion, DocumentSymbolRequest, ExecuteCommand,
-    FoldingRangeRequest, Formatting, HoverRequest, InlayHintRefreshRequest, InlayHintRequest,
-    Request as _, SemanticTokensFullRequest,
+    ApplyWorkspaceEdit, CodeActionRequest, Completion, DocumentLinkRequest, DocumentSymbolRequest,
+    ExecuteCommand, FoldingRangeRequest, Formatting, GotoDefinition, HoverRequest,
+    InlayHintRefreshRequest, InlayHintRequest, References, Request as _, SemanticTokensFullRequest,
 };
 use lsp_types::{
     ApplyWorkspaceEditParams, CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
@@ -38,12 +39,17 @@ use lsp_types::{
     ShowMessageParams, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
     TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri,
 };
+use lsp_types::{
+    DocumentLink, DocumentLinkOptions, DocumentLinkParams, GotoDefinitionParams,
+    GotoDefinitionResponse, ReferenceParams,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::analysis::{Analysis, Claim, FieldSpan, Mode, Outline, Severity};
 use crate::complete;
 use crate::lines::{Encoding, LineIndex};
+use crate::nav;
 use crate::service::{self, Answer, Job, NotSealed, Service, Why};
 use skel_core::format::FileKind;
 
@@ -176,12 +182,25 @@ pub struct Server {
     apply_edit: bool,
     told_unreachable: bool,
     next_id: i32,
+    /// Skeletal's home folder, for your home vault files.
+    home: Option<PathBuf>,
+    /// The workspace folders, for repo files.
+    roots: Vec<PathBuf>,
 }
 
 /// Runs the server on a connection until the client shuts it down.
 pub fn run(
     conn: Connection,
     svc: Box<dyn Service>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_in(conn, svc, nav::home())
+}
+
+/// As [`run`], with home vault files read from `home`.
+pub fn run_in(
+    conn: Connection,
+    svc: Box<dyn Service>,
+    home: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (id, params) = conn.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
@@ -207,6 +226,18 @@ pub fn run(
         .as_ref()
         .and_then(|w| w.apply_edit)
         .unwrap_or(false);
+    #[allow(deprecated)] // `root_uri`: older clients send only that.
+    let roots: Vec<PathBuf> = match &params.workspace_folders {
+        Some(f) => f
+            .iter()
+            .filter_map(|w| nav::uri_path(w.uri.as_str()))
+            .collect(),
+        None => params
+            .root_uri
+            .iter()
+            .filter_map(|u| nav::uri_path(u.as_str()))
+            .collect(),
+    };
     let (asks, answers) = service::spawn(svc);
     let mut server = Server {
         conn,
@@ -223,6 +254,8 @@ pub fn run(
         apply_edit,
         told_unreachable: false,
         next_id: 1,
+        home,
+        roots,
     };
     server.main_loop()
 }
@@ -261,6 +294,12 @@ pub fn capabilities(enc: Encoding) -> ServerCapabilities {
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_link_provider: Some(DocumentLinkOptions {
+            resolve_provider: Some(false),
+            work_done_progress_options: Default::default(),
+        }),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![" ".into(), "\"".into(), "/".into(), "#".into()]),
             ..Default::default()
@@ -700,6 +739,36 @@ impl Server {
                     out
                 }))
             }
+            GotoDefinition::METHOD => {
+                let p: GotoDefinitionParams = params(req)?;
+                let pos = p.text_document_position_params;
+                let Some(t) = self.target(&pos.text_document.uri, pos.position) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                let sources = self.sources();
+                to_json(nav::definition(&t, &sources, self.enc).map(GotoDefinitionResponse::Scalar))
+            }
+            References::METHOD => {
+                let p: ReferenceParams = params(req)?;
+                let pos = p.text_document_position;
+                let Some(t) = self.target(&pos.text_document.uri, pos.position) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                let sources = self.sources();
+                to_json(nav::references(
+                    &t,
+                    &sources,
+                    self.enc,
+                    p.context.include_declaration,
+                ))
+            }
+            DocumentLinkRequest::METHOD => {
+                let p: DocumentLinkParams = params(req)?;
+                to_json(
+                    self.doc(&p.text_document.uri)
+                        .map(|d| links(d, self.meta_of(d), self.enc)),
+                )
+            }
             HoverRequest::METHOD => {
                 let p: HoverParams = params(req)?;
                 let pos = p.text_document_position_params;
@@ -782,6 +851,31 @@ impl Server {
             _ => {}
         }
         Ok(())
+    }
+
+    /// What a navigation request at `pos` is about.
+    fn target(&self, uri: &Uri, pos: lsp_types::Position) -> Option<nav::Target> {
+        let d = self.doc(uri)?;
+        let at = d.lines.offset(&d.text, pos, self.enc);
+        nav::target_at(&d.analysis, at)
+    }
+
+    /// Every file navigation looks in: open documents (their unsaved
+    /// text), then files on disk.
+    fn sources(&self) -> Vec<nav::Source> {
+        let mut out: Vec<nav::Source> = self
+            .docs
+            .iter()
+            .map(|(uri, d)| nav::Source {
+                uri: uri.clone(),
+                text: d.text.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.uri.cmp(&b.uri));
+        // By path: clients encode URIs in their own ways.
+        let open: HashSet<PathBuf> = self.docs.keys().filter_map(|u| nav::uri_path(u)).collect();
+        out.extend(nav::disk_sources(self.home.as_deref(), &self.roots, &open));
+        out
     }
 
     fn doc(&self, uri: &Uri) -> Option<&Doc> {
@@ -1105,6 +1199,44 @@ fn actions(d: &Doc, uri: &Uri, p: &CodeActionParams, enc: Encoding) -> Vec<CodeA
     out.push(action("Set value…", SET_VALUE));
     if field_recipe(d, &f.item, &f.field).is_some() {
         out.push(action("Generate now", GENERATE));
+    }
+    out
+}
+
+/// `url` fields open as links only in your own vaults (E8): a link in a
+/// file from elsewhere could point anywhere.
+fn links(d: &Doc, meta: Option<&Meta>, enc: Encoding) -> Vec<DocumentLink> {
+    let own = matches!(meta, Some(Meta::Ready(m)) if m.known);
+    if !own || !sealable(d) {
+        return Vec::new();
+    }
+    let Some(v) = d.vault_file() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for f in d.analysis.fields.iter().filter(|f| f.field == "url") {
+        let Some(field) = v.item(&f.item).and_then(|i| i.field(&f.field)) else {
+            continue;
+        };
+        let Some(Value::String(url)) = field.values.first() else {
+            continue;
+        };
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            continue;
+        }
+        let Ok(target) = url.parse::<Uri>() else {
+            continue;
+        };
+        let values = &d.text[f.name_end..f.values_end];
+        let Some(q) = values.find('"') else { continue };
+        let start = f.name_end + q;
+        let end = crate::analysis::word_or_string(&d.text, start).min(f.values_end);
+        out.push(DocumentLink {
+            range: d.lines.range(&d.text, start, end, enc),
+            target: Some(target),
+            tooltip: None,
+            data: None,
+        });
     }
     out
 }
