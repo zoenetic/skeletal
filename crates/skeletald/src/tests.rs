@@ -1162,6 +1162,9 @@ fn who_may_call_what() {
         "env.use",
         "item.purge",
         "run.prepare",
+        "env.resolve",
+        "hook.allow",
+        "hook.deny",
     ] {
         assert!(all.contains(&m), "{m} missing from {all:?}");
     }
