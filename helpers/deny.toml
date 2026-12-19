@@ -94,6 +94,20 @@ allow = ["GPL-3.0-only", "GPL-3.0-or-later"]
 crate = "xdg-shell-wrapper-config"
 allow = ["GPL-3.0-only", "GPL-3.0-or-later"]
 
+# The applet adds the popup's shortcut with COSMIC's own shortcut types.
+# cosmic-settings-config's manifest names no licence; its source files say
+# MPL-2.0 but the repository's licence file is GPLv3, so it's taken as the
+# stricter GPLv3, which combines with our AGPL-3.0-only as above. Only
+# skel-applet links it.
+[[licenses.clarify]]
+crate = "cosmic-settings-config"
+expression = "GPL-3.0-only"
+license-files = [{ path = "../LICENSE", hash = 0xaaf15909 }]
+
+[[licenses.exceptions]]
+crate = "cosmic-settings-config"
+allow = ["GPL-3.0-only", "GPL-3.0-or-later"]
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
@@ -108,6 +122,8 @@ allow-git = [
     "https://github.com/pop-os/libcosmic",
     "https://github.com/pop-os/cosmic-panel",
     "https://github.com/pop-os/cosmic-protocols",
+    # COSMIC's shortcut settings types (the applet adds the popup's key).
+    "https://github.com/pop-os/cosmic-settings-daemon",
     "https://github.com/pop-os/dbus-settings-bindings",
     "https://github.com/pop-os/freedesktop-icons",
     "https://github.com/pop-os/smithay-clipboard",

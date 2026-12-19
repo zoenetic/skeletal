@@ -4678,9 +4678,13 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 name = "skel-applet"
 version = "0.0.1"
 dependencies = [
+ "cosmic-settings-config",
  "libcosmic",
+ "ron",
  "rustix 1.1.6",
+ "serde",
  "skel-proto",
+ "tempfile",
  "tokio",
 ]
 

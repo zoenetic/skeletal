@@ -4,6 +4,10 @@ Secrets and password management for Linux.
 
 Status: early development, not ready for real secrets.
 
+## Search popup (COSMIC)
+
+Press Ctrl+Shift+Space, type, and press Enter to copy. Skeletal's panel applet adds that shortcut the first time it runs, unless you already have a shortcut for `skel-popup` or the key is taken. Change or remove it in COSMIC Settings under Keyboard shortcuts; the applet won't add it back.
+
 ## Starting at login
 
 `skeletald` is started by systemd: `skeletald.socket` listens from login,

@@ -10,9 +10,9 @@
     in
     {
       packages = forAll (pkgs: rec {
-        # The desktop helpers (Skeletal's own prompt window and the COSMIC
-        # panel applet). Their own workspace, so libcosmic never enters the
-        # core crates' builds.
+        # The desktop helpers (Skeletal's own prompt window, the COSMIC
+        # panel applet and the search popup). Their own workspace, so
+        # libcosmic never enters the core crates' builds.
         helpers = pkgs.rustPlatform.buildRustPackage {
           pname = "skeletal-helpers";
           version = "0.0.1";
@@ -21,7 +21,7 @@
           buildAndTestSubdir = "helpers";
           # libcosmic and its forks come from GitHub. Update this hash when
           # helpers/Cargo.lock changes: `nix build .#helpers` prints the new one.
-          cargoHash = "sha256-oXOZgdIQnvXgFGAs5ramhqZRtrKHanFfw+4J5az8pr4=";
+          cargoHash = "sha256-huN2x7wV0NeHoUiBORY4vDuz6FeZFCD5GrWHVkvSB9M=";
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = with pkgs; [ libxkbcommon wayland expat fontconfig freetype ];
           # The windowing and GPU libraries are loaded at run time.
@@ -41,12 +41,12 @@
           version = "0.0.1";
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          # skeletald starts skel-prompt, and trusts skel-applet, only from
-          # its own folder, so they're copied in, not linked. After fixup:
-          # its rpath shrinking would drop the Wayland and GPU libraries,
-          # which are dlopen'd, not linked.
+          # skeletald starts skel-prompt, and trusts skel-applet and
+          # skel-popup, only from its own folder, so they're copied in, not
+          # linked. After fixup: its rpath shrinking would drop the Wayland
+          # and GPU libraries, which are dlopen'd, not linked.
           postFixup = ''
-            cp ${helpers}/bin/skel-prompt ${helpers}/bin/skel-applet $out/bin/
+            cp ${helpers}/bin/skel-prompt ${helpers}/bin/skel-applet ${helpers}/bin/skel-popup $out/bin/
           '';
           postInstall = ''
             install -Dm644 helpers/skel-applet/data/dev.skeletal.Applet.desktop \
@@ -101,7 +101,7 @@
         build = self.packages.${pkgs.system}.skeletal;
         # The helpers can reach the libraries they load at run time.
         helpers-rpath = pkgs.runCommand "helpers-rpath" { nativeBuildInputs = [ pkgs.patchelf ]; } ''
-          for f in skel-prompt skel-applet; do
+          for f in skel-prompt skel-applet skel-popup; do
             rp=$(patchelf --print-rpath ${self.packages.${pkgs.system}.skeletal}/bin/$f)
             for lib in wayland libxkbcommon vulkan-loader; do
               case "$rp" in *"$lib"*) ;; *) echo "$f: no $lib in rpath: $rp"; exit 1 ;; esac
