@@ -283,7 +283,7 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
         if let Some(m) = r.mode {
             out.push_str(&format!(" mode=\"{}\"", m.as_str()));
         }
-        if r.allow.is_empty() && r.allow_home.is_empty() && r.mcp.is_empty() {
+        if r.allow.is_empty() && r.allow_home.is_empty() && r.mcp.is_empty() && r.shell.is_empty() {
             out.push('\n');
             continue;
         }
@@ -305,6 +305,13 @@ pub fn agents_text(a: &super::AgentsFile) -> String {
                 out.push_str(&format!(" wants={}", quote(&m.wants.join(" "))));
             }
             out.push('\n');
+        }
+        for g in &r.shell {
+            out.push_str(&format!(
+                "    shell {} vault={}\n",
+                quote(&g.env),
+                quote(&g.vault_id)
+            ));
         }
         out.push_str("}\n");
     }
@@ -365,6 +372,10 @@ mod tests {
                     ],
                     &["GITHUB_TOKEN".into(), "A".into()],
                 )],
+                shell: vec![HomeGrant {
+                    env: "OPENAI_API_KEY".into(),
+                    vault_id: ID.into(),
+                }],
             }],
             programs: vec![super::super::ProgramRule {
                 path: "/home/oz/bin/deploy \"prod\".sh".into(),
