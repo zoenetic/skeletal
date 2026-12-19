@@ -75,6 +75,15 @@ fn read_proc(pid: i32) -> Proc {
             v.len() > 1 && AGENT_ENV.iter().any(|a| a.as_bytes() == k)
         })
     });
+    let loader_env = env.as_ref().is_some_and(|env| {
+        env.split(|c| *c == 0).any(|kv| {
+            let (k, v) = kv.split_at(kv.iter().position(|c| *c == b'=').unwrap_or(kv.len()));
+            v.len() > 1 && policy::LOADER_ENV.iter().any(|a| a.as_bytes() == k)
+        })
+    });
+    let root_installed = exe
+        .as_deref()
+        .is_some_and(|path| root_installed(&format!("/proc/{pid}/exe"), path));
     // Ancestors owned by root (sshd, login) are normally unreadable, so
     // this only stops the *caller* from being a terminal.
     let unreadable = exe.is_none() || args.is_none() || env.is_none();
@@ -83,7 +92,40 @@ fn read_proc(pid: i32) -> Proc {
         args: args.unwrap_or_default(),
         agent_env,
         unreadable,
+        loader_env,
+        root_installed,
     }
+}
+
+/// Whether the program a process runs is root's: the running file
+/// (`running`, `/proc/<pid>/exe`) and every folder above `path` belong to
+/// root, and none lets another user swap entries. A sticky folder only
+/// its group may write to (like `/nix/store`) passes; one anybody may
+/// write to (like `/tmp`) doesn't, since a hard link to a root program
+/// can be put there under any name.
+fn root_installed(running: &str, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let root_only = |m: &std::fs::Metadata, dir: bool| root_only(m.uid(), m.mode(), dir);
+    let Ok(file) = std::fs::metadata(running) else {
+        return false;
+    };
+    // Gone or replaced since it started: not what was installed.
+    let same =
+        std::fs::metadata(path).is_ok_and(|m| m.ino() == file.ino() && m.dev() == file.dev());
+    if !same || !root_only(&file, false) {
+        return false;
+    }
+    std::path::Path::new(path)
+        .ancestors()
+        .skip(1)
+        .all(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir() && root_only(&m, true)))
+}
+
+/// Owned by root, and no one else can change it. A folder only a group
+/// can write to passes if it's sticky (`/nix/store` is `1775 root:nixbld`):
+/// group members can add files there but not replace root's.
+fn root_only(uid: u32, mode: u32, dir: bool) -> bool {
+    uid == 0 && (mode & 0o022 == 0 || (dir && mode & 0o1000 != 0 && mode & 0o002 == 0))
 }
 
 /// A parent that adopts orphans: init, or a user service manager.
@@ -187,7 +229,7 @@ fn uid_of(pid: i32) -> Option<u32> {
 pub fn inspect(
     stream: &UnixStream,
     skel_exe: &str,
-    helper_exes: &[String],
+    helpers: &policy::Helpers,
 ) -> std::io::Result<Peer> {
     let cred = rustix::net::sockopt::socket_peercred(stream)?;
     let pid = cred.pid.as_raw_nonzero().get();
@@ -218,7 +260,7 @@ pub fn inspect(
     if stat(pid).map(|s| s.1) != Some(start) {
         return Err(std::io::Error::other("the caller went away"));
     }
-    let class = policy::classify(&caller, &ancestors, skel_exe, helper_exes, orphaned);
+    let class = policy::classify(&caller, &ancestors, skel_exe, helpers, orphaned);
     let (session, mcp) = agent_facts(&caller, (pid, start), &ancestors, &ids);
     let up = ancestors.first().filter(|p| !p.unreadable);
     Ok(Peer {
@@ -524,6 +566,8 @@ mod tests {
             exe: String::new(),
             args: args.iter().map(|a| (*a).into()).collect(),
             agent_env: false,
+            loader_env: false,
+            root_installed: false,
             unreadable: true,
         };
         let manager = p(&["/run/current-system/systemd/lib/systemd/systemd", "--user"]);
@@ -722,7 +766,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .into_owned();
-        let p = inspect(&a, &me, &[]).unwrap();
+        let p = inspect(&a, &me, &Default::default()).unwrap();
         assert_eq!(p.pid as u32, std::process::id());
         assert_eq!(p.uid, rustix::process::getuid().as_raw());
         // Run under an agent or not, the class is one of these two.
@@ -740,6 +784,8 @@ mod tests {
             exe: exe.into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             agent_env: env,
+            loader_env: false,
+            root_installed: false,
             unreadable: false,
         };
         let skel = proc_("/usr/bin/skel", &["skel", "run", "--", "srv"], true);
@@ -784,5 +830,53 @@ mod tests {
             agent_facts(&plain, me, &[term], &[Some((2, 0))]),
             (None, false)
         );
+    }
+
+    #[test]
+    fn root_installed_programs() {
+        use std::os::unix::fs::MetadataExt;
+        // Who may change a file or folder, by owner and mode.
+        assert!(super::root_only(0, 0o100755, false));
+        assert!(super::root_only(0, 0o40755, true));
+        assert!(!super::root_only(1000, 0o100755, false), "not root's");
+        assert!(!super::root_only(0, 0o100775, false), "group can write");
+        assert!(!super::root_only(0, 0o100757, false), "anyone can write");
+        // Sticky and group-writable (/nix/store) passes for a folder;
+        // sticky and world-writable (/tmp) doesn't.
+        assert!(super::root_only(0, 0o41775, true));
+        assert!(!super::root_only(0, 0o41777, true));
+        assert!(
+            !super::root_only(0, 0o101775, false),
+            "sticky means nothing on a file"
+        );
+
+        // A copy in a temp folder isn't root-installed, whoever owns it.
+        let me = std::env::current_exe().unwrap();
+        let dir = std::env::temp_dir().join(format!("skel-root-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("cosmic-comp");
+        std::fs::copy(&me, &f).unwrap();
+        let f = f.to_string_lossy().into_owned();
+        assert!(!super::root_installed(&f, &f));
+        // A path that isn't the running file doesn't count.
+        let me = me.to_string_lossy().into_owned();
+        assert!(!super::root_installed(&me, &f));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // A system program, where this host has a plain one that's root's
+        // all the way up. A build sandbox's /usr/bin/env is a link into a
+        // store laid out by the builder, so it's skipped there.
+        let env = "/usr/bin/env";
+        let plain = std::fs::symlink_metadata(env).is_ok_and(|m| m.is_file());
+        let roots = std::path::Path::new(env)
+            .ancestors()
+            .enumerate()
+            .all(|(i, d)| {
+                std::fs::symlink_metadata(d)
+                    .is_ok_and(|m| super::root_only(m.uid(), m.mode(), i > 0))
+            });
+        if plain && roots {
+            assert!(super::root_installed(env, env));
+        }
     }
 }
