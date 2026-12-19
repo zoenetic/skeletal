@@ -2732,3 +2732,262 @@ fn code_settings_and_refusals() {
         Code::Refused
     );
 }
+
+/// The shell hook (CLI-4): only values you allowed for the shell, from
+/// the vault you allowed them from; new ones wait (C1, N4); sensitive
+/// vaults never load (V4); locking unloads; unchanged answers carry no
+/// values.
+#[test]
+fn the_shell_hook_loads_only_what_you_allowed() {
+    use skel_core::format::HomeGrant;
+    use zeroize::Zeroizing;
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut kh = kh.lock().unwrap();
+    kh.init("personal", b"correct horse").unwrap();
+    let set = |kh: &mut Keyholder, item: &str, env: &str, v: &str| {
+        kh.put(
+            &ItemPutParams {
+                path: format!("personal/{item}"),
+                env: Some(env.into()),
+                values: Some(0),
+                ..ItemPutParams::default()
+            },
+            vec![("value".into(), Zeroizing::new(v.as_bytes().to_vec()))],
+        )
+        .unwrap();
+    };
+    set(&mut kh, "openai", "OPENAI_API_KEY", "sk-live-123456");
+    set(&mut kh, "stripe", "STRIPE_KEY", "rk_live_abc'\"$(x)`y`\nz");
+    let repo = home.0.join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(
+        repo.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:oz/demo.git\n",
+    )
+    .unwrap();
+    let wants = |w: &str| {
+        std::fs::write(
+            repo.join("skeletal.kdl"),
+            format!("skeletal format=1\n\nwant {w}\n"),
+        )
+        .unwrap();
+    };
+    wants("\"OPENAI_API_KEY\" \"STRIPE_KEY\"");
+    let names = |v: &Option<Zeroizing<Vec<u8>>>| -> Vec<(String, String)> {
+        secret::decode_pairs(v.as_ref().unwrap())
+            .unwrap()
+            .into_iter()
+            .map(|(k, v)| (k, String::from_utf8(v.to_vec()).unwrap()))
+            .collect()
+    };
+
+    // Outside any repo: nothing, and nothing to remember.
+    let (r, v) = kh.env_resolve(&home.0, "").unwrap();
+    assert_eq!((r.repo, r.digest.as_str(), v.is_none()), (None, "", true));
+
+    // Wants not approved yet: nothing to load or allow.
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert!(v.is_none() && r.waiting.is_empty() && r.digest.is_empty());
+    assert_eq!(code(kh.hook_allow_plan(&repo).unwrap_err()), Code::NotFound);
+
+    // Approved for `skel run`, but not for the shell: they wait.
+    kh.rules_allow(&repo, &["OPENAI_API_KEY".into(), "STRIPE_KEY".into()], None)
+        .unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert!(v.is_none() && r.values.is_none());
+    assert_eq!(r.waiting, ["OPENAI_API_KEY", "STRIPE_KEY"]);
+    let waiting_digest = r.digest.clone();
+    assert!(!waiting_digest.is_empty());
+    // The same answer twice is "unchanged".
+    assert_eq!(
+        kh.env_resolve(&repo, &waiting_digest).unwrap().0.digest,
+        waiting_digest
+    );
+
+    // `skel allow` shows where each comes from, then loads them.
+    let plan = kh.hook_allow_plan(&repo).unwrap();
+    let shown: Vec<String> = plan.iter().map(|(g, f)| format!("{} {f}", g.env)).collect();
+    assert_eq!(
+        shown,
+        [
+            "OPENAI_API_KEY personal/openai",
+            "STRIPE_KEY personal/stripe"
+        ]
+    );
+    kh.hook_allow_apply(&repo, plan.into_iter().map(|(g, _)| g).collect())
+        .unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.values, Some(0));
+    assert!(r.waiting.is_empty());
+    assert_eq!(
+        names(&v),
+        [
+            ("OPENAI_API_KEY".to_owned(), "sk-live-123456".to_owned()),
+            (
+                "STRIPE_KEY".to_owned(),
+                "rk_live_abc'\"$(x)`y`\nz".to_owned()
+            )
+        ]
+    );
+    let d1 = r.digest;
+    assert_ne!(d1, waiting_digest);
+    // Unchanged: no values sent. From a subfolder too.
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let (r, v) = kh.env_resolve(&repo.join("src"), &d1).unwrap();
+    assert!(v.is_none() && r.values.is_none());
+    assert_eq!(r.digest, d1);
+    // The digest is hex of a keyed hash: no value in it.
+    assert_eq!(d1.len(), 64);
+    assert!(!d1.contains("sk-live"));
+
+    // A new value changes the answer.
+    set(&mut kh, "openai", "OPENAI_API_KEY", "sk-live-654321");
+    let (r, v) = kh.env_resolve(&repo, &d1).unwrap();
+    assert_ne!(r.digest, d1);
+    assert_eq!(names(&v)[0].1, "sk-live-654321");
+    let d2 = r.digest;
+
+    // A new want, approved for `skel run`: it waits, the rest still load.
+    set(&mut kh, "gh", "GITHUB_TOKEN", "ghp_1234567890");
+    wants("\"OPENAI_API_KEY\" \"STRIPE_KEY\" \"GITHUB_TOKEN\"");
+    kh.rules_allow(&repo, &["GITHUB_TOKEN".into()], None)
+        .unwrap();
+    let (r, v) = kh.env_resolve(&repo, &d2).unwrap();
+    assert_eq!(r.waiting, ["GITHUB_TOKEN"]);
+    assert_eq!(names(&v).len(), 2);
+
+    // N4: allowed from one vault, now coming from another: it waits.
+    let other = "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c".to_owned();
+    let personal = kh.vaults().unwrap()[0].id.clone();
+    kh.hook_allow_apply(
+        &repo,
+        vec![
+            HomeGrant {
+                env: "OPENAI_API_KEY".into(),
+                vault_id: other,
+            },
+            HomeGrant {
+                env: "STRIPE_KEY".into(),
+                vault_id: personal,
+            },
+        ],
+    )
+    .unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.waiting, ["OPENAI_API_KEY", "GITHUB_TOKEN"]);
+    assert_eq!(names(&v)[0].0, "STRIPE_KEY");
+    assert_eq!(names(&v).len(), 1);
+
+    // A want the repo dropped stops loading, whatever was allowed.
+    wants("\"OPENAI_API_KEY\"");
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert!(v.is_none());
+    assert_eq!(r.waiting, ["OPENAI_API_KEY"]);
+    wants("\"OPENAI_API_KEY\" \"STRIPE_KEY\" \"GITHUB_TOKEN\"");
+
+    // Sensitive vaults never load, and can't be allowed.
+    let plan = kh.hook_allow_plan(&repo).unwrap();
+    kh.hook_allow_apply(&repo, plan.into_iter().map(|(g, _)| g).collect())
+        .unwrap();
+    kh.set_sensitive("personal", true).unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert!(v.is_none() && r.waiting.is_empty());
+    assert_eq!(
+        r.sensitive,
+        ["OPENAI_API_KEY", "STRIPE_KEY", "GITHUB_TOKEN"]
+    );
+    assert_eq!(code(kh.hook_allow_plan(&repo).unwrap_err()), Code::Refused);
+    kh.set_sensitive("personal", false).unwrap();
+    assert_eq!(names(&kh.env_resolve(&repo, "").unwrap().1).len(), 3);
+
+    // One value that can't be read leaves the rest loading. A NUL byte
+    // can be stored, but not put in a variable.
+    set(&mut kh, "stripe", "STRIPE_KEY", "a\0b");
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.unreadable, ["STRIPE_KEY"]);
+    assert_eq!(names(&v).len(), 2);
+    kh.delete("personal/stripe").unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.unreadable, ["STRIPE_KEY"]);
+    let loaded: Vec<String> = names(&v).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(loaded, ["OPENAI_API_KEY", "GITHUB_TOKEN"]);
+
+    // Locked: nothing loads; the answer says so.
+    kh.lock();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert!(r.locked && v.is_none());
+    assert!(r.digest.starts_with("locked:"));
+    unlock_kh(&mut kh);
+
+    // `skel deny` works even with rule edits waiting, and leaves them
+    // waiting.
+    let file = home.0.join("agents.skel.kdl");
+    // The file is never written, so the edits survive whatever happens:
+    // here even bytes that aren't text.
+    let mut edited = std::fs::read(&file).unwrap();
+    edited.extend_from_slice(b"// an edit \xff\n");
+    std::fs::write(&file, &edited).unwrap();
+    kh.hook_deny(&repo).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), edited);
+    let (r, _) = kh.env_resolve(&repo, "").unwrap();
+    assert_eq!(r.waiting.len(), 3, "deny is in force");
+    kh.rules_discard().unwrap();
+    let (r, v) = kh.env_resolve(&repo, "").unwrap();
+    assert!(v.is_none());
+    assert_eq!(r.waiting.len(), 3);
+    assert_eq!(code(kh.hook_deny(&repo).unwrap_err()), Code::NotFound);
+    // The rule says what it allows, readably.
+    let text = std::fs::read_to_string(home.0.join("agents.skel.kdl")).unwrap();
+    assert!(!text.contains("shell"), "{text}");
+}
+
+fn unlock_kh(kh: &mut Keyholder) {
+    kh.unlock_password(b"correct horse").unwrap();
+}
+
+/// Agents never get the hook's answer; a prompt where nothing changed
+/// leaves no log line.
+#[test]
+fn the_shell_hook_is_for_terminals_and_quiet() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    let before = kh
+        .lock()
+        .unwrap()
+        .audit_log()
+        .unwrap()
+        .read()
+        .unwrap()
+        .entries
+        .len();
+    // This test's own folder has no skeletal.kdl: nothing to load.
+    let (r, fds) = t
+        .call::<EnvResolve>(
+            &EnvResolveParams {
+                have: String::new(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(r.repo.is_none() && r.digest.is_empty() && fds.is_empty());
+    let after = kh
+        .lock()
+        .unwrap()
+        .audit_log()
+        .unwrap()
+        .read()
+        .unwrap()
+        .entries
+        .len();
+    assert_eq!(before, after);
+    let mut a = connect(&kh, Class::Agent);
+    let e = a
+        .call::<EnvResolve>(&EnvResolveParams::default(), &[])
+        .unwrap_err();
+    assert_eq!(code(e), Code::Refused);
+    let e = a.call::<HookAllow>(&Empty {}, &[]).unwrap_err();
+    assert_eq!(code(e), Code::Refused);
+}
