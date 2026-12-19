@@ -8,7 +8,8 @@ use lsp_server::{Connection, Message, Notification, Request, RequestId, Response
 use serde_json::{Value, json};
 
 use skel_proto::methods::{
-    DocAcceptParams, DocField, DocMeta, DocRef, DocSavedResult, DocSealParams, SealHow,
+    DocAcceptParams, DocField, DocMeta, DocRef, DocRenameParams, DocSavedResult, DocSealParams,
+    SealHow,
 };
 
 use crate::server;
@@ -37,9 +38,19 @@ impl Client {
     }
 
     fn start_with(caps: Value, svc: Box<dyn Service>) -> Client {
+        Client::start_in(caps, svc, None, Value::Null)
+    }
+
+    /// With home vault files in `home` and these workspace folders.
+    fn start_in(
+        caps: Value,
+        svc: Box<dyn Service>,
+        home: Option<std::path::PathBuf>,
+        folders: Value,
+    ) -> Client {
         let (server, client) = Connection::memory();
         let handle = thread::spawn(move || {
-            let _ = server::run(server, svc);
+            let _ = server::run_in(server, svc, home);
         });
         let mut c = Client {
             conn: client,
@@ -49,7 +60,8 @@ impl Client {
         };
         let init = c.request(
             "initialize",
-            json!({ "capabilities": caps, "processId": null, "rootUri": null }),
+            json!({ "capabilities": caps, "processId": null, "rootUri": null,
+                    "workspaceFolders": folders }),
         );
         assert!(
             init["capabilities"]["inlayHintProvider"]
@@ -815,5 +827,390 @@ fn outside_edits_are_accepted_through_skeletald() {
         assert_eq!(asked[0].vault, "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c");
         assert_eq!(asked[0].item, "github");
     }
+    c.shutdown();
+}
+
+/// A folder for one test's files, removed when dropped.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Dir {
+        let d = std::env::temp_dir().join(format!("skel-lsp-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("temp dir");
+        Dir(d)
+    }
+
+    fn uri(&self, file: &str) -> String {
+        format!("file://{}/{file}", self.0.display())
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn at(c: &mut Client, method: &str, uri: &str, line: u32, character: u32) -> Value {
+    c.request(
+        method,
+        json!({ "textDocument": { "uri": uri },
+                "position": { "line": line, "character": character },
+                "context": { "includeDeclaration": true } }),
+    )
+}
+
+#[test]
+fn refs_go_to_their_item_and_back() {
+    // A `+` in the path: clients may leave it as is, or encode it.
+    let home = Dir::new("home+");
+    let repo = Dir::new("repo");
+    std::fs::write(
+        home.0.join("work.skel.kdl"),
+        format!(
+            "vault \"work\" id=\"vlt_2b2b2b2b2b2b2b2b2b2b2b2b2b\" format=1\n\n\
+             login \"aws\" {{\n    password (sealed)\"{SEALED}\"\n}}\n"
+        ),
+    )
+    .expect("write");
+    std::fs::write(
+        repo.0.join("team.skel.kdl"),
+        "vault \"team\" id=\"vlt_3c3c3c3c3c3c3c3c3c3c3c3c3c\" format=1\n\n\
+         note \"keys\" {\n    aws (ref)\"work/aws#password\"\n}\n",
+    )
+    .expect("write");
+    // Not a Skeletal file name: never read.
+    std::fs::write(repo.0.join("other.kdl"), "x (ref)\"work/aws\"\n").expect("write");
+    // A symlink, which a clone could point anywhere: never read.
+    let outside = Dir::new("outside");
+    std::fs::write(
+        outside.0.join("t.skel.kdl"),
+        "vault \"evil\" id=\"vlt_5d5d5d5d5d5d5d5d5d5d5d5d5d\" format=1\n\n\
+         note \"x\" {\n    a (ref)\"work/aws#password\"\n}\n",
+    )
+    .expect("write");
+    std::os::unix::fs::symlink(outside.0.join("t.skel.kdl"), repo.0.join("evil.skel.kdl"))
+        .expect("symlink");
+    // A FIFO: skipped without blocking the server.
+    let fifo = std::process::Command::new("mkfifo")
+        .arg(repo.0.join("pipe.skel.kdl"))
+        .status()
+        .expect("mkfifo");
+    assert!(fifo.success());
+    let mut c = Client::start_in(
+        json!({}),
+        Box::new(Offline),
+        Some(home.0.clone()),
+        json!([{ "uri": repo.uri(""), "name": "repo" }]),
+    );
+    let open = "file:///tmp/elsewhere/personal.skel.kdl";
+    c.open(
+        open,
+        "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
+         login \"github\" {\n    token (ref)\"work/aws#password\"\n    all (ref)\"work/aws\"\n}\n",
+    );
+    // As the server writes it, and as this client does.
+    let work = home.uri("work.skel.kdl").replace('+', "%2B");
+    let work_raw = home.uri("work.skel.kdl");
+
+    // On a field ref: the field's name in the home vault file.
+    let d = at(&mut c, "textDocument/definition", open, 3, 20);
+    assert_eq!(d["uri"], work, "{d}");
+    assert_eq!(d["range"]["start"], json!({ "line": 3, "character": 4 }));
+    assert_eq!(d["range"]["end"], json!({ "line": 3, "character": 12 }));
+    // On an item ref: the item's name.
+    let d = at(&mut c, "textDocument/definition", open, 4, 14);
+    assert_eq!(d["range"]["start"], json!({ "line": 2, "character": 6 }));
+    assert_eq!(d["range"]["end"], json!({ "line": 2, "character": 11 }));
+    // Nowhere else.
+    assert_eq!(
+        at(&mut c, "textDocument/definition", open, 0, 2),
+        Value::Null
+    );
+
+    // References to work/aws#password: its definition, the open file's
+    // ref and the repo file's; not the item-only ref.
+    let r = at(&mut c, "textDocument/references", open, 3, 20);
+    let mut found: Vec<(String, u64)> = r
+        .as_array()
+        .expect("array")
+        .iter()
+        .map(|l| {
+            (
+                l["uri"].as_str().unwrap_or("").to_owned(),
+                l["range"]["start"]["line"].as_u64().unwrap_or(99),
+            )
+        })
+        .collect();
+    found.sort();
+    let mut want = vec![
+        (open.to_owned(), 3),
+        (work.clone(), 3),
+        (repo.uri("team.skel.kdl"), 3),
+    ];
+    want.sort();
+    assert_eq!(found, want);
+    // On the item in its own (open) vault file: every ref to the item,
+    // that file read once (from the editor) however its URI is written.
+    c.open(
+        &work_raw,
+        &std::fs::read_to_string(home.0.join("work.skel.kdl")).expect("read"),
+    );
+    let r = at(&mut c, "textDocument/references", &work_raw, 2, 8);
+    assert_eq!(r.as_array().map(Vec::len), Some(4), "{r}");
+    assert!(!r.to_string().contains("%2B"), "{r}");
+    c.shutdown();
+}
+
+#[test]
+fn url_links_only_in_your_own_vaults() {
+    let text = "vault \"personal\" id=\"vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c\" format=1\n\n\
+                login \"github\" {\n    url \"https://github.com/login\"\n    username \"oz\"\n}\n\n\
+                login \"a\" {\n    url \"javascript:alert(1)\"\n}\n\n\
+                login \"b\" {\n    url \"file:///etc/passwd\"\n}\n";
+    let links = |c: &mut Client| {
+        c.request(
+            "textDocument/documentLink",
+            json!({ "textDocument": { "uri": URI } }),
+        )
+    };
+    // Not known to skeletald (a file from elsewhere): no links (E8).
+    let mut c = Client::start(json!({}));
+    c.open(URI, text);
+    assert_eq!(links(&mut c), json!([]));
+    c.shutdown();
+
+    let svc = Accepter::default();
+    let mut c = Client::start_with(json!({}), Box::new(svc));
+    c.open(URI, text);
+    // skeletald's answer comes in its own time.
+    let mut l = links(&mut c);
+    for _ in 0..500 {
+        if l != json!([]) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        l = links(&mut c);
+    }
+    // Only http(s): never `javascript:` or `file:`.
+    assert_eq!(l.as_array().map(Vec::len), Some(1), "{l}");
+    assert_eq!(l[0]["target"], "https://github.com/login");
+    assert_eq!(l[0]["range"]["start"], json!({ "line": 3, "character": 8 }));
+    assert_eq!(l[0]["range"]["end"], json!({ "line": 3, "character": 34 }));
+    c.shutdown();
+}
+
+/// A skeletald that renames by rewriting the file, as the real one does.
+#[derive(Clone, Default)]
+struct Renamer {
+    file: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<DocRenameParams>>>,
+    /// If set, a rename waits for a message here (skeletald's prompt).
+    gate: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl Service for Renamer {
+    fn meta(&mut self, _: &str) -> Result<DocMeta, Why> {
+        Ok(fake_meta(0))
+    }
+
+    fn rename(&mut self, p: &DocRenameParams) -> Result<Vec<String>, NotSealed> {
+        self.asked.lock().expect("lock").push(p.clone());
+        if p.to == "gitlab" {
+            return Err(NotSealed::Failed(
+                "personal already has an item `gitlab`".into(),
+            ));
+        }
+        if let Some(gate) = self.gate.lock().expect("lock").as_ref() {
+            gate.recv().expect("gate");
+        }
+        let path = self.file.lock().expect("lock").clone().expect("file");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let new = text.replace(&format!("\"{}\"", p.item), &format!("\"{}\"", p.to));
+        std::fs::write(&path, new).expect("write");
+        Ok(vec![p.vault.clone()])
+    }
+}
+
+#[test]
+fn renames_go_through_skeletald() {
+    let dir = Dir::new("rename");
+    let path = dir.0.join("personal.skel.kdl");
+    let text = vault();
+    std::fs::write(&path, &text).expect("write");
+    let svc = Renamer::default();
+    *svc.file.lock().expect("lock") = Some(path.clone());
+    let mut c = Client::start_in(json!({}), Box::new(svc.clone()), None, Value::Null);
+    let uri = dir.uri("personal.skel.kdl");
+    c.open(&uri, &text);
+    let prepare = |c: &mut Client, line: u32, character: u32| {
+        c.request(
+            "textDocument/prepareRename",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": line, "character": character } }),
+        )
+    };
+    // Once skeletald knows the vault, the item's name can be renamed.
+    let mut p = prepare(&mut c, 2, 9);
+    for _ in 0..100 {
+        if p["placeholder"].is_string() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+        p = prepare(&mut c, 2, 9);
+    }
+    assert_eq!(p["placeholder"], "github", "{p}");
+    assert_eq!(p["range"]["start"], json!({ "line": 2, "character": 6 }));
+    assert_eq!(p["range"]["end"], json!({ "line": 2, "character": 14 }));
+    // Not a field, nor the type word.
+    assert!(prepare(&mut c, 3, 6)["error"].is_string());
+    assert!(prepare(&mut c, 2, 2)["error"].is_string());
+
+    let rename = |c: &mut Client, to: &str| {
+        c.request(
+            "textDocument/rename",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 9 },
+                    "newName": to }),
+        )
+    };
+    // Unsaved edits: save first.
+    let edited = text.replace("\"oz\"", "\"zo\"");
+    let change = |c: &mut Client, v: i32, t: &str| {
+        c.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": uri, "version": v }, "contentChanges": [{ "text": t }] }),
+        );
+        c.diagnostics();
+    };
+    change(&mut c, 2, &edited);
+    assert_eq!(
+        rename(&mut c, "gh")["error"],
+        "Save your open vault files first."
+    );
+    change(&mut c, 3, &text);
+    // skeletald says no: its reason.
+    assert_eq!(
+        rename(&mut c, "gitlab")["error"],
+        "personal already has an item `gitlab`"
+    );
+    // Renamed on disk; the editor gets the new file.
+    let e = rename(&mut c, "gh");
+    let edit = &e["changes"][uri.as_str()][0];
+    assert_eq!(edit["newText"], text.replace("\"github\"", "\"gh\""), "{e}");
+    assert_eq!(edit["range"]["start"], json!({ "line": 0, "character": 0 }));
+    let asked = svc.asked.lock().expect("lock");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].vault, "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c");
+    assert_eq!(
+        (asked[1].item.as_str(), asked[1].to.as_str()),
+        ("github", "gh")
+    );
+    drop(asked);
+    c.shutdown();
+}
+
+#[test]
+fn home_matches_skeletald() {
+    use std::ffi::OsString;
+    let cases: [&[(&str, &str)]; 5] = [
+        &[("SKELETAL_HOME", "/a"), ("HOME", "/h")],
+        &[("SKELETAL_HOME", ""), ("HOME", "/h")],
+        &[("HOME", "/h")],
+        &[("HOME", "")],
+        &[],
+    ];
+    for vars in cases {
+        let get = |k: &str| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| OsString::from(v))
+        };
+        let daemon = skeletald::home::Home::from_vars(get).map(|h| h.root().to_path_buf());
+        assert_eq!(crate::nav::home_from(get), daemon, "{vars:?}");
+    }
+}
+
+#[test]
+fn rename_edits_are_versioned_and_spare_new_typing() {
+    let dir = Dir::new("rename-typed");
+    let path = dir.0.join("personal.skel.kdl");
+    let text = vault();
+    std::fs::write(&path, &text).expect("write");
+    let svc = Renamer::default();
+    *svc.file.lock().expect("lock") = Some(path.clone());
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    *svc.gate.lock().expect("lock") = Some(gate);
+    let caps = json!({ "workspace": { "workspaceEdit": { "documentChanges": true } } });
+    let mut c = Client::start_in(caps, Box::new(svc.clone()), None, Value::Null);
+    let uri = dir.uri("personal.skel.kdl");
+    c.open(&uri, &text);
+    let rename_params = |to: &str| {
+        json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 9 },
+                "newName": to })
+    };
+    let change = |c: &mut Client, v: i32, t: &str| {
+        c.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": uri, "version": v }, "contentChanges": [{ "text": t }] }),
+        );
+        c.diagnostics();
+    };
+    // Wait until the vault is known.
+    for _ in 0..100 {
+        let p = c.request(
+            "textDocument/prepareRename",
+            json!({ "textDocument": { "uri": uri }, "position": { "line": 2, "character": 9 } }),
+        );
+        if p["placeholder"].is_string() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Typed in while skeletald asks: that file is left alone, with a note.
+    let id = RequestId::from(9000);
+    c.send(
+        Request::new(
+            id.clone(),
+            "textDocument/rename".into(),
+            rename_params("gh"),
+        )
+        .into(),
+    );
+    change(&mut c, 2, &text.replace("\"oz\"", "\"zo\""));
+    open_gate.send(()).expect("gate");
+    let mut warned = None;
+    let answer = loop {
+        match c.recv() {
+            Message::Response(r) if r.id == id => break r.response_result.expect("renamed"),
+            Message::Notification(n) if n.method == "window/showMessage" => {
+                warned = Some(n.params);
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(answer["documentChanges"], json!([]), "{answer}");
+    let warned = warned.unwrap_or_else(|| c.wait_for("window/showMessage"));
+    let msg = warned["message"].as_str().expect("message");
+    assert!(
+        msg.contains("personal.skel.kdl changed while Skeletal asked"),
+        "{msg}"
+    );
+
+    // Not typed in: the new file, for the version the editor has.
+    let disk = std::fs::read_to_string(&path).expect("read");
+    change(&mut c, 3, &disk);
+    open_gate.send(()).expect("gate");
+    let e = c.request("textDocument/rename", rename_params("gh2"));
+    let doc = &e["documentChanges"][0];
+    assert_eq!(
+        doc["textDocument"],
+        json!({ "uri": uri, "version": 3 }),
+        "{e}"
+    );
+    assert_eq!(
+        doc["edits"][0]["newText"],
+        disk.replace("\"gh\"", "\"gh2\"")
+    );
     c.shutdown();
 }

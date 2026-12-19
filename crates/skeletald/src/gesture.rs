@@ -1042,6 +1042,25 @@ pub fn accept_item_show(peer: &Peer, path: &str, changes: Vec<String>) -> Show {
     }
 }
 
+/// Renaming from the editor (E4, V3: the lsp class writes only after a
+/// gesture). `refs` names the items whose refs follow.
+pub fn rename_show(peer: &Peer, from: &str, to: &str, refs: Vec<String>) -> Show {
+    confirm(
+        peer,
+        &cut(
+            &format!("Rename {from} to {to}?"),
+            skel_proto::prompt::MAX_TITLE,
+        ),
+        Some(if refs.is_empty() {
+            "Its values are sealed again under the new name.".into()
+        } else {
+            "Its values are sealed again under the new name, and these refs follow:".into()
+        }),
+        refs,
+        vec![choice("cancel", "Cancel"), primary("rename", "Rename")],
+    )
+}
+
 /// The editor's "Set value…": skeletald's own hidden entry for one field
 /// (SPEC-005, V3). The value never passes through the editor.
 pub fn entry_show(peer: &Peer, path: &str, replacing: bool) -> Show {

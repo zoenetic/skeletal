@@ -644,6 +644,27 @@ pub fn backups(vault: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Renames an item; skeletald seals its values again under the new name.
+pub fn mv(path: &str, to: &str) -> Result<()> {
+    let mut c = connect()?;
+    let path = full_path(&mut c, path)?;
+    let p = ItemMoveParams {
+        path: path.clone(),
+        to: to.to_owned(),
+    };
+    let (r, _) = call::<ItemMove>(&mut c, &p, &[])?;
+    let vault = path.split('/').next().unwrap_or_default();
+    match r.vaults.len() {
+        0 | 1 => eprintln!("Renamed {path} to {vault}/{to}."),
+        n => eprintln!(
+            "Renamed {path} to {vault}/{to}, and updated refs to it in {} other vault{}.",
+            n - 1,
+            if n == 2 { "" } else { "s" }
+        ),
+    }
+    Ok(())
+}
+
 /// `--yes` is accepted but changes nothing: skeletald's own window asks.
 pub fn rm(path: &str, _yes: bool) -> Result<()> {
     let mut c = connect()?;

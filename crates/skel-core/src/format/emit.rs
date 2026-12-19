@@ -135,7 +135,12 @@ fn node_out(
         out.push_str(&indent);
         out.push('}');
     }
-    if let Some(c) = fmt.and_then(|f| line_comment(&f.terminator)) {
+    // An empty `//` is dropped: kdl loses it at the end of a file, so
+    // keeping it would change the layout on a second pass.
+    if let Some(c) = fmt
+        .and_then(|f| line_comment(&f.terminator))
+        .filter(|c| !c[2..].trim().is_empty())
+    {
         out.push(' ');
         out.push_str(c);
     }

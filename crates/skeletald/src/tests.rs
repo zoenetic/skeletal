@@ -57,6 +57,16 @@ struct Scripted {
     /// What the entry prompt returns (None: cancelled).
     value: Option<&'static str>,
     shown: Mutex<Vec<skel_proto::prompt::Show>>,
+    /// Runs once while the prompt is open (no lock held).
+    during: Mutex<Option<During>>,
+}
+
+struct During(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for During {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("During")
+    }
 }
 
 impl crate::prompt::Prompter for Scripted {
@@ -69,6 +79,9 @@ impl crate::prompt::Prompter for Scripted {
             None => show.choices.last().unwrap().id.clone(),
         };
         self.shown.lock().unwrap().push(show);
+        if let Some(During(f)) = self.during.lock().unwrap().take() {
+            f();
+        }
         Ok(pick)
     }
 
@@ -1194,7 +1207,13 @@ fn who_may_call_what() {
         assert_eq!(allowed(Class::Other, false, m), other, "other {m}");
         let lsp = matches!(
             m,
-            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved" | "doc.accept"
+            "hello"
+                | "status"
+                | "doc.meta"
+                | "doc.seal"
+                | "doc.saved"
+                | "doc.accept"
+                | "doc.rename"
         );
         assert_eq!(allowed(Class::Lsp, false, m), lsp, "lsp {m}");
         let popup = matches!(
@@ -3071,6 +3090,280 @@ fn editor_accept_refusals_and_recipes() {
     t.call::<Lock>(&Empty {}, &[]).unwrap();
     let e = lsp.call::<DocAccept>(&p, &[]).unwrap_err();
     assert_eq!(code(e), Code::Locked);
+}
+
+/// Rename (E4): values are sealed again under the new name, refs follow,
+/// and anything that can't be updated safely refuses the whole rename.
+#[test]
+fn renames_reseal_and_move_refs() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "pw-4Kd"), ("token", "tk-4Kd")],
+    )
+    .unwrap();
+    put(
+        &mut t,
+        "personal/gitlab",
+        Some("login"),
+        None,
+        &[("password", "gl-4Kd")],
+    )
+    .unwrap();
+    let file = home.0.join("personal.skel.kdl");
+    let (vaults, _) = t.call::<VaultList>(&Empty {}, &[]).unwrap();
+    let vid = vaults[0].id.clone();
+    let asked = Arc::new(Scripted::default());
+    let mut lsp = connect_prompted(&kh, Class::Lsp, asked.clone());
+    // Refs to github, written by hand and accepted.
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!(
+            "{text}\nnote \"links\" {{\n    a (ref)\"personal/github#password\"\n    b (ref)\"personal/github\"\n}}\n"
+        ),
+    )
+    .unwrap();
+    let accept = |lsp: &mut Client, item: &str| {
+        let p = DocAcceptParams {
+            vault: vid.clone(),
+            item: item.into(),
+        };
+        assert!(lsp.call::<DocAccept>(&p, &[]).unwrap().0.accepted);
+    };
+    accept(&mut lsp, "links");
+    let before = std::fs::read_to_string(&file).unwrap();
+    let rename = |lsp: &mut Client, item: &str, to: &str| {
+        lsp.call::<DocRename>(
+            &DocRenameParams {
+                vault: vid.clone(),
+                item: item.into(),
+                to: to.into(),
+            },
+            &[],
+        )
+    };
+
+    // Refused, changing nothing: a name taken, no such item, a bad name.
+    assert_eq!(
+        code(rename(&mut lsp, "github", "gitlab").unwrap_err()),
+        Code::Exists
+    );
+    assert_eq!(
+        code(rename(&mut lsp, "nope", "x").unwrap_err()),
+        Code::NotFound
+    );
+    assert_eq!(
+        code(rename(&mut lsp, "github", "a/b").unwrap_err()),
+        Code::Invalid
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+
+    // No in Skeletal's prompt: nothing changes.
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Default::default()
+    });
+    let mut lsp_no = connect_prompted(&kh, Class::Lsp, no.clone());
+    assert!(
+        rename(&mut lsp_no, "github", "gh")
+            .unwrap()
+            .0
+            .vaults
+            .is_empty()
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    {
+        let shown = no.shown.lock().unwrap();
+        assert_eq!(shown[0].title, "Rename personal/github to personal/gh?");
+        assert_eq!(shown[0].names, ["personal/links"]);
+    }
+
+    let (r, _) = rename(&mut lsp, "github", "gh").unwrap();
+    assert_eq!(r.vaults, std::slice::from_ref(&vid));
+    let now = std::fs::read_to_string(&file).unwrap();
+    assert!(now.contains("login \"gh\" {"), "{now}");
+    assert!(!now.contains("\"github"), "{now}");
+    assert!(now.contains("a (ref)\"personal/gh#password\""), "{now}");
+    assert!(now.contains("b (ref)\"personal/gh\""), "{now}");
+    assert_eq!(get(&mut t, "personal/gh#password").unwrap(), "pw-4Kd");
+    assert_eq!(get(&mut t, "personal/gh#token").unwrap(), "tk-4Kd");
+    assert_eq!(get(&mut t, "personal/gitlab#password").unwrap(), "gl-4Kd");
+    assert!(get(&mut t, "personal/github#password").is_err());
+    // The old name's values are kept in history, as on delete.
+    let (h, _) = t
+        .call::<ItemHistory>(
+            &PathParams {
+                path: "personal/github#password".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(!h.is_empty());
+    // Every item is trusted as written: nothing waits.
+    let (saved, _) = lsp
+        .call::<DocSaved>(&DocSavedParams { vault: vid.clone() }, &[])
+        .unwrap();
+    assert!(saved.waiting.is_empty(), "{:?}", saved.waiting);
+
+    // An item holding a ref was changed by hand: rename refuses.
+    let edited = now.replace("note \"links\" {", "note \"links\" {\n    c \"x\"");
+    std::fs::write(&file, &edited).unwrap();
+    let e = rename(&mut lsp, "gh", "hub").unwrap_err();
+    assert!(e.message.contains("links"), "{}", e.message);
+    assert_eq!(code(e), Code::Conflict);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    accept(&mut lsp, "links");
+
+    // From the terminal, by path.
+    let (r, _) = t
+        .call::<ItemMove>(
+            &ItemMoveParams {
+                path: "personal/gitlab".into(),
+                to: "gl".into(),
+            },
+            &[],
+        )
+        .unwrap();
+    assert_eq!(r.vaults, std::slice::from_ref(&vid));
+    assert_eq!(get(&mut t, "personal/gl#password").unwrap(), "gl-4Kd");
+    // Agents can't.
+    let mut agent = connect(&kh, Class::Agent);
+    let p = ItemMoveParams {
+        path: "personal/gl".into(),
+        to: "x".into(),
+    };
+    assert_eq!(
+        code(agent.call::<ItemMove>(&p, &[]).unwrap_err()),
+        Code::Refused
+    );
+}
+
+#[test]
+fn renames_reach_other_vaults_and_recheck_refs() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    let vid = init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "pw-7Qe")],
+    )
+    .unwrap();
+    let wid = kh
+        .lock()
+        .unwrap()
+        .add_vault_for_test("work", b"correct horse");
+    let work = home.0.join("work.skel.kdl");
+    // A ref from the work vault, written by hand and accepted.
+    let (w, wv) = (work.clone(), wid.clone());
+    let add_ref = move |kh: &Arc<Mutex<Keyholder>>, item: &str, to: &str| {
+        let (work, wid) = (w.as_path(), &wv);
+        let text = std::fs::read_to_string(work).unwrap();
+        std::fs::write(
+            work,
+            format!("{text}\nnote \"{item}\" {{\n    a (ref)\"personal/{to}#password\"\n}}\n"),
+        )
+        .unwrap();
+        let p = DocAcceptParams {
+            vault: wid.clone(),
+            item: item.into(),
+        };
+        let mut k = kh.lock().unwrap();
+        let (_, _, shown) = k.doc_accept_check(&p).unwrap();
+        k.doc_accept(&p, &shown).unwrap();
+    };
+    add_ref(&kh, "deploy", "github");
+
+    let yes = Arc::new(Scripted::default());
+    let mut lsp = connect_prompted(&kh, Class::Lsp, yes.clone());
+    let rename = |lsp: &mut Client, item: &str, to: &str| {
+        lsp.call::<DocRename>(
+            &DocRenameParams {
+                vault: vid.clone(),
+                item: item.into(),
+                to: to.into(),
+            },
+            &[],
+        )
+    };
+    let (r, _) = rename(&mut lsp, "github", "gh").unwrap();
+    assert_eq!(r.vaults, [vid.clone(), wid.clone()]);
+    assert_eq!(yes.shown.lock().unwrap()[0].names, ["work/deploy"]);
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert!(now.contains("a (ref)\"personal/gh#password\""), "{now}");
+    assert_eq!(get(&mut t, "personal/gh#password").unwrap(), "pw-7Qe");
+    let (saved, _) = lsp
+        .call::<DocSaved>(&DocSavedParams { vault: wid.clone() }, &[])
+        .unwrap();
+    assert!(saved.waiting.is_empty(), "{:?}", saved.waiting);
+
+    // A new ref arrives while the prompt is open: not what was shown, so
+    // nothing is renamed.
+    let racing = Arc::new(Scripted::default());
+    let k2 = kh.clone();
+    let add = add_ref.clone();
+    *racing.during.lock().unwrap() = Some(During(Box::new(move || add(&k2, "deploy2", "gh"))));
+    let mut lsp2 = connect_prompted(&kh, Class::Lsp, racing.clone());
+    let e = rename(&mut lsp2, "gh", "hub").unwrap_err();
+    assert!(
+        e.message.contains("changed while you were asked"),
+        "{}",
+        e.message
+    );
+    assert_eq!(code(e), Code::Conflict);
+    assert_eq!(racing.shown.lock().unwrap()[0].names, ["work/deploy"]);
+    assert_eq!(get(&mut t, "personal/gh#password").unwrap(), "pw-7Qe");
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert!(!now.contains("hub"), "{now}");
+
+    // Asked again, both refs are shown and follow.
+    let (r, _) = rename(&mut lsp, "gh", "hub").unwrap();
+    assert_eq!(r.vaults, [vid.clone(), wid.clone()]);
+    assert_eq!(
+        yes.shown.lock().unwrap()[1].names,
+        ["work/deploy", "work/deploy2"]
+    );
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert_eq!(
+        now.matches("(ref)\"personal/hub#password\"").count(),
+        2,
+        "{now}"
+    );
+
+    // The work vault can't be written (its store is a file now): the item
+    // stays renamed, the error says which vault changed, and the work
+    // file still names the old item.
+    let store = home.0.join("store").join(&wid);
+    let aside = home.0.join("store-aside");
+    std::fs::rename(&store, &aside).unwrap();
+    std::fs::write(&store, b"not a folder").unwrap();
+    let e = rename(&mut lsp, "hub", "hub2").unwrap_err();
+    assert_eq!(code(e.clone()), Code::Internal);
+    assert!(
+        e.message.contains("refs in work still name `hub`")
+            && e.message.ends_with("(changed: personal)"),
+        "{}",
+        e.message
+    );
+    assert_eq!(get(&mut t, "personal/hub2#password").unwrap(), "pw-7Qe");
+    let now = std::fs::read_to_string(&work).unwrap();
+    assert_eq!(
+        now.matches("(ref)\"personal/hub#password\"").count(),
+        2,
+        "{now}"
+    );
+    std::fs::remove_file(&store).unwrap();
+    std::fs::rename(&aside, &store).unwrap();
 }
 
 /// The shell hook (CLI-4): only values you allowed for the shell, from

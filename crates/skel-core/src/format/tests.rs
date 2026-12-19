@@ -597,3 +597,18 @@ fn errors_never_echo_sealed_or_plain_values() {
     let w = parse(&vault_file("login \"x\" {\n    password \"hunter2\"\n}\n")).unwrap();
     assert!(!w.warnings[0].to_string().contains("hunter2"));
 }
+
+#[test]
+fn empty_line_comments_are_dropped() {
+    // Found by the fuzzer: kdl drops an empty `//` at the end of the file
+    // on the second parse, so the layout must not keep it the first time.
+    let text = format!(
+        "vault \"personal\" id=\"{ID}\" format=1\n\nlogin \"github\" {{\n    url \"https://github.com\" //\n    k \"username\" \"oz\"\n}}// \n"
+    );
+    let want = format!(
+        "vault \"personal\" id=\"{ID}\" format=1\n\nlogin \"github\" {{\n    url \"https://github.com\"\n    k \"username\" \"oz\"\n}}\n"
+    );
+    let once = parse(&text).unwrap().canonical();
+    assert_eq!(once, want);
+    assert_eq!(parse(&once).unwrap().canonical(), want);
+}

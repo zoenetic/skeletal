@@ -839,3 +839,36 @@ pub struct DocAcceptResult {
 // "Accept these changes" (SPEC-005 section 3, E1): Skeletal's own prompt
 // lists what changed; yes trusts the item as the saved file has it.
 method!(DocAccept, "doc.accept", DocAcceptParams, DocAcceptResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ItemMoveParams {
+    /// `vault/item`.
+    pub path: String,
+    /// The new item name, in the same vault.
+    pub to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveResult {
+    /// The ids of the vaults whose files changed: the item's own, and any
+    /// whose `(ref)`s now name the new item.
+    pub vaults: Vec<String>,
+}
+
+// Renames an item (E4): its sealed values are sealed again under the new
+// name, and refs to it in all your vaults follow.
+method!(ItemMove, "item.mv", ItemMoveParams, MoveResult);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DocRenameParams {
+    /// The vault id from the file's `vault` node.
+    pub vault: String,
+    pub item: String,
+    pub to: String,
+}
+
+// Rename from the editor: `item.mv` by vault id (SPEC-005 section 3, E4).
+method!(DocRename, "doc.rename", DocRenameParams, MoveResult);

@@ -1,7 +1,8 @@
 //! The protocol loop: one thread, every request answered from the open
 //! documents. Nothing here logs, stores or forwards document text (E5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, select};
@@ -15,14 +16,15 @@ use lsp_types::notification::{
     Notification as _, PublishDiagnostics, ShowMessage,
 };
 use lsp_types::request::{
-    ApplyWorkspaceEdit, CodeActionRequest, Completion, DocumentSymbolRequest, ExecuteCommand,
-    FoldingRangeRequest, Formatting, HoverRequest, InlayHintRefreshRequest, InlayHintRequest,
-    Request as _, SemanticTokensFullRequest,
+    ApplyWorkspaceEdit, CodeActionRequest, Completion, DocumentLinkRequest, DocumentSymbolRequest,
+    ExecuteCommand, FoldingRangeRequest, Formatting, GotoDefinition, HoverRequest,
+    InlayHintRefreshRequest, InlayHintRequest, References, Request as _, SemanticTokensFullRequest,
 };
 use lsp_types::{
     ApplyWorkspaceEditParams, CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand,
-    CodeActionParams, CodeActionProviderCapability, Command, ExecuteCommandOptions,
-    ExecuteCommandParams, WorkspaceEdit,
+    CodeActionParams, CodeActionProviderCapability, Command, DocumentChanges,
+    ExecuteCommandOptions, ExecuteCommandParams, OptionalVersionedTextDocumentIdentifier,
+    TextDocumentEdit, WorkspaceEdit,
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
@@ -38,14 +40,22 @@ use lsp_types::{
     ShowMessageParams, SymbolKind, TextDocumentSyncCapability, TextDocumentSyncKind,
     TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Uri,
 };
+use lsp_types::{
+    DocumentLink, DocumentLinkOptions, DocumentLinkParams, GotoDefinitionParams,
+    GotoDefinitionResponse, ReferenceParams,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::analysis::{Analysis, Claim, FieldSpan, Mode, Outline, Severity};
 use crate::complete;
 use crate::lines::{Encoding, LineIndex};
+use crate::nav;
 use crate::service::{self, Answer, Job, NotSealed, Service, Why};
+use lsp_types::request::{PrepareRenameRequest, Rename};
+use lsp_types::{PrepareRenameResponse, RenameOptions, RenameParams, TextDocumentPositionParams};
 use skel_core::format::FileKind;
+use skel_proto::methods::DocRenameParams;
 
 /// The semantic token type for sealed values: editors dim it; the Skeletal
 /// extensions hide it behind the pill.
@@ -168,20 +178,39 @@ pub struct Server {
     flags: HashMap<String, Vec<String>>,
     /// `doc.accept` calls waiting on skeletald: the request and its file.
     accepting: HashMap<u64, (RequestId, Uri)>,
+    /// `doc.rename` calls waiting on skeletald, with the version of each
+    /// open vault file when the rename started.
+    renaming: HashMap<u64, (RequestId, HashMap<String, i32>)>,
     next_token: u64,
     /// The client can be told to ask for inlay hints again.
     refresh_hints: bool,
     /// The client applies edits the server sends (`workspace/applyEdit`):
     /// without it there are no seal actions.
     apply_edit: bool,
+    /// The client takes versioned edits (`documentChanges`), so it can
+    /// refuse one made for text it no longer has.
+    versioned_edits: bool,
     told_unreachable: bool,
     next_id: i32,
+    /// Skeletal's home folder, for your home vault files.
+    home: Option<PathBuf>,
+    /// The workspace folders, for repo files.
+    roots: Vec<PathBuf>,
 }
 
 /// Runs the server on a connection until the client shuts it down.
 pub fn run(
     conn: Connection,
     svc: Box<dyn Service>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    run_in(conn, svc, nav::home())
+}
+
+/// As [`run`], with home vault files read from `home`.
+pub fn run_in(
+    conn: Connection,
+    svc: Box<dyn Service>,
+    home: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (id, params) = conn.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(params)?;
@@ -207,6 +236,25 @@ pub fn run(
         .as_ref()
         .and_then(|w| w.apply_edit)
         .unwrap_or(false);
+    let versioned_edits = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|w| w.workspace_edit.as_ref())
+        .and_then(|e| e.document_changes)
+        .unwrap_or(false);
+    #[allow(deprecated)] // `root_uri`: older clients send only that.
+    let roots: Vec<PathBuf> = match &params.workspace_folders {
+        Some(f) => f
+            .iter()
+            .filter_map(|w| nav::uri_path(w.uri.as_str()))
+            .collect(),
+        None => params
+            .root_uri
+            .iter()
+            .filter_map(|u| nav::uri_path(u.as_str()))
+            .collect(),
+    };
     let (asks, answers) = service::spawn(svc);
     let mut server = Server {
         conn,
@@ -218,11 +266,15 @@ pub fn run(
         sealing: HashMap::new(),
         flags: HashMap::new(),
         accepting: HashMap::new(),
+        renaming: HashMap::new(),
         next_token: 1,
         refresh_hints,
         apply_edit,
+        versioned_edits,
         told_unreachable: false,
         next_id: 1,
+        home,
+        roots,
     };
     server.main_loop()
 }
@@ -261,6 +313,16 @@ pub fn capabilities(enc: Encoding) -> ServerCapabilities {
         folding_range_provider: Some(FoldingRangeProviderCapability::Simple(true)),
         inlay_hint_provider: Some(OneOf::Left(true)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        document_link_provider: Some(DocumentLinkOptions {
+            resolve_provider: Some(false),
+            work_done_progress_options: Default::default(),
+        }),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![" ".into(), "\"".into(), "/".into(), "#".into()]),
             ..Default::default()
@@ -311,6 +373,10 @@ impl Server {
                                 self.execute(req)?;
                                 continue;
                             }
+                            if req.method == Rename::METHOD {
+                                self.rename(req)?;
+                                continue;
+                            }
                             let id = req.id.clone();
                             let resp = match self.request(req) {
                                 Ok(v) => Response::new_ok(id, v),
@@ -353,6 +419,7 @@ impl Server {
             Answer::Meta { vault, meta } => (vault, meta),
             Answer::Seal { token, sealed } => return self.sealed(token, sealed),
             Answer::Accept { token, accepted } => return self.accepted(token, accepted),
+            Answer::Rename { token, moved } => return self.renamed(token, moved),
             Answer::Saved { saved, .. } => {
                 if let Ok(r) = saved
                     && !r.waiting.is_empty()
@@ -700,6 +767,53 @@ impl Server {
                     out
                 }))
             }
+            PrepareRenameRequest::METHOD => {
+                let p: TextDocumentPositionParams = params(req)?;
+                let Some((name, start, end)) = self.renamable(&p.text_document.uri, p.position)
+                else {
+                    return Err((
+                        ErrorCode::RequestFailed,
+                        "Only an item's name in one of your vault files can be renamed.".into(),
+                    ));
+                };
+                let Some(d) = self.doc(&p.text_document.uri) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                to_json(PrepareRenameResponse::RangeWithPlaceholder {
+                    range: d.lines.range(&d.text, start, end, self.enc),
+                    placeholder: name,
+                })
+            }
+            GotoDefinition::METHOD => {
+                let p: GotoDefinitionParams = params(req)?;
+                let pos = p.text_document_position_params;
+                let Some(t) = self.target(&pos.text_document.uri, pos.position) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                let sources = self.sources();
+                to_json(nav::definition(&t, &sources, self.enc).map(GotoDefinitionResponse::Scalar))
+            }
+            References::METHOD => {
+                let p: ReferenceParams = params(req)?;
+                let pos = p.text_document_position;
+                let Some(t) = self.target(&pos.text_document.uri, pos.position) else {
+                    return Ok(serde_json::Value::Null);
+                };
+                let sources = self.sources();
+                to_json(nav::references(
+                    &t,
+                    &sources,
+                    self.enc,
+                    p.context.include_declaration,
+                ))
+            }
+            DocumentLinkRequest::METHOD => {
+                let p: DocumentLinkParams = params(req)?;
+                to_json(
+                    self.doc(&p.text_document.uri)
+                        .map(|d| links(d, self.meta_of(d), self.enc)),
+                )
+            }
             HoverRequest::METHOD => {
                 let p: HoverParams = params(req)?;
                 let pos = p.text_document_position_params;
@@ -782,6 +896,194 @@ impl Server {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The item name under `pos`, if it can be renamed: your own vault,
+    /// and skeletald knows it.
+    fn renamable(&self, uri: &Uri, pos: lsp_types::Position) -> Option<(String, usize, usize)> {
+        let d = self.doc(uri)?;
+        if !sealable(d) || !matches!(self.meta_of(d), Some(Meta::Ready(m)) if m.known) {
+            return None;
+        }
+        let at = d.lines.offset(&d.text, pos, self.enc);
+        nav::item_name_at(&d.analysis, &d.text, at)
+    }
+
+    /// Renames through skeletald (E4): it seals the item's values again
+    /// under the new name and updates refs in your vaults, on disk. So
+    /// every open vault file must be saved first; the answer then puts the
+    /// new files in the editor.
+    fn rename(&mut self, req: Request) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let id = req.id.clone();
+        let started = params::<RenameParams>(req).and_then(|p| self.start_rename(id.clone(), p));
+        if let Err((code, msg)) = started {
+            self.conn
+                .sender
+                .send(Response::new_err(id, code as i32, msg).into())?;
+        }
+        Ok(())
+    }
+
+    fn start_rename(&mut self, id: RequestId, p: RenameParams) -> Result<(), (ErrorCode, String)> {
+        let failed = |m: &str| (ErrorCode::RequestFailed, m.to_owned());
+        let pos = p.text_document_position;
+        let (item, _, _) = self
+            .renamable(&pos.text_document.uri, pos.position)
+            .ok_or_else(|| {
+                failed("Only an item's name in one of your vault files can be renamed.")
+            })?;
+        let vault = self
+            .doc(&pos.text_document.uri)
+            .and_then(|d| d.vault.clone())
+            .ok_or_else(|| failed("This file has no vault id."))?;
+        let unsaved = self.docs.iter().any(|(uri, d)| {
+            d.vault.is_some()
+                && nav::uri_path(uri)
+                    .and_then(|path| std::fs::read_to_string(path).ok())
+                    .is_none_or(|disk| disk != d.text)
+        });
+        if unsaved {
+            return Err(failed("Save your open vault files first."));
+        }
+        let versions = self
+            .docs
+            .iter()
+            .filter(|(_, d)| d.vault.is_some())
+            .map(|(uri, d)| (uri.clone(), d.version))
+            .collect();
+        let token = self.next_token;
+        self.next_token += 1;
+        self.asks
+            .send(Job::Rename(
+                token,
+                DocRenameParams {
+                    vault,
+                    item,
+                    to: p.new_name,
+                },
+            ))
+            .map_err(|_| failed("Skeletal isn't running."))?;
+        self.renaming.insert(token, (id, versions));
+        Ok(())
+    }
+
+    /// skeletald renamed: each open file of a changed vault becomes what's
+    /// on disk now, unless it was edited while skeletald asked (its text
+    /// is no longer what was on disk, so replacing it would lose typing).
+    /// Edits are versioned where the client allows, so one that crosses
+    /// new typing on the way is refused by the client.
+    #[allow(clippy::mutable_key_type)] // as in `Server::sealed`
+    fn renamed(
+        &mut self,
+        token: u64,
+        moved: Result<Vec<String>, NotSealed>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some((req, versions)) = self.renaming.remove(&token) else {
+            return Ok(());
+        };
+        let vaults = match moved {
+            Ok(v) => v,
+            Err(e) => {
+                let msg = match e {
+                    NotSealed::Cancelled => "Not renamed.".into(),
+                    e => not_done(e),
+                };
+                let r = Response::new_err(req, ErrorCode::RequestFailed as i32, msg);
+                self.conn.sender.send(r.into())?;
+                return Ok(());
+            }
+        };
+        let mut changes = HashMap::new();
+        let mut versioned = Vec::new();
+        let mut refresh = Vec::new();
+        let mut typed = Vec::new();
+        let mut uris: Vec<&String> = self.docs.keys().collect();
+        uris.sort();
+        for uri in uris {
+            let d = &self.docs[uri];
+            if !d.vault.as_ref().is_some_and(|v| vaults.contains(v)) {
+                continue;
+            }
+            let (Some(path), Ok(u)) = (nav::uri_path(uri), uri.parse::<Uri>()) else {
+                continue;
+            };
+            if versions.get(uri) != Some(&d.version) {
+                typed.push(
+                    path.file_name()
+                        .map_or_else(|| uri.clone(), |n| n.to_string_lossy().into_owned()),
+                );
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            refresh.push(u.clone());
+            let te = TextEdit {
+                range: d.lines.range(&d.text, 0, d.text.len(), self.enc),
+                new_text: text,
+            };
+            if self.versioned_edits {
+                versioned.push(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: u,
+                        version: Some(d.version),
+                    },
+                    edits: vec![OneOf::Left(te)],
+                });
+            } else {
+                changes.insert(u, vec![te]);
+            }
+        }
+        let edit = if self.versioned_edits {
+            WorkspaceEdit {
+                document_changes: Some(DocumentChanges::Edits(versioned)),
+                ..Default::default()
+            }
+        } else {
+            WorkspaceEdit {
+                changes: Some(changes),
+                ..Default::default()
+            }
+        };
+        self.conn.sender.send(Response::new_ok(req, edit).into())?;
+        if !typed.is_empty() {
+            self.show(
+                MessageType::WARNING,
+                format!(
+                    "Renamed on disk, but {} changed while Skeletal asked. Reload it from disk before you save.",
+                    typed.join(", ")
+                ),
+            )?;
+        }
+        for u in refresh {
+            self.want_meta(&u, true);
+        }
+        Ok(())
+    }
+
+    /// What a navigation request at `pos` is about.
+    fn target(&self, uri: &Uri, pos: lsp_types::Position) -> Option<nav::Target> {
+        let d = self.doc(uri)?;
+        let at = d.lines.offset(&d.text, pos, self.enc);
+        nav::target_at(&d.analysis, at)
+    }
+
+    /// Every file navigation looks in: open documents (their unsaved
+    /// text), then files on disk.
+    fn sources(&self) -> Vec<nav::Source> {
+        let mut out: Vec<nav::Source> = self
+            .docs
+            .iter()
+            .map(|(uri, d)| nav::Source {
+                uri: uri.clone(),
+                text: d.text.clone(),
+            })
+            .collect();
+        out.sort_by(|a, b| a.uri.cmp(&b.uri));
+        // By path: clients encode URIs in their own ways.
+        let open: HashSet<PathBuf> = self.docs.keys().filter_map(|u| nav::uri_path(u)).collect();
+        out.extend(nav::disk_sources(self.home.as_deref(), &self.roots, &open));
+        out
     }
 
     fn doc(&self, uri: &Uri) -> Option<&Doc> {
@@ -1105,6 +1407,44 @@ fn actions(d: &Doc, uri: &Uri, p: &CodeActionParams, enc: Encoding) -> Vec<CodeA
     out.push(action("Set value…", SET_VALUE));
     if field_recipe(d, &f.item, &f.field).is_some() {
         out.push(action("Generate now", GENERATE));
+    }
+    out
+}
+
+/// `url` fields open as links only in your own vaults (E8): a link in a
+/// file from elsewhere could point anywhere.
+fn links(d: &Doc, meta: Option<&Meta>, enc: Encoding) -> Vec<DocumentLink> {
+    let own = matches!(meta, Some(Meta::Ready(m)) if m.known);
+    if !own || !sealable(d) {
+        return Vec::new();
+    }
+    let Some(v) = d.vault_file() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for f in d.analysis.fields.iter().filter(|f| f.field == "url") {
+        let Some(field) = v.item(&f.item).and_then(|i| i.field(&f.field)) else {
+            continue;
+        };
+        let Some(Value::String(url)) = field.values.first() else {
+            continue;
+        };
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            continue;
+        }
+        let Ok(target) = url.parse::<Uri>() else {
+            continue;
+        };
+        let values = &d.text[f.name_end..f.values_end];
+        let Some(q) = values.find('"') else { continue };
+        let start = f.name_end + q;
+        let end = crate::analysis::word_or_string(&d.text, start).min(f.values_end);
+        out.push(DocumentLink {
+            range: d.lines.range(&d.text, start, end, enc),
+            target: Some(target),
+            tooltip: None,
+            data: None,
+        });
     }
     out
 }

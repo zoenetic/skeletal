@@ -35,10 +35,16 @@ impl Home {
 
     /// `$SKELETAL_HOME`, else `~/.skeletal`.
     pub fn from_env() -> Option<Home> {
-        if let Some(h) = std::env::var_os("SKELETAL_HOME").filter(|v| !v.is_empty()) {
+        Home::from_vars(|k| std::env::var_os(k))
+    }
+
+    /// [`Home::from_env`] with the variables read through `var`. skel-lsp
+    /// has its own copy of this rule; a test there checks they agree.
+    pub fn from_vars(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<Home> {
+        if let Some(h) = var("SKELETAL_HOME").filter(|v| !v.is_empty()) {
             return Some(Home::new(h));
         }
-        std::env::var_os("HOME")
+        var("HOME")
             .filter(|v| !v.is_empty())
             .map(|h| Home::new(PathBuf::from(h).join(".skeletal")))
     }
