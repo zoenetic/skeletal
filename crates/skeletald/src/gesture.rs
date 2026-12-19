@@ -889,6 +889,21 @@ pub fn ask(prompter: &dyn Prompter, show: Show) -> Result<String, RpcError> {
     }
 }
 
+/// "Accept these changes" for one vault item: what changed, by name.
+pub fn accept_item_show(peer: &Peer, path: &str, changes: Vec<String>) -> Show {
+    Show {
+        kind: Kind::Approve,
+        detail: Some("Changed outside Skeletal. Skeletal will trust it as the file has it.".into()),
+        ..confirm(
+            peer,
+            &format!("Accept these changes to {path}?"),
+            None,
+            changes,
+            vec![choice("cancel", "Cancel"), primary("accept", "Accept")],
+        )
+    }
+}
+
 /// The editor's "Set value…": skeletald's own hidden entry for one field
 /// (SPEC-005, V3). The value never passes through the editor.
 pub fn entry_show(peer: &Peer, path: &str, replacing: bool) -> Show {

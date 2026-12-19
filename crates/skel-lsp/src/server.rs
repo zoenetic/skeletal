@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, select};
 use skel_core::format::{SkelFile, Value, VaultFile};
 use skel_core::generate::entropy_bits;
-use skel_proto::methods::{DocMeta, DocSealParams, RecipeParams, SealHow};
+use skel_proto::methods::{DocAcceptParams, DocMeta, DocSealParams, RecipeParams, SealHow};
 
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use lsp_types::notification::{
@@ -59,13 +59,23 @@ pub const SET_VALUE: &str = "skeletal.setValue";
 /// "Generate now": from the field's recipe.
 pub const GENERATE: &str = "skeletal.generate";
 
-/// The argument of both commands: which field, by name. The type and
+/// "Accept these changes": skeletald lists them in its own prompt (E1).
+pub const ACCEPT: &str = "skeletal.accept";
+
+/// The argument of both seal commands: which field, by name. The type and
 /// recipe are read from the file when the command runs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct FieldArg {
     uri: String,
     item: String,
     field: String,
+}
+
+/// The argument of "Accept these changes": which item, by name.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ItemArg {
+    uri: String,
+    item: String,
 }
 
 /// A `doc.seal` waiting on skeletald (and maybe on you, in its prompt).
@@ -154,6 +164,10 @@ pub struct Server {
     answers: Receiver<Answer>,
     metas: HashMap<String, Meta>,
     sealing: HashMap<u64, Sealing>,
+    /// Per vault, the items last shown as edited outside Skeletal.
+    flags: HashMap<String, Vec<String>>,
+    /// `doc.accept` calls waiting on skeletald: the request and its file.
+    accepting: HashMap<u64, (RequestId, Uri)>,
     next_token: u64,
     /// The client can be told to ask for inlay hints again.
     refresh_hints: bool,
@@ -202,6 +216,8 @@ pub fn run(
         answers,
         metas: HashMap::new(),
         sealing: HashMap::new(),
+        flags: HashMap::new(),
+        accepting: HashMap::new(),
         next_token: 1,
         refresh_hints,
         apply_edit,
@@ -268,7 +284,7 @@ pub fn capabilities(enc: Encoding) -> ServerCapabilities {
             ..Default::default()
         })),
         execute_command_provider: Some(ExecuteCommandOptions {
-            commands: vec![SET_VALUE.into(), GENERATE.into()],
+            commands: vec![SET_VALUE.into(), GENERATE.into(), ACCEPT.into()],
             ..Default::default()
         }),
         ..Default::default()
@@ -336,6 +352,7 @@ impl Server {
         let (vault, meta) = match a {
             Answer::Meta { vault, meta } => (vault, meta),
             Answer::Seal { token, sealed } => return self.sealed(token, sealed),
+            Answer::Accept { token, accepted } => return self.accepted(token, accepted),
             Answer::Saved { saved, .. } => {
                 if let Ok(r) = saved
                     && !r.waiting.is_empty()
@@ -358,7 +375,25 @@ impl Server {
                 Meta::Missing(why, Instant::now())
             }
         };
-        self.metas.insert(vault, meta);
+        let flagged = |m: Option<&Meta>| match m {
+            Some(Meta::Ready(m)) if m.known => m.flagged.clone(),
+            _ => Vec::new(),
+        };
+        let after = flagged(Some(&meta));
+        self.metas.insert(vault.clone(), meta);
+        // Items edited outside Skeletal get their warning, or lose it.
+        let before = self.flags.insert(vault.clone(), after.clone());
+        if before.unwrap_or_default() != after {
+            let uris: Vec<Uri> = self
+                .docs
+                .iter()
+                .filter(|(_, d)| d.vault.as_deref() == Some(vault.as_str()))
+                .filter_map(|(u, _)| u.parse().ok())
+                .collect();
+            for uri in uris {
+                self.publish(&uri)?;
+            }
+        }
         if self.refresh_hints {
             let id = RequestId::from(format!("skel-{}", self.next_id));
             self.next_id += 1;
@@ -381,11 +416,19 @@ impl Server {
         Ok(())
     }
 
-    /// Runs "Set value…" or "Generate now": checks what it can, then asks
-    /// skeletald, and answers the request when skeletald does.
+    /// Runs "Set value…", "Generate now" or "Accept these changes": checks
+    /// what it can, then asks skeletald, and answers the request when
+    /// skeletald does.
     fn execute(&mut self, req: Request) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let id = req.id.clone();
-        match self.start_seal(req) {
+        let started = params::<ExecuteCommandParams>(req).and_then(|p| {
+            if p.command == ACCEPT {
+                self.start_accept(id.clone(), p)
+            } else {
+                self.start_seal(id.clone(), p)
+            }
+        });
+        match started {
             Ok(()) => Ok(()),
             Err((code, msg)) => {
                 self.conn
@@ -396,9 +439,76 @@ impl Server {
         }
     }
 
-    fn start_seal(&mut self, req: Request) -> Result<(), (ErrorCode, String)> {
-        let id = req.id.clone();
-        let p: ExecuteCommandParams = params(req)?;
+    fn start_accept(
+        &mut self,
+        id: RequestId,
+        p: ExecuteCommandParams,
+    ) -> Result<(), (ErrorCode, String)> {
+        let arg: ItemArg = p
+            .arguments
+            .into_iter()
+            .next()
+            .and_then(|a| serde_json::from_value(a).ok())
+            .ok_or_else(|| (ErrorCode::InvalidParams, "bad arguments".into()))?;
+        let uri: Uri = arg
+            .uri
+            .parse()
+            .map_err(|_| (ErrorCode::InvalidParams, "bad arguments".into()))?;
+        let failed = |m: &str| (ErrorCode::RequestFailed, m.to_owned());
+        let d = self
+            .doc(&uri)
+            .ok_or_else(|| failed("That file isn't open."))?;
+        if !sealable(d) {
+            return Err(failed("This file can't be changed here."));
+        }
+        let vault = d
+            .vault
+            .clone()
+            .ok_or_else(|| failed("This file has no vault id."))?;
+        let token = self.next_token;
+        self.next_token += 1;
+        self.asks
+            .send(Job::Accept(
+                token,
+                DocAcceptParams {
+                    vault,
+                    item: arg.item,
+                },
+            ))
+            .map_err(|_| failed("Skeletal isn't running."))?;
+        self.accepting.insert(token, (id, uri));
+        Ok(())
+    }
+
+    /// skeletald answered "Accept these changes": look again, so the
+    /// warning goes.
+    fn accepted(
+        &mut self,
+        token: u64,
+        accepted: Result<bool, NotSealed>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some((req, uri)) = self.accepting.remove(&token) else {
+            return Ok(());
+        };
+        let resp = match accepted {
+            Ok(yes) => {
+                if yes {
+                    self.want_meta(&uri, true);
+                }
+                Response::new_ok(req, serde_json::Value::Null)
+            }
+            Err(NotSealed::Cancelled) => Response::new_ok(req, serde_json::Value::Null),
+            Err(e) => Response::new_err(req, ErrorCode::RequestFailed as i32, not_done(e)),
+        };
+        self.conn.sender.send(resp.into())?;
+        Ok(())
+    }
+
+    fn start_seal(
+        &mut self,
+        id: RequestId,
+        p: ExecuteCommandParams,
+    ) -> Result<(), (ErrorCode, String)> {
         let (how, label) = match p.command.as_str() {
             SET_VALUE => (SealHow::Set, "Set value"),
             GENERATE => (SealHow::Generate, "Generate now"),
@@ -498,12 +608,7 @@ impl Server {
                 None => failed("The field changed while Skeletal was asking. Try again.".into()),
             },
             Err(NotSealed::Cancelled) => Response::new_ok(s.req.clone(), serde_json::Value::Null),
-            Err(NotSealed::Why(Why::Locked)) => failed("Unlock Skeletal first.".into()),
-            Err(NotSealed::Why(Why::Unreachable)) => failed("Skeletal isn't running.".into()),
-            Err(NotSealed::Why(Why::Refused)) => {
-                failed("Values can't be set from an editor an agent started.".into())
-            }
-            Err(NotSealed::Failed(m)) => failed(m),
+            Err(e) => failed(not_done(e)),
         };
         self.conn.sender.send(resp.into())?;
         Ok(())
@@ -587,11 +692,12 @@ impl Server {
                 let p: CodeActionParams = params(req)?;
                 let uri = p.text_document.uri.clone();
                 to_json(self.doc(&uri).map(|d| {
+                    // Accepting changes nothing in the editor's text.
+                    let mut out = accept_action(d, self.meta_of(d), &uri, &p, self.enc);
                     if self.apply_edit {
-                        actions(d, &uri, &p, self.enc)
-                    } else {
-                        Vec::new()
+                        out.extend(actions(d, &uri, &p, self.enc));
                     }
+                    out
                 }))
             }
             HoverRequest::METHOD => {
@@ -686,7 +792,7 @@ impl Server {
         let Some(d) = self.doc(uri) else {
             return Ok(());
         };
-        let diags = d
+        let mut diags: Vec<Diagnostic> = d
             .analysis
             .problems
             .iter()
@@ -703,6 +809,18 @@ impl Server {
                 ..Default::default()
             })
             .collect();
+        for o in outside_edits(d, self.meta_of(d)) {
+            diags.push(Diagnostic {
+                range: d.lines.range(&d.text, o.name_start, o.name_end, self.enc),
+                severity: Some(DiagnosticSeverity::WARNING),
+                code: Some(NumberOrString::String(OUTSIDE.into())),
+                source: Some("skeletal".into()),
+                message: "Edited outside Skeletal. Its values aren't used until you accept the \
+                          changes."
+                    .into(),
+                ..Default::default()
+            });
+        }
         self.send_diagnostics(uri.clone(), diags, Some(d.version))
     }
 
@@ -750,6 +868,19 @@ impl Server {
     }
 }
 
+/// Why skeletald didn't seal or accept, for the editor to show.
+fn not_done(e: NotSealed) -> String {
+    match e {
+        NotSealed::Cancelled => String::new(),
+        NotSealed::Why(Why::Locked) => "Unlock Skeletal first.".into(),
+        NotSealed::Why(Why::Unreachable) => "Skeletal isn't running.".into(),
+        NotSealed::Why(Why::Refused) => {
+            "Vaults can't be changed from an editor an agent started.".into()
+        }
+        NotSealed::Failed(m) => m,
+    }
+}
+
 /// Items with changes that wait for "Accept these changes" (E1). Names
 /// only.
 fn waiting_message(names: &[String]) -> String {
@@ -764,6 +895,68 @@ fn waiting_message(names: &[String]) -> String {
         list.push_str(&format!(" and {} more", names.len() - SHOWN));
     }
     format!("Saved. Skeletal records these changes only once you accept them: {list}.")
+}
+
+/// The diagnostic code on an item edited outside Skeletal.
+pub const OUTSIDE: &str = "SKEL-L106";
+
+/// Items skeletald says were edited outside Skeletal (their MAC doesn't
+/// match), as they are in the file.
+fn outside_edits<'a>(d: &'a Doc, meta: Option<&Meta>) -> Vec<&'a Outline> {
+    let Some(Meta::Ready(m)) = meta else {
+        return Vec::new();
+    };
+    if !m.known || !sealable(d) {
+        return Vec::new();
+    }
+    d.analysis
+        .outline
+        .iter()
+        .skip(1)
+        .filter(|o| m.flagged.contains(&o.name))
+        .collect()
+}
+
+/// "Accept these changes" on an item edited outside Skeletal.
+fn accept_action(
+    d: &Doc,
+    meta: Option<&Meta>,
+    uri: &Uri,
+    p: &CodeActionParams,
+    enc: Encoding,
+) -> Vec<CodeActionOrCommand> {
+    let at = d.lines.offset(&d.text, p.range.start, enc);
+    let Some(o) = outside_edits(d, meta)
+        .into_iter()
+        .find(|o| o.start <= at && at <= o.end)
+    else {
+        return Vec::new();
+    };
+    let arg = serde_json::to_value(ItemArg {
+        uri: uri.as_str().to_owned(),
+        item: o.name.clone(),
+    })
+    .unwrap_or_default();
+    let diagnostics: Vec<Diagnostic> = p
+        .context
+        .diagnostics
+        .iter()
+        .filter(|x| x.code == Some(NumberOrString::String(OUTSIDE.into())))
+        .cloned()
+        .collect();
+    let title = "Accept these changes…";
+    vec![CodeActionOrCommand::CodeAction(CodeAction {
+        title: title.to_owned(),
+        kind: Some(CodeActionKind::QUICKFIX),
+        is_preferred: Some(true),
+        diagnostics: (!diagnostics.is_empty()).then_some(diagnostics),
+        command: Some(Command {
+            title: title.to_owned(),
+            command: ACCEPT.to_owned(),
+            arguments: Some(vec![arg]),
+        }),
+        ..Default::default()
+    })]
 }
 
 /// Can seal actions change this file?

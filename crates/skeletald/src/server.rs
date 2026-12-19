@@ -106,7 +106,7 @@ pub fn allowed(class: Class, root: bool, method: &str) -> bool {
         // V3: the language server gets metadata only.
         Class::Lsp => matches!(
             method,
-            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved"
+            "hello" | "status" | "doc.meta" | "doc.seal" | "doc.saved" | "doc.accept"
         ),
         // A-Q1 asks once per program; until prompts exist, refuse.
         Class::Other => matches!(method, "hello" | "status"),
@@ -324,6 +324,9 @@ impl Server {
         // It asks with no lock held, so it takes the lock itself.
         if req.method == DocSeal::NAME {
             return self.doc_seal(peer, req);
+        }
+        if req.method == DocAccept::NAME {
+            return self.doc_accept(peer, req);
         }
         let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
         crate::session::apply_pending(&mut *kh, &self.drop_pending);
@@ -775,6 +778,35 @@ fn quiet(method: &str) -> bool {
 }
 
 impl Server {
+    /// "Accept these changes": check, ask with no lock held, then accept
+    /// only if the file is still what was shown.
+    fn doc_accept(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {
+        let id = req.id;
+        {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            crate::session::apply_pending(&mut *kh, &self.drop_pending);
+        }
+        let p: DocAcceptParams = req.params()?;
+        let (vault, changes, shown) = {
+            let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+            kh.doc_accept_check(&p)?
+        };
+        let Some(changes) = changes else {
+            return ok(id, &DocAcceptResult { accepted: true });
+        };
+        let path = format!("{vault}/{}", p.item);
+        if !crate::gesture::ask_yes(
+            &*self.prompter,
+            crate::gesture::accept_item_show(peer, &path, changes),
+            "accept",
+        )? {
+            return ok(id, &DocAcceptResult { accepted: false });
+        }
+        let mut kh = self.keyholder.lock().unwrap_or_else(|e| e.into_inner());
+        kh.doc_accept(&p, &shown)?;
+        ok(id, &DocAcceptResult { accepted: true })
+    }
+
     /// `doc.seal`: check, ask (the hidden entry, or the replace OK) with no
     /// lock held, then seal.
     fn doc_seal(&self, peer: &Peer, req: &Request) -> Result<(Response, Vec<OwnedFd>), RpcError> {

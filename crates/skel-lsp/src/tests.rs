@@ -7,7 +7,9 @@ use std::time::Duration;
 use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
 
-use skel_proto::methods::{DocField, DocMeta, DocRef, DocSavedResult, DocSealParams, SealHow};
+use skel_proto::methods::{
+    DocAcceptParams, DocField, DocMeta, DocRef, DocSavedResult, DocSealParams, SealHow,
+};
 
 use crate::server;
 use crate::service::{NotSealed, Offline, Service, Why};
@@ -728,5 +730,90 @@ fn no_seal_actions_without_apply_edit() {
     let mut c = Client::start(json!({}));
     c.open(URI, PLAIN);
     assert_eq!(actions_at(&mut c, 9, 6, json!([])), json!([]));
+    c.shutdown();
+}
+
+/// A skeletald with an item edited outside Skeletal, until it's accepted.
+#[derive(Clone, Default)]
+struct Accepter {
+    flagged: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    answers: std::sync::Arc<std::sync::Mutex<Vec<Result<bool, NotSealed>>>>,
+    asked: std::sync::Arc<std::sync::Mutex<Vec<DocAcceptParams>>>,
+}
+
+impl Service for Accepter {
+    fn meta(&mut self, _: &str) -> Result<DocMeta, Why> {
+        Ok(DocMeta {
+            flagged: self.flagged.lock().expect("lock").clone(),
+            ..fake_meta(0)
+        })
+    }
+
+    fn accept(&mut self, p: &DocAcceptParams) -> Result<bool, NotSealed> {
+        self.asked.lock().expect("lock").push(p.clone());
+        let a = self.answers.lock().expect("lock").remove(0);
+        if a == Ok(true) {
+            self.flagged.lock().expect("lock").clear();
+        }
+        a
+    }
+}
+
+fn outside(d: &Value) -> Vec<Value> {
+    d["diagnostics"]
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter(|x| x["code"] == server::OUTSIDE)
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn outside_edits_are_accepted_through_skeletald() {
+    let svc = Accepter::default();
+    *svc.flagged.lock().expect("lock") = vec!["github".into()];
+    *svc.answers.lock().expect("lock") = vec![
+        Ok(false),
+        Err(NotSealed::Failed("too many changes to show at once".into())),
+        Ok(true),
+    ];
+    // No applyEdit: accepting changes nothing in the editor's text.
+    let mut c = Client::start_with(json!({}), Box::new(svc.clone()));
+    let d = c.open(URI, PLAIN);
+    assert!(outside(&d).is_empty(), "nothing known yet");
+    // skeletald answers: the item gets its warning, on its name.
+    let d = c.diagnostics();
+    let w = outside(&d);
+    assert_eq!(w.len(), 1, "{d}");
+    assert_eq!(w[0]["severity"], 2);
+    assert_eq!(w[0]["range"]["start"], json!({ "line": 2, "character": 0 }));
+    assert_eq!(w[0]["range"]["end"], json!({ "line": 2, "character": 5 }));
+
+    // Anywhere in the item: "Accept these changes…", and only that.
+    let a = actions_at(&mut c, 4, 6, json!(w));
+    assert_eq!(a.as_array().map(Vec::len), Some(1), "{a}");
+    assert_eq!(a[0]["title"], "Accept these changes…");
+    assert_eq!(a[0]["kind"], "quickfix");
+    assert_eq!(a[0]["command"]["command"], server::ACCEPT);
+    assert_eq!(a[0]["command"]["arguments"][0]["item"], "github");
+    assert_eq!(a[0]["diagnostics"], json!(w));
+    // Not on an item that wasn't edited outside.
+    assert_eq!(actions_at(&mut c, 8, 6, json!([])), json!([]));
+
+    // No in the prompt: nothing, quietly. skeletald said no: its reason.
+    assert_eq!(run(&mut c, server::ACCEPT, "github"), Value::Null);
+    let r = run(&mut c, server::ACCEPT, "github");
+    assert_eq!(r["error"], "too many changes to show at once");
+    // Yes: the warning goes.
+    assert_eq!(run(&mut c, server::ACCEPT, "github"), Value::Null);
+    let d = c.diagnostics();
+    assert!(outside(&d).is_empty(), "{d}");
+    {
+        let asked = svc.asked.lock().expect("lock");
+        assert_eq!(asked.len(), 3);
+        assert_eq!(asked[0].vault, "vlt_4q7k2m3x3w6r5t7v6y2z2a4b6c");
+        assert_eq!(asked[0].item, "github");
+    }
     c.shutdown();
 }
