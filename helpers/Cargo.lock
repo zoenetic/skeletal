@@ -4701,8 +4701,10 @@ version = "0.0.1"
 dependencies = [
  "libcosmic",
  "rustix 1.1.6",
+ "serde_json",
  "skel-pick",
  "skel-proto",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
