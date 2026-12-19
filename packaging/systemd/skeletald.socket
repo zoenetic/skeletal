@@ -1,0 +1,14 @@
+# Holds skeletald's socket from login, so no other program can listen
+# there first. skeletald starts on the first connection (ADR-003 Q4).
+[Unit]
+Description=Skeletal key holder socket
+Documentation=https://github.com/zoenetic/skeletal
+
+[Socket]
+ListenStream=%t/skeletal/skeletald.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
