@@ -196,12 +196,15 @@ enum Command {
         /// The env name; leave out to see the current one, "-" for the default.
         env: Option<String>,
     },
-    /// Approve this repo's `want`s for values from your home vaults.
+    /// With names: approve this repo's `want`s for values from your home
+    /// vaults. Bare: let the shell hook load its approved values here.
     Allow {
         names: Vec<String>,
-        #[arg(long)]
+        #[arg(long, requires = "names")]
         vault: Option<String>,
     },
+    /// Stop the shell hook loading this repo's values.
+    Deny,
     /// Vaults: which need extra care.
     Vaults {
         #[command(subcommand)]
@@ -282,10 +285,9 @@ fn main() -> ExitCode {
         Command::Use { env } => {
             run::use_env(env.as_deref().map(|e| if e == "-" { "" } else { e }), json)
         }
-        Command::Allow { names, .. } if names.is_empty() => {
-            Err(service::Fail::usage("name the variables to allow"))
-        }
+        Command::Allow { names, .. } if names.is_empty() => run::hook_allow(json),
         Command::Allow { names, vault } => run::allow(&names, vault),
+        Command::Deny => run::hook_deny(),
         Command::AgentMode { mode } => run::agent_mode(&mode, false),
         Command::Want { command: None } => want::list(json),
         Command::Want {
