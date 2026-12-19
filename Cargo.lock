@@ -1527,6 +1527,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "skel-pick"
+version = "0.0.1"
+dependencies = [
+ "skel-proto",
+]
+
+[[package]]
 name = "skel-proto"
 version = "0.0.1"
 dependencies = [

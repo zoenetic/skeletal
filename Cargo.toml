@@ -5,6 +5,7 @@ members = [
     "crates/skel-store",
     "crates/skel-chip",
     "crates/skel-proto",
+    "crates/skel-pick",
     "crates/skeletald",
     "crates/skel-cli",
     "crates/skel-lsp",
@@ -39,4 +40,9 @@ strip = "symbols"
 opt-level = 3
 
 [profile.dev.package.libcrux-ml-kem]
+opt-level = 3
+
+# The pickers search on every keystroke (CLI-6: under 50 ms at 10k items);
+# test it as it ships.
+[profile.dev.package.skel-pick]
 opt-level = 3
