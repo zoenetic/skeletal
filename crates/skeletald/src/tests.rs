@@ -132,7 +132,7 @@ fn connect_full(
         refusals,
         keyholder: kh.clone(),
         skel_exe: String::new(),
-        helper_exes: vec![],
+        helpers: Default::default(),
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(class),
     };
@@ -502,7 +502,7 @@ fn hello_comes_first_and_schema_is_strict() {
         refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
-        helper_exes: vec![],
+        helpers: Default::default(),
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(Class::Terminal),
     };
@@ -764,7 +764,7 @@ fn run_scope_for_terminal_and_agents() {
             }),
         ));
         let (a, _b) = UnixStream::pair().unwrap();
-        let me = crate::peer::inspect(&a, "", &[]).unwrap();
+        let me = crate::peer::inspect(&a, "", &Default::default()).unwrap();
         let params = |argv: &[String]| RunPrepareParams {
             argv: argv.to_vec(),
             refs: vec![],
@@ -1216,9 +1216,20 @@ fn who_may_call_what() {
                 | "doc.rename"
         );
         assert_eq!(allowed(Class::Lsp, false, m), lsp, "lsp {m}");
+        let popup = matches!(
+            m,
+            "hello" | "status" | "vault.list" | "item.list" | "item.get" | "item.put"
+        );
+        assert_eq!(allowed(Class::Popup, false, m), popup, "popup {m}");
         // V7: root only ever unlocks, whatever it looks like.
         let root = matches!(m, "hello" | "unlock.password");
-        for class in [Class::Terminal, Class::Agent, Class::Lsp, Class::Other] {
+        for class in [
+            Class::Terminal,
+            Class::Agent,
+            Class::Lsp,
+            Class::Popup,
+            Class::Other,
+        ] {
             assert_eq!(allowed(class, true, m), root, "root {class:?} {m}");
         }
     }
@@ -1239,7 +1250,7 @@ fn a_drop_during_a_request_happens_before_the_next_one() {
         refusals: Default::default(),
         keyholder: kh.clone(),
         skel_exe: String::new(),
-        helper_exes: vec![],
+        helpers: Default::default(),
         uid: rustix::process::getuid().as_raw(),
         force_class: Some(Class::Terminal),
     };
@@ -2333,7 +2344,7 @@ fn sensitive_vaults_and_mcp_servers_ask_once() {
     };
     assert!(a.mcp && !a.command && a.sensitive.len() == 1);
     let (s1, _s2) = UnixStream::pair().unwrap();
-    let mut me = crate::peer::inspect(&s1, "", &[]).unwrap();
+    let mut me = crate::peer::inspect(&s1, "", &Default::default()).unwrap();
     me.agent = Some("claude".into());
     let show = crate::gesture::run_show(&me, &repo, &changed, &a);
     assert!(show.title.contains("MCP server"), "{}", show.title);
@@ -2606,6 +2617,235 @@ fn want_and_agents_lists() {
                 .call::<AgentsList>(&AgentsListParams::default(), &[])
                 .unwrap_err()
         ),
+        Code::Refused
+    );
+}
+
+/// The search popup won't copy an item whose seal is broken, or save
+/// over it.
+#[test]
+fn the_popup_leaves_flagged_items_alone() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/bank",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let url = ItemPutParams {
+        path: "personal/bank".into(),
+        plain: [("url".to_owned(), "https://bank.example".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&url, &[]).unwrap();
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("bank.example", "bank-example.evil")).unwrap();
+
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    let get = ItemGetParams {
+        path: "personal/bank#password".into(),
+        to: GetTo::Clipboard,
+    };
+    assert_eq!(
+        code(p.call::<ItemGet>(&get, &[]).unwrap_err()),
+        Code::Tampered
+    );
+    // Confirming is the editor's job, not the popup's.
+    assert_eq!(
+        code(p.call::<ItemPut>(&url, &[]).unwrap_err()),
+        Code::Refused
+    );
+    assert!(seen.shown.lock().unwrap().is_empty());
+}
+
+/// The search popup (M3): copies with no extra prompt (Oz, Q1), asks for
+/// Show and for sensitive vaults, and edits only fields an item has (D38).
+#[test]
+fn the_popup_copies_and_edits_fields() {
+    let home = TempHome::new();
+    let kh = keyholder(&home);
+    let mut t = connect(&kh, Class::Terminal);
+    init(&mut t);
+    put(
+        &mut t,
+        "personal/github",
+        Some("login"),
+        None,
+        &[("password", "hunter2")],
+    )
+    .unwrap();
+    let user = ItemPutParams {
+        path: "personal/github".into(),
+        plain: [("username".to_owned(), "oz".to_owned())].into(),
+        ..ItemPutParams::default()
+    };
+    t.call::<ItemPut>(&user, &[]).unwrap();
+
+    let seen = Arc::new(Scripted::default());
+    let mut p = connect_prompted(&kh, Class::Popup, seen.clone());
+    assert_eq!(p.hello.as_ref().unwrap().caller_class, CallerClass::Popup);
+    let (items, _) = p.call::<ItemList>(&ItemListParams::default(), &[]).unwrap();
+    assert_eq!(items.len(), 1);
+    p.call::<VaultList>(&Empty {}, &[]).unwrap();
+    let get = |p: &mut Client, to| {
+        p.call::<ItemGet>(
+            &ItemGetParams {
+                path: "personal/github".into(),
+                to,
+            },
+            &[],
+        )
+        .map(|(_, fds)| String::from_utf8(secret::from_fd(&fds[0]).unwrap().to_vec()).unwrap())
+    };
+    let titles = |s: &Scripted| -> Vec<String> {
+        s.shown
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.title.clone())
+            .collect()
+    };
+
+    // Enter copies: no prompt.
+    assert_eq!(get(&mut p, GetTo::Clipboard).unwrap(), "hunter2");
+    assert!(titles(&seen).is_empty());
+    // Show asks; a pipe isn't the popup's to take.
+    assert_eq!(get(&mut p, GetTo::Screen).unwrap(), "hunter2");
+    assert_eq!(titles(&seen), ["Show this value?"]);
+    assert_eq!(code(get(&mut p, GetTo::Pipe).unwrap_err()), Code::Refused);
+
+    // Saves existing fields, sealed as sealed and plain as plain.
+    let save = |p: &mut Client, params: ItemPutParams, values: &[(&str, &str)]| {
+        let enc = secret::encode_pairs(values.iter().map(|(k, v)| (*k, v.as_bytes()))).unwrap();
+        let fd = secret::to_fd(&enc).unwrap();
+        let params = ItemPutParams {
+            values: (!values.is_empty()).then_some(0),
+            ..params
+        };
+        let fds = if values.is_empty() {
+            vec![]
+        } else {
+            vec![fd.as_fd()]
+        };
+        p.call::<ItemPut>(&params, &fds).map(|_| ())
+    };
+    let item = || ItemPutParams {
+        path: "personal/github".into(),
+        ..ItemPutParams::default()
+    };
+    save(&mut p, item(), &[("password", "correct horse")]).unwrap();
+    assert_eq!(get(&mut p, GetTo::Clipboard).unwrap(), "correct horse");
+    let plain = |k: &str, v: &str| ItemPutParams {
+        plain: [(k.to_owned(), v.to_owned())].into(),
+        ..item()
+    };
+    save(&mut p, plain("username", "oz2"), &[]).unwrap();
+
+    // Nothing structural.
+    let refused = |r: Result<(), skel_proto::RpcError>| code(r.unwrap_err());
+    // A sealed field written plain, or a plain one sealed.
+    assert_eq!(
+        refused(save(&mut p, plain("password", "x"), &[])),
+        Code::Refused
+    );
+    assert_eq!(
+        refused(save(&mut p, item(), &[("username", "x")])),
+        Code::Refused
+    );
+    // New fields, new items, type or env changes.
+    assert_eq!(
+        refused(save(&mut p, plain("note", "x"), &[])),
+        Code::Refused
+    );
+    assert_eq!(
+        refused(save(&mut p, item(), &[("pin", "1")])),
+        Code::Refused
+    );
+    let new = ItemPutParams {
+        path: "personal/new".into(),
+        ..ItemPutParams::default()
+    };
+    assert_eq!(
+        refused(save(&mut p, new, &[("value", "x")])),
+        Code::NotFound
+    );
+    let created = ItemPutParams {
+        create: true,
+        ..item()
+    };
+    assert_eq!(
+        refused(save(&mut p, created, &[("password", "x")])),
+        Code::Refused
+    );
+    let env = ItemPutParams {
+        env: Some("GITHUB".into()),
+        ..plain("username", "oz")
+    };
+    assert_eq!(refused(save(&mut p, env, &[])), Code::Refused);
+    // Deleting isn't the popup's either.
+    let del = PathParams {
+        path: "personal/github".into(),
+    };
+    assert_eq!(
+        code(p.call::<ItemDelete>(&del, &[]).unwrap_err()),
+        Code::Refused
+    );
+    assert_eq!(titles(&seen), ["Show this value?"]);
+
+    // A sensitive vault asks for a copy and a save.
+    t.call::<VaultSensitive>(
+        &VaultSensitiveParams {
+            vault: "personal".into(),
+            on: true,
+        },
+        &[],
+    )
+    .unwrap();
+    assert_eq!(get(&mut p, GetTo::Clipboard).unwrap(), "correct horse");
+    save(&mut p, item(), &[("password", "again")]).unwrap();
+    assert_eq!(
+        titles(&seen),
+        ["Show this value?", "Copy this value?", "Save this change?"]
+    );
+    // A change the popup may not make is refused before anyone is asked.
+    assert_eq!(
+        refused(save(&mut p, plain("note", "x"), &[])),
+        Code::Refused
+    );
+    assert_eq!(titles(&seen).len(), 3);
+    // Saying no to either: nothing happens.
+    let no = Arc::new(Scripted {
+        answer: Some("cancel"),
+        ..Default::default()
+    });
+    let mut p = connect_prompted(&kh, Class::Popup, no);
+    assert_eq!(
+        code(get(&mut p, GetTo::Clipboard).unwrap_err()),
+        Code::Refused
+    );
+    assert_eq!(
+        refused(save(&mut p, item(), &[("password", "nope")])),
+        Code::Refused
+    );
+    assert_eq!(
+        get(&mut connect(&kh, Class::Terminal), GetTo::Pipe).unwrap(),
+        "again"
+    );
+
+    // Edited outside Skeletal: no edits from the popup.
+    let f = home.0.join("personal.skel.kdl");
+    let text = std::fs::read_to_string(&f).unwrap();
+    std::fs::write(&f, text.replace("oz2", "evil")).unwrap();
+    let mut p = connect(&kh, Class::Popup);
+    assert_eq!(
+        refused(save(&mut p, plain("username", "oz"), &[])),
         Code::Refused
     );
 }
