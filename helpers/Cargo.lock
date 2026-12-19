@@ -4700,6 +4700,7 @@ dependencies = [
  "skel-pick",
  "skel-proto",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
